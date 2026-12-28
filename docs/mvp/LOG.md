@@ -11,6 +11,12 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-28 (21:05 UTC): bug hunt over W1 to W5 closed; six fixes joined in `w4fix`, not landed; owner pauses recorded
+- Bug hunt closed (`reviews/final-round/bug-hunt.json`): 64 findings; 57 confirmed (20 important, 37 minor); 7 refuted. Completeness audit (`reviews/final-round/completeness-audit.json`): 398 tasks; 97 real gaps; 8 important.
+- Joined in worktree `w4fix`, all merge tests green, NOT landed on the branch: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7.
+- Owner pauses: 01:06 to 18:17 UTC and 19:30 to 21:03 UTC on 2026-12-28. The machine restarted both times; nothing was lost.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-27 (20:35 UTC): final round after W5 under way; completeness audit and bug hunt done in part; lanes for W1 to W5 gaps running
 - Owner's words (18:59 UTC): no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now.
 - HEAD `46701e5` ("Final round after W5 under way"). Tracker (set by the controller): 331 of 334 done; 1 in review; 1 in progress; 1 to do.

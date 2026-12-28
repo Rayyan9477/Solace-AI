@@ -1,0 +1,2211 @@
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 4dec38a..4d1428e 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -775,7 +775,7 @@ variables:
+   - {name: SAFETY_KAFKA_ENABLED, services: [safety-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+   - {name: SAFETY_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: only a start-up warning compares it; the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
+   - {name: SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
+-  - {name: THERAPY_KAFKA_ENABLED, services: [therapy-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
++  - {name: THERAPY_KAFKA_ENABLED, services: [therapy-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: only a warning of the strict start names it; EVENTS_ENABLED switches the events; removal waits for WS-12.13"}
+   - {name: THERAPY_KAFKA_BOOTSTRAP_SERVERS, services: [therapy-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, retired: true}
+   - {name: KAFKA_ENABLED, services: [notification-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
+   - {name: USER_KAFKA_ENABLE, services: [user-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: its value is only logged; removal waits for WS-12.13"}
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index e36d61f..d4e8e7b 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -44,8 +44,10 @@ comments via docstring citations.
+   - Moderate: guided CBT
+   - Moderately Severe: active treatment, consider medication consult
+   - Severe: immediate clinical attention
+-- **Source**:
+-  [`services/diagnosis_service/src/domain/severity.py`][severity].
++- **Source**: the one table `SCORE_BANDS` in `src/solace_clinical/score_bands.py`
++  (WS-15.F7). [`severity.py`][severity] of the diagnosis service and the outcome
++  tracker and the levels of care of the therapy service read it. A score that is
++  not a whole number is refused.
+ 
+ ### 1.2 GAD-7 (Generalized Anxiety)
+ 
+@@ -58,6 +60,7 @@ comments via docstring citations.
+   - 10-14: Moderate
+   - 15-21: Severe
+ - **Per-item score scale**: 0-3.
++- **Source**: the same table as in 1.1.
+ 
+ ### 1.3 PCL-5 (PTSD) — **documented deviation**
+ 
+@@ -83,6 +86,10 @@ comments via docstring citations.
+   (`from_pcl5`) and
+   [`services/diagnosis_service/src/domain/severity.py`][severity]
+   (`_interpret_pcl5`).
++- **The full 20-item instrument** is known to the outcome tracker of the
++  therapy service only, where nothing records a score yet. Its cutoff in
++  `SCORE_BANDS` is 33: 0-32 below, 33-80 clinical. For the clinician: is 33,
++  the upper end of the published 31 to 33, the right one, or should it be 31?
+ 
+ ### 1.4 PHQ-15 (Somatic Symptoms)
+ 
+@@ -92,6 +99,18 @@ comments via docstring citations.
+ - **Implemented thresholds**: 0-4 Minimal / 5-9 Mild / 10-14 Moderate /
+   15+ Severe.
+ 
++### 1.5 Other instruments of the outcome tracker (therapy service)
++
++Nothing records a score of these yet. Until WS-15.F7 their label contradicted
++the clinical cutoff at the cutoff itself; now both change at the same score.
++
++- **ORS**: below 25 clinical. **SRS**: below 36 at risk. Both are marked on a
++  line, so a fraction is allowed.
++- **WHO-5**: 0-28 low, 29-50 moderate, above that high.
++- **CORE-10** (0-9, 10-24, 25-40) and **DASS-21** (bands of 21 points of the
++  total): **not checked against a publication**. For the clinician, before
++  anybody records such a score: which bands and which cutoff are right?
++
+ ---
+ 
+ ## 2. Stepped care and treatment response
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 95afb01..b018d58 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -128,6 +128,14 @@ the level of the plan is.
+ - A therapy session stays 14 days in the encrypted session store (Redis), so
+   that the first message after a pause can still end it. Users are not told
+   this yet ([release/PRR.md](release/PRR.md)).
++- The memory of the service holds the sessions that are in use, not encrypted.
++  A session leaves it about 95 minutes after its last use (the pause that ends
++  a session, 30 minutes more, and up to 5 minutes until the next look), once
++  Redis has all of it, and at most 1024 stay. A session whose risk could not be
++  stored stays until the process stops, without its messages after 14 days; a
++  calm one that could not be stored stays for up to 14 days. The diagnosis
++  service does the same after the same time, but there every session that could
++  not be stored stays as it is until the process stops.
+ - Beside the session, the risk of a person stays in the same store, encrypted,
+   up to 14 days after its last change: its level, category codes and times, and
+   the ids of the chats in which it was seen, but nothing of what the person
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index d0ebf2c..8bc7e75 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -80,6 +80,10 @@ MAX_ERASED_USERS = 10_000
+ # What this process remembers of ended sessions: the newest entries of a user, and the users who were here last (MVP-255).
+ MAX_HISTORY_ENTRIES = 20
+ MAX_REMEMBERED_USERS = 1024
++# A session that no request has used for so long leaves the memory of the worker, where its words are in clear, if the store
++# has all of it: the pause that ends a therapy session, and a margin (WS-15.F7). And how often the service looks for them.
++UNUSED_SESSION_SECONDS = 5400
++MEMORY_SWEEP_SECONDS = 300
+ 
+ # With this for ``before``, ``_forget_user`` forgets everything.
+ _EVER = datetime.max.replace(tzinfo=timezone.utc)
+@@ -117,12 +121,13 @@ class _Began(NamedTuple):
+ 
+ @dataclass
+ class _RaisedRisk:
+-    """The risk of one turn as far as it is known, the one page that it sends if it is a crisis, and what its
+-    reasoning had to do without."""
++    """The risk of one turn as far as it is known, the one page that it sends if it is a crisis, what its
++    reasoning had to do without, and what step 1 has found, which holds also when a later step is too slow or fails."""
+     screen: DiagnosisRiskScreen
+     turn_id: UUID = field(default_factory=uuid4)
+     page: asyncio.Task[list[str]] | None = None  # ``_publish_crisis``: its result is the degraded reasons
+     degraded: list[str] = field(default_factory=list)
++    found: AssessmentResult | None = None
+ 
+ 
+ class DiagnosisServiceSettings(BaseSettings):
+@@ -318,9 +323,15 @@ class DiagnosisService(ServiceBase):
+         over = len(self._active_sessions) - self._settings.max_cached_sessions
+         if over <= 0 or self._session_store is None:
+             return
++        if kept := self._take_out(list(islice(self._active_sessions.items(), over))):
++            logger.error("diagnosis_unstored_sessions_over_limit", count=kept)
++
++    def _take_out(self, sessions: list[tuple[UUID, SessionState]]) -> int:
++        """Take these out of memory, but for those that a call is using or that the store does not have as they are here.
++        Returns the number of the latter. The caller holds the session lock."""
+         from ..infrastructure.redis_session_repository import has_unstored
+         kept = 0
+-        for session_id, session in list(islice(self._active_sessions.items(), over)):
++        for session_id, session in sessions:
+             if session_id in self._in_use:
+                 continue
+             # ``has_unstored`` reads the whole session. While the store is down, the numbers alone say it for nearly all.
+@@ -329,8 +340,25 @@ class DiagnosisService(ServiceBase):
+                 kept += 1
+             else:
+                 del self._active_sessions[session_id]  # not ``removed``: it has neither ended nor been erased
+-        if kept:
+-            logger.error("diagnosis_unstored_sessions_over_limit", count=kept)
++        return kept
++
++    async def drop_unused_sessions(self) -> None:
++        """Take the sessions out of memory that nobody has used for ``UNUSED_SESSION_SECONDS``, as beyond the limit
++        (:meth:`_evict_sessions`): one that the store does not have as it is here stays."""
++        if self._session_store is None:
++            return
++        before = _now() - timedelta(seconds=UNUSED_SESSION_SECONDS)
++        async with self._session_lock:
++            self._take_out([(sid, session) for sid, session in self._active_sessions.items() if session.updated_at < before])
++
++    async def run_memory_sweep(self) -> None:
++        """:meth:`drop_unused_sessions` again and again, for as long as the service runs."""
++        while True:
++            await asyncio.sleep(MEMORY_SWEEP_SECONDS)
++            try:
++                await self.drop_unused_sessions()
++            except Exception as e:
++                logger.error("diagnosis_memory_sweep_failed", error_type=type(e).__name__)
+ 
+     async def _has_ended(self, session: SessionState) -> bool:
+         """Whether the row of an end is stored that is later than this copy of the session (``updated_at``). The store
+@@ -807,8 +835,12 @@ class DiagnosisService(ServiceBase):
+             return self._with_risk(result, raised.screen)
+         result = self._result_without_reasoning(self._own_session(session_id, user_id), start_time)
+         result.phase = began.phase
+-        result.extracted_symptoms = existing_symptoms
+-        result.symptoms_from_client = True
++        if raised.found is not None:
++            result.extracted_symptoms, result.timing = raised.found.extracted_symptoms, raised.found.timing
++            result.named_again = raised.found.named_again
++            result.symptoms_from_client = raised.found.symptoms_from_client
++        else:
++            result.extracted_symptoms, result.symptoms_from_client = existing_symptoms, True
+         result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
+         result.confidence_score = Decimal("0.3")
+         result.degraded = list(dict.fromkeys([*raised.degraded, reason]))
+@@ -860,6 +892,8 @@ class DiagnosisService(ServiceBase):
+                                                   user_id=user_id, session_id=session_id, raised=raised)
+         timing, named_again = step1_result.pop("timing", {}), step1_result.pop("named_again", [])
+         result.symptoms_from_client = step1_result.pop("failed", False)
++        result.extracted_symptoms = existing_symptoms if result.symptoms_from_client else step1_result["symptoms"]
++        result.timing, result.named_again, raised.found = timing, named_again, result
+         reasoning_chain.append(ReasoningStepResultDTO(
+             step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
+             output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
+@@ -934,10 +968,7 @@ class DiagnosisService(ServiceBase):
+         result.phase = self._determine_next_phase(
+             began.phase, differential.primary, safety_flags=raised.screen.flags,
+             turns_in_phase=began.turns_in_phase, finding=finding)
+-        result.extracted_symptoms, result.timing = step1_result["symptoms"], timing
+-        if result.symptoms_from_client:
+-            result.extracted_symptoms = existing_symptoms
+-        result.named_again, result.differential = named_again, differential
++        result.differential = differential
+         result.differential_symptoms = working_symptoms if generate else None
+         result.reasoning_chain = reasoning_chain
+         result.next_question = step4_result["next_question"]
+diff --git a/services/diagnosis_service/src/domain/severity.py b/services/diagnosis_service/src/domain/severity.py
+index 62a151c..8eb1f51 100644
+--- a/services/diagnosis_service/src/domain/severity.py
++++ b/services/diagnosis_service/src/domain/severity.py
+@@ -35,6 +35,7 @@ from uuid import UUID, uuid4
+ import structlog
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
++from solace_clinical import score_band
+ 
+ from ..schemas import SeverityLevel, SymptomDTO
+ 
+@@ -434,25 +435,11 @@ class SeverityAssessor:
+ 
+     def _interpret_phq9(self, score: int) -> SeverityLevel:
+         """Interpret PHQ-9 score to severity level."""
+-        if score >= 20:
+-            return SeverityLevel.SEVERE
+-        if score >= 15:
+-            return SeverityLevel.MODERATELY_SEVERE
+-        if score >= 10:
+-            return SeverityLevel.MODERATE
+-        if score >= 5:
+-            return SeverityLevel.MILD
+-        return SeverityLevel.MINIMAL
++        return SeverityLevel.from_string(score_band("phq9", score))
+ 
+     def _interpret_gad7(self, score: int) -> SeverityLevel:
+         """Interpret GAD-7 score to severity level."""
+-        if score >= 15:
+-            return SeverityLevel.SEVERE
+-        if score >= 10:
+-            return SeverityLevel.MODERATE
+-        if score >= 5:
+-            return SeverityLevel.MILD
+-        return SeverityLevel.MINIMAL
++        return SeverityLevel.from_string(score_band("gad7", score))
+ 
+     def _interpret_phq15(self, score: int) -> SeverityLevel:
+         """Interpret PHQ-15 score to severity level."""
+diff --git a/services/diagnosis_service/src/domain/value_objects.py b/services/diagnosis_service/src/domain/value_objects.py
+index 30b50d3..95838c8 100644
+--- a/services/diagnosis_service/src/domain/value_objects.py
++++ b/services/diagnosis_service/src/domain/value_objects.py
+@@ -12,6 +12,8 @@ from datetime import datetime
+ from decimal import Decimal
+ from uuid import UUID, uuid4
+ 
++from solace_clinical import score_band
++
+ from ..schemas import ConfidenceLevel, DiagnosisPhase, SeverityLevel
+ 
+ 
+@@ -27,29 +29,16 @@ class SeverityScore:
+     @classmethod
+     def from_phq9(cls, score: int) -> SeverityScore:
+         """Create severity score from PHQ-9."""
+-        if score >= 20:
+-            level, interp = SeverityLevel.SEVERE, "Severe depression"
+-        elif score >= 15:
+-            level, interp = SeverityLevel.MODERATELY_SEVERE, "Moderately severe depression"
+-        elif score >= 10:
+-            level, interp = SeverityLevel.MODERATE, "Moderate depression"
+-        elif score >= 5:
+-            level, interp = SeverityLevel.MILD, "Mild depression"
+-        else:
+-            level, interp = SeverityLevel.MINIMAL, "Minimal symptoms"
++        level = SeverityLevel.from_string(score_band("phq9", score))
++        interp = ("Minimal symptoms" if level is SeverityLevel.MINIMAL
++                  else f"{level.value.replace('_', ' ').capitalize()} depression")
+         return cls(raw_score=score, max_score=27, level=level, instrument="PHQ-9", interpretation=interp)
+ 
+     @classmethod
+     def from_gad7(cls, score: int) -> SeverityScore:
+         """Create severity score from GAD-7."""
+-        if score >= 15:
+-            level, interp = SeverityLevel.SEVERE, "Severe anxiety"
+-        elif score >= 10:
+-            level, interp = SeverityLevel.MODERATE, "Moderate anxiety"
+-        elif score >= 5:
+-            level, interp = SeverityLevel.MILD, "Mild anxiety"
+-        else:
+-            level, interp = SeverityLevel.MINIMAL, "Minimal anxiety"
++        level = SeverityLevel.from_string(score_band("gad7", score))
++        interp = f"{level.value.capitalize()} anxiety"
+         return cls(raw_score=score, max_score=21, level=level, instrument="GAD-7", interpretation=interp)
+ 
+     @classmethod
+diff --git a/services/diagnosis_service/src/main.py b/services/diagnosis_service/src/main.py
+index 6b0b329..03ec051 100644
+--- a/services/diagnosis_service/src/main.py
++++ b/services/diagnosis_service/src/main.py
+@@ -244,6 +244,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             runtime.register_shutdown("crisis_publish_flush", retrier.flush)
+             runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
+ 
++        if components.session_store is not None:  # else the memory is all that a development start has
++            runtime.register_background_task(
++                "diagnosis_memory_sweep", asyncio.create_task(components.service.run_memory_sweep()))
++
+         if settings.events_enabled:
+             from .infrastructure.event_bridge import initialize_event_bridge
+             bridge = await initialize_event_bridge(postgres_pool=runtime.pg_pool)
+diff --git a/services/diagnosis_service/tests/test_ws15_f7_step_one_and_memory.py b/services/diagnosis_service/tests/test_ws15_f7_step_one_and_memory.py
+new file mode 100644
+index 0000000..4de72ef
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_ws15_f7_step_one_and_memory.py
+@@ -0,0 +1,199 @@
++"""WS-15.F7 in the diagnosis service.
++
++A turn whose later steps are too slow, or fail, keeps what its first step has found: the caller and the session get it. And
++a session leaves the memory of the worker, where its words are in clear, when nobody has used it for a while. Synthetic data.
++"""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from datetime import timedelta
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++
++from services.diagnosis_service.src import main
++from services.diagnosis_service.src.domain import service as service_module
++from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
++from services.diagnosis_service.src.infrastructure import event_bridge
++from services.diagnosis_service.src.schemas import DiagnosisPhase
++from services.diagnosis_service.tests.runtime_fakes import fake_runtime
++from services.diagnosis_service.tests.test_mvp_049_symptom_and_llm_risk import (
++    _extractor,
++    _HangingDifferential,
++    _item,
++    _LLM,
++)
++from services.diagnosis_service.tests.test_mvp_251_session_lifecycle import (
++    CALM,
++    CRISIS_TEXT,
++    _assess,
++    _fails,
++    _start,
++    _store,
++    _svc,
++)
++from services.diagnosis_service.tests.test_ws16_f3_symptoms_of_this_session import (
++    _Deployment,
++    _old,
++    _started,
++    _turn,
++)
++
++pytestmark = pytest.mark.asyncio
++SAID = "I can't sleep and I feel sad and hopeless for 3 weeks"
++
++
++class _FailingDifferential:
++    async def generate(self, symptoms, user_context):
++        raise RuntimeError("synthetic")
++
++
++def _slow_later(deployment: _Deployment, extractor: SymptomExtractor | None = None, differential=None) -> DiagnosisService:
++    """A worker of the deployment that is fast in step 1 and gets no differential."""
++    worker = deployment.worker(extractor or SymptomExtractor(SymptomExtractorSettings()))
++    worker._settings = DiagnosisServiceSettings(max_reasoning_time_ms=800)
++    worker._differential_generator = differential or _HangingDifferential()
++    return worker
++
++
++# ---- What step 1 has found (AUD-H7-4) ----
++
++async def test_a_slow_differential_costs_the_turn_no_symptom_and_no_timing() -> None:
++    """The second message only brings the time of what the first one said."""
++    slow, fast = _Deployment(), _Deployment()
++    kept = []
++    for workers, turn in ((slow, _slow_later), (fast, _Deployment.reader)):
++        uid, sid = await _started(workers.reader())
++        results = [await _turn(turn(workers), uid, sid, message, [])
++                   for message in ("I feel sad and hopeless", "It has been like this for 2 months")]
++        assert [r.degraded for r in results] == [["reasoning_timeout"] if workers is slow else []] * 2
++        kept.append(([s.name for r in results for s in r.extracted_symptoms],
++                     [(s.name, s.duration) for s in (await workers.stored(sid)).symptoms]))
++    assert kept[0] == kept[1] == (["depressed_mood", "hopelessness"],
++                                  [("depressed_mood", "for 2 months"), ("hopelessness", "for 2 months")])
++
++
++async def test_the_next_turn_reasons_about_what_the_late_one_has_found() -> None:
++    workers = _Deployment()
++    uid, sid = await _started(workers.reader())
++    late = await _turn(_slow_later(workers), uid, sid, SAID, [])
++    assert late.differential.primary is None and (await workers.stored(sid)).differential is None
++    after = await _turn(workers.reader(), uid, sid, CALM, [])
++    assert after.differential.primary is not None
++
++
++async def test_the_list_of_the_client_still_makes_no_symptom_of_the_session() -> None:
++    workers = _Deployment()
++    uid, sid = await _started(workers.reader())
++    late = await _turn(_slow_later(workers), uid, sid, "I can't sleep", _old())
++    assert [s.name for s in late.extracted_symptoms] == ["sleep_disturbance"]
++    assert [s.name for s in (await workers.stored(sid)).symptoms] == ["sleep_disturbance"]
++
++
++@pytest.mark.parametrize(("differential", "reason"), [
++    (_HangingDifferential, "reasoning_timeout"), (_FailingDifferential, "reasoning_failed")], ids=["slow", "fails"])
++async def test_a_crisis_that_only_the_extractor_finds_keeps_its_symptoms(differential, reason) -> None:
++    workers = _Deployment()
++    uid, sid = await _started(workers.reader())
++    worker = _slow_later(workers, _extractor(_LLM({"symptoms": [_item("suicidal_ideation"), _item("fatigue")]})), differential())
++    result = await _turn(worker, uid, sid, CALM, [])
++    assert result.degraded == [reason] and result.phase is DiagnosisPhase.CRISIS
++    assert {s.name for s in result.extracted_symptoms} == {"suicidal_ideation", "fatigue"}
++    stored = await workers.stored(sid)
++    assert {s.name for s in stored.symptoms} == {"suicidal_ideation", "fatigue"} and stored.phase is DiagnosisPhase.CRISIS
++
++
++# ---- Sessions in memory ----
++
++@pytest.fixture
++def later(monkeypatch):
++    """Move the clock of the service on by some minutes."""
++    now, moved = service_module._now, timedelta()
++
++    def _by(minutes: float) -> None:
++        nonlocal moved
++        moved += timedelta(minutes=minutes)
++    monkeypatch.setattr(service_module, "_now", lambda: now() + moved)
++    return _by
++
++
++@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["calm", "crisis"])
++async def test_a_session_that_nobody_uses_leaves_the_memory_and_comes_back_from_the_store(later, message) -> None:
++    svc, uid = await _svc(session_store=_store()), uuid4()
++    sid = (await _start(svc, uid)).session_id
++    await _assess(svc, uid, sid, message)
++    later(89)
++    await svc.drop_unused_sessions()
++    assert sid in svc._active_sessions
++    later(2)
++    await svc.drop_unused_sessions()
++    assert svc._active_sessions == {}
++    assert (await svc.get_session_state(sid, uid))["phase"] == ("crisis" if message == CRISIS_TEXT else "rapport")
++    await svc.drop_unused_sessions()
++    assert sid in svc._active_sessions  # used again
++
++
++async def test_a_crisis_that_is_not_stored_and_a_session_in_use_stay(later) -> None:
++    store, uid = _store(), uuid4()
++    svc = await _svc(session_store=store)
++    crisis, running = [(await _start(svc, uid)).session_id for _ in range(2)]
++    works, store.save_session_cas_merge = store.save_session_cas_merge, _fails
++    await _assess(svc, uid, crisis, CRISIS_TEXT)
++    store.save_session_cas_merge = works
++    later(15 * 1440)
++    with svc._using(running):
++        await svc.drop_unused_sessions()
++    assert set(svc._active_sessions) == {crisis, running}
++
++
++async def test_a_worker_without_a_store_keeps_its_sessions(later) -> None:
++    svc, uid = await _svc(), uuid4()
++    sid = (await _start(svc, uid)).session_id
++    later(15 * 1440)
++    await svc.drop_unused_sessions()
++    assert sid in svc._active_sessions
++
++
++async def test_the_sweep_goes_on_after_an_error(monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "MEMORY_SWEEP_SECONDS", 0.01)
++    svc, rounds = await _svc(session_store=_store()), []
++
++    async def _round() -> None:
++        rounds.append(1)
++        raise RuntimeError("synthetic")
++    svc.drop_unused_sessions = _round
++    task = asyncio.create_task(svc.run_memory_sweep())
++    await asyncio.sleep(0.2)
++    assert len(rounds) > 1 and not task.done()
++    task.cancel()
++
++
++@pytest.mark.parametrize("has_store", [True, False])
++async def test_the_service_runs_the_sweep_when_it_has_a_store(monkeypatch, has_store) -> None:
++    runtime, svc = fake_runtime(), await _svc()
++
++    @asynccontextmanager
++    async def _bracket(app, spec):
++        yield runtime
++
++    async def _components(runtime, settings):
++        return SimpleNamespace(service=svc, llm_client=object(), event_dispatcher=object(),
++                               session_store=object() if has_store else None, crisis_retrier=None)
++
++    async def _bridge(**kwargs):
++        return SimpleNamespace(stop=None)
++    monkeypatch.setattr(main, "service_runtime", _bracket)
++    monkeypatch.setattr(main, "build_diagnosis_components", _components)
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", _bridge)
++    async with main.lifespan(FastAPI()):
++        assert ("diagnosis_memory_sweep" in runtime.background_tasks) is has_store
++        for task in runtime.background_tasks.values():
++            assert not task.done()
++            task.cancel()
+diff --git a/services/therapy_service/src/domain/progress.py b/services/therapy_service/src/domain/progress.py
+index fe37ce6..9e2d743 100644
+--- a/services/therapy_service/src/domain/progress.py
++++ b/services/therapy_service/src/domain/progress.py
+@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
++from solace_clinical import SCORE_BANDS, band_of, score_band
+ 
+ from ..schemas import SeverityLevel, ResponseStatus, OutcomeInstrument
+ 
+@@ -101,41 +102,41 @@ class OutcomeReport:
+ 
+ 
+ class InstrumentConfig:
+-    """Configuration for validated instruments."""
++    """Configuration for validated instruments. A band has its first score and its name (``band_of``)."""
+     INSTRUMENTS = {
+         InstrumentType.PHQ9: {
+             "name": "Patient Health Questionnaire-9",
+             "measure_type": MeasureType.DEPRESSION,
+             "min_score": 0, "max_score": 27, "items": 9,
+-            "severity_thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (20, "moderately_severe"), (27, "severe")],
++            "severity_bands": SCORE_BANDS["phq9"],
+             "rci": 6.0, "clinical_cutoff": 10,
+         },
+         InstrumentType.GAD7: {
+             "name": "Generalized Anxiety Disorder-7",
+             "measure_type": MeasureType.ANXIETY,
+             "min_score": 0, "max_score": 21, "items": 7,
+-            "severity_thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (21, "severe")],
++            "severity_bands": SCORE_BANDS["gad7"],
+             "rci": 4.0, "clinical_cutoff": 10,
+         },
+         InstrumentType.WHO5: {
+             "name": "WHO-5 Well-Being Index",
+             "measure_type": MeasureType.WELLBEING,
+             "min_score": 0, "max_score": 100, "items": 5,
+-            "severity_thresholds": [(28, "low"), (50, "moderate"), (100, "high")],
++            "severity_bands": [(0, "low"), (29, "moderate"), (51, "high")],
+             "rci": 10.0, "clinical_cutoff": 50, "higher_better": True,
+         },
+         InstrumentType.ORS: {
+             "name": "Outcome Rating Scale",
+             "measure_type": MeasureType.FUNCTIONING,
+             "min_score": 0, "max_score": 40, "items": 4,
+-            "severity_thresholds": [(25, "clinical"), (40, "non_clinical")],
++            "severity_bands": [(0, "clinical"), (25, "non_clinical")],
+             "rci": 5.0, "clinical_cutoff": 25, "higher_better": True,
+         },
+         InstrumentType.SRS: {
+             "name": "Session Rating Scale",
+             "measure_type": MeasureType.THERAPEUTIC_ALLIANCE,
+             "min_score": 0, "max_score": 40, "items": 4,
+-            "severity_thresholds": [(36, "at_risk"), (40, "good")],
++            "severity_bands": [(0, "at_risk"), (36, "good")],
+             "rci": 5.0, "clinical_cutoff": 36, "higher_better": True,
+         },
+     }
+@@ -147,15 +148,11 @@ class InstrumentConfig:
+ 
+     @classmethod
+     def get_severity_label(cls, instrument: InstrumentType, score: float) -> str:
+-        """Get severity label for score."""
+-        config = cls.get_config(instrument)
+-        thresholds = config.get("severity_thresholds", [])
+-        label = "unknown"
+-        for threshold, name in thresholds:
+-            if score <= threshold:
+-                label = name
+-                break
+-        return label
++        """Get severity label for score. ``ValueError`` for a fraction of a questionnaire (``score_band``)."""
++        if instrument.value in SCORE_BANDS:
++            return score_band(instrument.value, score)
++        bands = cls.get_config(instrument).get("severity_bands")
++        return band_of(score, bands) if bands else "unknown"
+ 
+ 
+ class ProgressTrackerSettings(BaseSettings):
+@@ -203,14 +200,14 @@ class ProgressTracker:
+             item_responses: Individual item responses
+ 
+         Returns:
+-            Recorded score with analysis
++            Recorded score with analysis. ``ValueError``, and nothing is recorded, for a fraction of a questionnaire
+         """
++        severity = InstrumentConfig.get_severity_label(instrument, raw_score)
+         config = InstrumentConfig.get_config(instrument)
+         min_score = config.get("min_score", 0)
+         max_score = config.get("max_score", 100)
+         clamped_score = max(min_score, min(max_score, raw_score))
+         normalized = (clamped_score - min_score) / (max_score - min_score) if max_score > min_score else 0
+-        severity = InstrumentConfig.get_severity_label(instrument, clamped_score)
+         score = MeasureScore(
+             user_id=user_id, session_id=session_id, instrument=instrument,
+             measure_type=config.get("measure_type", MeasureType.SYMPTOM_SEVERITY),
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index c648063..2c13b36 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -131,6 +131,20 @@ MAX_UNANSWERED_ENDS = 1024
+ # then, but it still becomes the record of the session if there is none (``_unrecorded_copy``).
+ MAX_UNCONFIRMED_COPY_SECONDS = 6600
+ 
++# A session that no request has used for ``session_timeout_minutes`` and so much longer leaves the memory of the worker, where
++# its words are in clear, if Redis has all of it (WS-15.F7). With the pause between two sweeps that is before
++# MAX_UNCONFIRMED_COPY_SECONDS: after that nobody can tell whether another worker has removed the session.
++MEMORY_MARGIN_SECONDS = 1800
++MEMORY_SWEEP_SECONDS = 300
++
++# So many sessions stay in memory. Beyond it the least recently used ones go, but none that a turn can still be using.
++MAX_CACHED_SESSIONS = 1024
++IN_USE_SECONDS = 60
++
++# So long does the session store keep a session after its last write (its ``session_ttl``). What it does not have any more, or
++# never got, is not kept in clear for longer.
++MAX_UNSTORED_COPY_SECONDS = 14 * 86400
++
+ # So often does an end record the session again because another turn was stored before it could be removed.
+ MAX_REMOVAL_TRIES = 5
+ 
+@@ -500,6 +514,7 @@ class TherapyOrchestrator(ServiceBase):
+         self._user_risks: OrderedDict[UUID, SessionState] = OrderedDict()
+         # The idle ends whose removal was sent, with their time: nobody has heard yet whether it was carried out.
+         self._unanswered_ends: OrderedDict[UUID, tuple[SessionState, datetime]] = OrderedDict()
++        self._sweeping = False  # ``drop_unused_sessions`` runs
+         self._initialized = False
+         self._stats = {
+             "sessions_started": 0,
+@@ -585,6 +600,98 @@ class TherapyOrchestrator(ServiceBase):
+             return self._reconcile(session, durable)
+         return None if self._is_unconfirmed(session) else session
+ 
++    async def run_memory_sweep(self) -> None:
++        """Take unused sessions out of memory for as long as the service runs."""
++        while True:
++            await asyncio.sleep(MEMORY_SWEEP_SECONDS)
++            try:
++                await self.drop_unused_sessions()
++            except Exception as e:
++                logger.error("therapy_memory_sweep_failed", error_type=type(e).__name__)
++
++    def _make_room(self) -> None:
++        """Start a sweep when there are more sessions than ``MAX_CACHED_SESSIONS``; nobody waits for it."""
++        if (self._session_store is not None and self._session_manager is not None and not self._sweeping
++                and self._session_manager.get_active_session_count() > MAX_CACHED_SESSIONS):
++            _keep_running(self.drop_unused_sessions())
++
++    async def drop_unused_sessions(self) -> int:
++        """Take the sessions out of memory that nobody has used for the pause that ends a session plus
++        ``MEMORY_MARGIN_SECONDS``, and the least recently used ones beyond ``MAX_CACHED_SESSIONS``. Returns how many went.
++
++        The next request brings a session back from the store. So one that the store does not have as it is here stays
++        (:meth:`_let_go`), and without a store, which only a development start lacks, every one does. While the store
++        does not answer only the limit holds, and only for sessions without a risk."""
++        if self._session_store is None or self._session_manager is None or self._sweeping:
++            return 0
++        self._sweeping, dropped, answers = True, 0, True
++        pause = self._settings.session_timeout_minutes * 60 + MEMORY_MARGIN_SECONDS
++        beyond = self._session_manager.get_active_session_count() - MAX_CACHED_SESSIONS
++        try:
++            for session in self._session_manager.least_used_first():
++                used, stored, removed = self._session_manager.last_used(session.session_id), None, False
++                if used is None:
++                    continue
++                if time.monotonic() - used < (IN_USE_SECONDS if dropped < beyond else pause):
++                    break  # the others were used later
++                if answers:
++                    try:
++                        stored, removed = await _within(
++                            self._read_unused(session), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++                    except UNREADABLE_SESSION as e:  # this copy is all that anybody can read
++                        logger.warning("therapy_unused_session_unreadable", error_type=type(e).__name__)
++                    except Exception as e:
++                        logger.warning("therapy_memory_sweep_without_store", error_type=type(e).__name__)
++                        answers = False  # the others would only wait for it as well
++                if not answers and dropped >= beyond:
++                    break
++                if self._session_manager.last_used(session.session_id) == used:  # else in use again, or erased
++                    dropped += await self._let_go(session, stored, removed, answers=answers, beyond_limit=dropped < beyond)
++        finally:
++            self._sweeping = False
++        if dropped:
++            logger.info("therapy_unused_sessions_dropped", count=dropped)
++        return dropped
++
++    async def _let_go(
++        self, session: SessionState, stored: SessionState | None, removed: bool, *, answers: bool, beyond_limit: bool,
++    ) -> bool:
++        """Take one unused session out of memory, if nothing is lost with it; whether it went.
++
++        It goes when the store has all of it. When another worker has ended or deleted it, its record first gets the risk
++        that only this copy may know. Any other copy with a risk stays, however old: it may be the only one. A calm one
++        goes when it is ``beyond_limit``, or when the store would have dropped it by now; until then an end can still make
++        its record. After that time a copy that stays loses its words. Without ``answers`` of the store nobody knows any
++        of that, and only the limit counts."""
++        from ..infrastructure.redis_session_repository import has_all_of
++        session_id = session.session_id
++        if removed or session_id in self._removed_sessions:
++            try:
++                with acting_as_user(session.user_id):
++                    await self._record_late_risk(session, CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++            except Exception as e:  # the copy still has the risk, and a later sweep tries again
++                logger.error("session_record_not_corrected", session_id=str(session_id), error_type=type(e).__name__)
++                return False
++            return True
++        calm = known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags
++        expired = answers and _now() - session.updated_at > timedelta(seconds=MAX_UNSTORED_COPY_SECONDS)
++        if (stored is not None and has_all_of(stored, session)) or (calm and (beyond_limit or expired)):
++            if stored is not None:
++                self._unanswered_ends.pop(session_id, None)  # its removal was not carried out
++            self._session_manager.drop_session(session_id)
++            return True
++        if expired:
++            session.messages.clear()
++        return False
++
++    async def _read_unused(self, session: SessionState) -> tuple[Any, bool]:
++        """What is stored of a session, and whether a worker has removed it. Forgets a user whom another worker has erased.
++        Unlike :meth:`_read_stored` always the blob: a copy that is current can still have more than was stored."""
++        if await self._is_erased(session.user_id, session.started_at):
++            return None, False
++        stored = await _stored(self._session_store.get_session, session.session_id)
++        return stored, stored is None and await self._session_store.is_removed(session.session_id)
++
+     async def _newest_copy(self, session: Any, *, timeout: float) -> Any:
+         """The session as another request, on any worker, has left it while this turn waited; ``session`` when nobody
+         has a newer one, or the store does not answer within ``timeout`` seconds."""
+@@ -1062,6 +1169,7 @@ class TherapyOrchestrator(ServiceBase):
+             return await self._start_session(user_id, treatment_plan_id, context)
+         finally:
+             self._forget_refused(user_id)
++            self._make_room()
+ 
+     async def _start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
+         from ..infrastructure.redis_session_repository import take_risk
+@@ -1231,6 +1339,7 @@ class TherapyOrchestrator(ServiceBase):
+             for sharing in turn.sharing:
+                 await asyncio.shield(sharing)
+             self._forget_refused(user_id)
++            self._make_room()
+ 
+     async def take_risk_report(
+         self, user_id: UUID, chat_session_id: UUID, level: RiskLevel, flags: Iterable[str], message_at: datetime,
+@@ -1328,14 +1437,15 @@ class TherapyOrchestrator(ServiceBase):
+             logger.error("session_store_unavailable", session_id=str(session_id), error_type=type(e).__name__)
+             session = self._session_manager.get_session(session_id)
+             unknown = session is None and session_id not in self._removed_sessions
+-            undecipherable = isinstance(e, PHIDecryptError)
++            unreadable = isinstance(e, UNREADABLE_SESSION)
+             degraded.append(SESSION_STORE_UNAVAILABLE)
+-            if unknown and not is_crisis and not undecipherable:
++            if unknown and not is_crisis and not unreadable:
+                 raise
+             if unknown and not is_crisis:
+                 turn.unknown = True  # nobody can read what it holds
+-                # The next message would fail in the same way for as long as the key lives. So the caller is told to
+-                # start another session; what is stored stays as it is.
++                # Its key is lost, or it has a value that this release does not know (WS-15.F7). The next message would
++                # fail in the same way for as long as the key in Redis lives. So the caller is told to start another
++                # session; what is stored stays as it is.
+                 return failure(f"Session {session_id} cannot be read", "SESSION_NOT_FOUND")
+             if unknown:
+                 # The session may well exist. The crisis reply needs nothing from it.
+@@ -2091,12 +2201,18 @@ class TherapyOrchestrator(ServiceBase):
+     def _take_risk_of_person(session: SessionState, person: SessionState) -> None:
+         """Bring the risk of ``person`` into their ``session`` while its window runs. When the orchestrator saw it in the
+         chat of a session that was already there, it stays until that session ends, however late the next message comes:
+-        as the watch of the chat does it (:meth:`_take_told_risk`)."""
+-        from ..infrastructure.redis_session_repository import take_risk
++        as the watch of the chat does it (:meth:`_take_told_risk`).
++
++        A window that is over comes as well (WS-15.F7): its turns can have been used up in another chat, and with the old
++        count this session, or the one after it, would start it again. Only where the session has a window: a risk of
++        which nobody knows the time stays strict."""
++        from ..infrastructure.redis_session_repository import merge_windows, take_risk
+         seen_at = person.risk_chats.get(session.chat_session_id) if session.chat_session_id else None
+         seen_here = seen_at is not None and seen_at >= session.started_at
+         if seen_here or risk_runs(person):
+             take_risk(session, person)
++        else:
++            merge_windows(session, person, [name for name in CRISIS_WINDOWS if getattr(session, f"{name}_until")])
+         session.risk_seen_here = session.risk_seen_here or seen_here
+ 
+     async def _share_turn_risk(self, user_id: UUID, turn: _Turn) -> None:
+@@ -2768,7 +2884,7 @@ class TherapyOrchestrator(ServiceBase):
+ 
+         if self._session_manager:
+             # Get user's active session history
+-            user_sessions = self._session_manager.get_user_sessions(user_id)
++            user_sessions = await self._running_sessions(user_id)
+             completed_sessions += len(user_sessions)
+ 
+             for session in user_sessions:
+@@ -2822,6 +2938,21 @@ class TherapyOrchestrator(ServiceBase):
+             "engagement_score": round(avg_engagement, 2),
+         }
+ 
++    async def _running_sessions(self, user_id: UUID) -> list[SessionState]:
++        """The user's sessions that have not ended: those in memory, and those that only the store has any more. Never
++        raises: without an answer of the store the ones in memory count."""
++        running = self._session_manager.get_user_sessions(user_id)
++        if not hasattr(self._session_store, "get_active_sessions"):
++            return running
++        try:
++            stored = await _within(
++                self._session_store.get_active_sessions(user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
++        except Exception as e:
++            logger.warning("therapy_running_sessions_not_read", error_type=type(e).__name__)
++            return running
++        known = {session.session_id for session in running}
++        return running + [s for s in stored if s.session_id not in known and not self._is_removed(s)]
++
+     def _calculate_streak_days(self, session_dates: list[datetime]) -> int:
+         """Calculate consecutive days with sessions ending at today or yesterday."""
+         if not session_dates:
+diff --git a/services/therapy_service/src/domain/session_manager.py b/services/therapy_service/src/domain/session_manager.py
+index 2db13ea..05682f4 100644
+--- a/services/therapy_service/src/domain/session_manager.py
++++ b/services/therapy_service/src/domain/session_manager.py
+@@ -3,6 +3,7 @@ Solace-AI Therapy Service - Session State Management.
+ Manages therapy session lifecycle, phase transitions, and state tracking.
+ """
+ from __future__ import annotations
++import time
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ from uuid import UUID
+@@ -88,6 +89,8 @@ class SessionManager:
+     def __init__(self, settings: SessionManagerSettings | None = None) -> None:
+         self._settings = settings or SessionManagerSettings()
+         self._active_sessions: dict[UUID, SessionState] = {}
++        # When a request last asked for each of them (monotonic): by that they leave the memory (WS-15.F7).
++        self._last_used: dict[UUID, float] = {}
+         self._user_session_counts: dict[UUID, int] = {}
+         logger.info("session_manager_initialized", settings_applied=True)
+ 
+@@ -120,7 +123,7 @@ class SessionManager:
+             current_phase=SessionPhase.PRE_SESSION,
+         )
+ 
+-        self._active_sessions[session.session_id] = session
++        self.put_session(session)
+ 
+         logger.info(
+             "session_created",
+@@ -151,7 +154,10 @@ class SessionManager:
+         Returns:
+             Session state or None if not found
+         """
+-        return self._active_sessions.get(session_id)
++        session = self._active_sessions.get(session_id)
++        if session is not None:
++            self._last_used[session_id] = time.monotonic()
++        return session
+ 
+     def put_session(self, session: SessionState) -> None:
+         """Insert/replace a session in the in-process working cache.
+@@ -161,6 +167,7 @@ class SessionManager:
+         the same object.
+         """
+         self._active_sessions[session.session_id] = session
++        self._last_used[session.session_id] = time.monotonic()
+ 
+     def update_state(
+         self,
+@@ -434,18 +441,31 @@ class SessionManager:
+         """
+         if session_id in self._active_sessions:
+             session = self._active_sessions[session_id]
+-            del self._active_sessions[session_id]
++            self.drop_session(session_id)
+             logger.info("session_deleted", session_id=str(session_id), user_id=str(session.user_id))
+             return True
+         return False
+ 
++    def drop_session(self, session_id: UUID) -> None:
++        """Take a session out of the memory. It goes on where it is stored."""
++        self._active_sessions.pop(session_id, None)
++        self._last_used.pop(session_id, None)
++
++    def last_used(self, session_id: UUID) -> float | None:
++        """When a request last asked for a cached session, on the monotonic clock; None when it is not cached."""
++        return self._last_used.get(session_id, 0.0) if session_id in self._active_sessions else None
++
++    def least_used_first(self) -> list[SessionState]:
++        """The cached sessions, the one that was unused for the longest time first. This is no use of them."""
++        return sorted(self._active_sessions.values(), key=lambda session: self._last_used.get(session.session_id, 0.0))
++
+     def purge_user(self, user_id: UUID, before: datetime | None = None) -> int:
+         """Forget the user's sessions, or only those that started ``before``, and count on from what stays. Returns the
+         number of sessions removed."""
+         sessions = self.get_user_sessions(user_id)
+         purged = [s.session_id for s in sessions if before is None or s.started_at < before]
+         for session_id in purged:
+-            del self._active_sessions[session_id]
++            self.drop_session(session_id)
+         if len(purged) < len(sessions):
+             self._user_session_counts[user_id] = len(sessions) - len(purged)
+         else:
+diff --git a/services/therapy_service/src/domain/treatment_planner.py b/services/therapy_service/src/domain/treatment_planner.py
+index 991412f..ed662c9 100644
+--- a/services/therapy_service/src/domain/treatment_planner.py
++++ b/services/therapy_service/src/domain/treatment_planner.py
+@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
++from solace_clinical import score_band
+ 
+ from ..schemas import (
+     TherapyModality, SeverityLevel, RiskLevel, SteppedCareLevel,
+@@ -157,16 +158,7 @@ class TreatmentPlanner:
+         - 15-19: High Intensity (Step 3)
+         - 20+: Intensive + Referral (Step 4)
+         """
+-        if phq9_score <= 4:
+-            return SteppedCareLevel.WELLNESS
+-        elif phq9_score <= 9:
+-            return SteppedCareLevel.LOW_INTENSITY
+-        elif phq9_score <= 14:
+-            return SteppedCareLevel.MEDIUM_INTENSITY
+-        elif phq9_score <= 19:
+-            return SteppedCareLevel.HIGH_INTENSITY
+-        else:
+-            return SteppedCareLevel.INTENSIVE_REFERRAL
++        return TreatmentPlanner._severity_to_stepped_care(SeverityLevel.from_string(score_band("phq9", phq9_score)))
+ 
+     def get_stepped_care_recommendations(self, level: SteppedCareLevel) -> dict[str, Any]:
+         """Get recommendations for a stepped care level."""
+@@ -273,7 +265,7 @@ class TreatmentPlanner:
+ 
+     @staticmethod
+     def _severity_to_stepped_care(severity: SeverityLevel) -> SteppedCareLevel:
+-        """Map severity level to stepped care level when PHQ-9 unavailable."""
++        """Map severity level to stepped care level: a stated one, or that of a PHQ-9 score."""
+         mapping = {
+             SeverityLevel.MINIMAL: SteppedCareLevel.WELLNESS,
+             SeverityLevel.MILD: SteppedCareLevel.LOW_INTENSITY,
+diff --git a/services/therapy_service/src/domain/value_objects.py b/services/therapy_service/src/domain/value_objects.py
+index 16793ff..f5ed130 100644
+--- a/services/therapy_service/src/domain/value_objects.py
++++ b/services/therapy_service/src/domain/value_objects.py
+@@ -9,6 +9,8 @@ from decimal import Decimal
+ from typing import Any, ClassVar
+ from uuid import UUID, uuid4
+ 
++from solace_clinical import SCORE_BANDS, band_of
++
+ from ..schemas import (
+     TherapyModality, TechniqueCategory, DifficultyLevel, DeliveryMode,
+     OutcomeInstrument, SeverityLevel,
+@@ -126,53 +128,56 @@ class OutcomeMeasure:
+     session_id: UUID | None = None
+     notes: str = ""
+ 
++    # A band has its first score and its name (``band_of``).
+     INSTRUMENT_CONFIG: ClassVar[dict[OutcomeInstrument, dict[str, Any]]] = {
+         OutcomeInstrument.PHQ9: {
+             "name": "Patient Health Questionnaire-9",
+             "min_score": 0, "max_score": 27, "items": 9,
+-            "thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (20, "moderately_severe"), (27, "severe")],
++            "bands": SCORE_BANDS["phq9"],
+             "rci": 6.0, "clinical_cutoff": 10, "higher_worse": True,
+         },
+         OutcomeInstrument.GAD7: {
+             "name": "Generalized Anxiety Disorder-7",
+             "min_score": 0, "max_score": 21, "items": 7,
+-            "thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (21, "severe")],
++            "bands": SCORE_BANDS["gad7"],
+             "rci": 4.0, "clinical_cutoff": 10, "higher_worse": True,
+         },
+         OutcomeInstrument.ORS: {
+             "name": "Outcome Rating Scale",
+             "min_score": 0, "max_score": 40, "items": 4,
+-            "thresholds": [(25, "clinical"), (40, "non_clinical")],
++            "bands": [(0, "clinical"), (25, "non_clinical")],
+             "rci": 5.0, "clinical_cutoff": 25, "higher_worse": False,
+         },
+         OutcomeInstrument.SRS: {
+             "name": "Session Rating Scale",
+             "min_score": 0, "max_score": 40, "items": 4,
+-            "thresholds": [(36, "at_risk"), (40, "good")],
++            "bands": [(0, "at_risk"), (36, "good")],
+             "rci": 5.0, "clinical_cutoff": 36, "higher_worse": False,
+         },
+         OutcomeInstrument.PCL5: {
+             "name": "PTSD Checklist for DSM-5",
+             "min_score": 0, "max_score": 80, "items": 20,
+-            "thresholds": [(33, "below_clinical"), (80, "clinical")],
++            "bands": SCORE_BANDS["pcl5"],
+             "rci": 10.0, "clinical_cutoff": 33, "higher_worse": True,
+         },
+         OutcomeInstrument.CORE10: {
+             "name": "Clinical Outcomes in Routine Evaluation-10",
+             "min_score": 0, "max_score": 40, "items": 10,
+-            "thresholds": [(10, "healthy"), (25, "moderate"), (40, "severe")],
++            "bands": [(0, "healthy"), (10, "moderate"), (25, "severe")],
+             "rci": 6.0, "clinical_cutoff": 10, "higher_worse": True,
+         },
+         OutcomeInstrument.DASS21: {
+             "name": "Depression Anxiety Stress Scales-21",
+             "min_score": 0, "max_score": 126, "items": 21,
+-            "thresholds": [(21, "normal"), (42, "mild"), (63, "moderate"), (84, "severe"), (126, "extremely_severe")],
++            "bands": [(0, "normal"), (21, "mild"), (42, "moderate"), (63, "severe"), (84, "extremely_severe")],
+             "rci": 8.0, "clinical_cutoff": 21, "higher_worse": True,
+         },
+     }
+ 
+     def __post_init__(self) -> None:
+         """Validate measure data."""
++        if not float(self.raw_score).is_integer():
++            raise ValueError(f"a {self.instrument.value} score must be a whole number")
+         config = self.INSTRUMENT_CONFIG.get(self.instrument)
+         if config:
+             min_score = config["min_score"]
+@@ -186,11 +191,7 @@ class OutcomeMeasure:
+         config = self.INSTRUMENT_CONFIG.get(self.instrument)
+         if not config:
+             return SeverityLevel.MODERATE
+-        thresholds = config["thresholds"]
+-        for threshold, label in thresholds:
+-            if self.raw_score <= threshold:
+-                return self._label_to_severity(label)
+-        return SeverityLevel.SEVERE
++        return self._label_to_severity(band_of(self.raw_score, config["bands"]))
+ 
+     def _label_to_severity(self, label: str) -> SeverityLevel:
+         """Map threshold label to SeverityLevel."""
+diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
+index 0680016..dfd1182 100644
+--- a/services/therapy_service/src/infrastructure/redis_session_repository.py
++++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
+@@ -255,12 +255,20 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+     target.risk_seen_here = target.risk_seen_here or committed.risk_seen_here
+ 
+ 
++def has_all_of(stored: SessionState, copy: SessionState) -> bool:
++    """Whether a worker loses nothing with its ``copy`` of a session: ``stored`` has its risk, its flags and its windows, and
++    is either a later write of another worker or equal to it."""
++    merged = replace(stored, safety_flags=list(stored.safety_flags))
++    merge_safety_fields(merged, copy)
++    return merged == stored and (
++        stored.version > copy.version or replace(copy, version=stored.version, updated_at=stored.updated_at) == stored)
++
++
+ def take_risk(target: SessionState, known: SessionState) -> None:
+     """Bring the risk, the flags and the windows of ``known``, another session of the same person, into ``target``, and the
+     chats in which the risk was seen."""
+     merge_risk(target, known)
+-    for name in CRISIS_WINDOWS:
+-        _merge_window(target, known, name)
++    merge_windows(target, known)
+     if known.risk_chats:
+         chats = {**known.risk_chats, **target.risk_chats}
+         for chat, at in known.risk_chats.items():
+@@ -268,6 +276,12 @@ def take_risk(target: SessionState, known: SessionState) -> None:
+         target.risk_chats = dict(sorted(chats.items(), key=lambda seen: seen[1])[-MAX_RISK_CHATS:])
+ 
+ 
++def merge_windows(target: SessionState, known: SessionState, names: Iterable[str] = CRISIS_WINDOWS) -> None:
++    """Bring the windows ``names`` of ``known`` into ``target``, without its risk."""
++    for name in names:
++        _merge_window(target, known, name)
++
++
+ def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
+     """Bring a newer watch of ``committed`` into ``target``. Each watch has its own end; None is older than any.
+ 
+diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
+index 22ff007..ff5c8d9 100644
+--- a/services/therapy_service/src/main.py
++++ b/services/therapy_service/src/main.py
+@@ -8,6 +8,7 @@ from ``solace_infrastructure.runtime``. This module composes the therapy service
+ """
+ from __future__ import annotations
+ import asyncio
++import os
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+@@ -42,6 +43,9 @@ from .infrastructure.redis_session_repository import RedisSessionRepository
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# The switch of this service before EVENTS_ENABLED. Nothing reads its value (WS-15.F7).
++OLD_EVENTS_FLAG = "THERAPY_KAFKA_ENABLED"
++
+ 
+ class TherapyServiceAppSettings(BaseSettings):
+     """Therapy service application configuration."""
+@@ -62,7 +66,7 @@ class TherapyServiceAppSettings(BaseSettings):
+     # Event plane: Kafka bootstrap servers come from KAFKA_BOOTSTRAP_SERVERS (KafkaSettings).
+     events_enabled: bool = Field(
+         default=True,
+-        validation_alias=AliasChoices("EVENTS_ENABLED", "THERAPY_KAFKA_ENABLED", "events_enabled"),
++        validation_alias=AliasChoices("EVENTS_ENABLED", "events_enabled"),
+     )
+     kafka_use_mock: bool = Field(default=False)
+     model_config = SettingsConfigDict(
+@@ -77,6 +81,11 @@ class TherapyServiceAppSettings(BaseSettings):
+         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+ 
+ 
++def _is_strict(settings: TherapyServiceAppSettings) -> bool:
++    """Whether the service's own environment or the bare ``ENVIRONMENT`` is staging or production."""
++    return is_strict_environment(settings.environment) or is_strict_environment()
++
++
+ _SETTINGS = TherapyServiceAppSettings()
+ 
+ SPEC = ServiceRuntimeSpec(
+@@ -128,19 +137,19 @@ async def build_therapy_components(
+     from .infrastructure.repository import create_unit_of_work
+     from services.shared.infrastructure import LLMClientSettings, UnifiedLLMClient
+ 
+-    strict = is_strict_environment(settings.environment)
++    strict = _is_strict(settings)
+     if runtime.redis is None and strict:
+         raise StartupDependencyError(
+             "redis", "therapy session store requires REDIS_URL in strict environments"
+         )
+-    if runtime.phi_codec is None and (strict or is_strict_environment()):
++    if runtime.phi_codec is None and strict:
+         raise StartupDependencyError(
+             "phi_codec", "therapy stores no PHI without its codec in strict environments"
+         )
+     session_store = build_session_store(runtime.redis, codec=runtime.phi_codec)
+ 
+     # The runtime refuses this already; a crisis page must not depend on one lock.
+-    if runtime.event_plane is None and (strict or is_strict_environment()):
++    if runtime.event_plane is None and strict:
+         raise StartupDependencyError(
+             "events", "therapy crisis events require the event plane in strict environments"
+         )
+@@ -149,7 +158,7 @@ async def build_therapy_components(
+     context_settings = ContextAssemblerSettings()
+     if context_settings.memory_service_url.strip():
+         context_assembler = ContextAssembler(context_settings)
+-    elif strict or is_strict_environment():
++    elif strict:
+         raise StartupDependencyError(
+             "memory", "therapy memory context requires SERVICE_MEMORY_SERVICE_URL in strict environments"
+         )
+@@ -266,11 +275,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+     """Application lifespan: the runtime brackets it; this composes the therapy service."""
+     async with service_runtime(app, SPEC) as runtime:
+         settings = TherapyServiceAppSettings()
+-        # WS-15.F1: a mock producer "sends" events to an in-process list, so they never reach the
+-        # broker. Strict = the service's own environment OR the bare ENVIRONMENT.
+-        if settings.kafka_use_mock and (
+-            is_strict_environment(settings.environment) or is_strict_environment()
+-        ):
++        strict = _is_strict(settings)
++        if strict and OLD_EVENTS_FLAG in os.environ:
++            logger.warning("therapy_ignores_setting", variable=OLD_EVENTS_FLAG,
++                           hint="nothing reads it: EVENTS_ENABLED alone switches the events; remove it")
++        # WS-15.F1: a mock producer "sends" events to an in-process list, so they never reach the broker.
++        if settings.kafka_use_mock and strict:
+             raise StartupDependencyError(
+                 "events",
+                 "a mock Kafka producer is not allowed in staging and production "
+@@ -288,6 +298,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             runtime.register_shutdown("crisis_publish_flush", partial(finish_crisis_events, retrier))
+             runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
+ 
++        if components.session_store is not None:  # else the memory is all that a development start has
++            runtime.register_background_task(
++                "therapy_memory_sweep", asyncio.create_task(components.orchestrator.run_memory_sweep()))
++
+         if settings.events_enabled:
+             from solace_events.config import KafkaSettings
+             from .infrastructure.event_bridge import initialize_event_bridge, shutdown_event_bridge
+@@ -299,7 +313,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             )
+             runtime.register_shutdown("therapy_event_bridge", shutdown_event_bridge)
+             logger.info("kafka_event_bridge_started")
+-        elif is_strict_environment(settings.environment):
++        elif strict:
+             raise StartupDependencyError(
+                 "events", "therapy events cannot be disabled in strict environments"
+             )
+diff --git a/services/therapy_service/tests/test_mvp_197_api_status_contract.py b/services/therapy_service/tests/test_mvp_197_api_status_contract.py
+index 2678918..2e11834 100644
+--- a/services/therapy_service/tests/test_mvp_197_api_status_contract.py
++++ b/services/therapy_service/tests/test_mvp_197_api_status_contract.py
+@@ -330,15 +330,26 @@ async def _assert_server_fault(orch, route: str, sid=None) -> None:
+ @pytest.mark.parametrize("change", [
+     None, {"current_phase": SECRET}, {"techniques_used": [{"name": SECRET}]}, {"started_at": SECRET},
+ ], ids=["not-json", "unknown-phase", "invalid-technique", "no-date"])
+-async def test_mvp_197_a_stored_session_that_cannot_be_read_is_500(route, change) -> None:
++async def test_mvp_197_a_stored_session_that_cannot_be_read_is_a_fault_of_the_server(route, change) -> None:
++    """An end is a 500. A message gets the 404 that makes the caller start another session (WS-15.F7): with a 500 every
++    later message of the chat would fail as well. The fault is logged in both cases, and what is stored stays."""
+     server = fakeredis.FakeServer()
+     start = await (await _worker(server=server)).start_session(UID, uuid4(), {})
+     worker = await _worker(server=server)
+     store = worker._session_store
+     key = store._session_key(start.session_id)
+     stored = json.loads(await store._client.get(key))
+-    await store._client.set(key, SECRET if change is None else json.dumps({**stored, **change}))
+-    await _assert_server_fault(worker, route, start.session_id)
++    spoiled = SECRET if change is None else json.dumps({**stored, **change})
++    await store._client.set(key, spoiled)
++    if route == "end":
++        await _assert_server_fault(worker, route, start.session_id)
++    else:
++        with capture_logs() as logs:
++            response = await _post(worker, f"/{start.session_id}/message", _message(start.session_id))
++        assert response.status_code == 404 and response.json()["detail"]["code"] == "SESSION_NOT_FOUND"
++        assert SECRET not in str(logs) + response.text
++        assert ("error", "StoreValueError") in {(entry["log_level"], entry.get("error_type")) for entry in logs}
++    assert await store._client.get(key) == spoiled
+ 
+ 
+ def _fail(repository, method: str) -> None:
+diff --git a/services/therapy_service/tests/test_progress.py b/services/therapy_service/tests/test_progress.py
+index 45b169c..3a092ab 100644
+--- a/services/therapy_service/tests/test_progress.py
++++ b/services/therapy_service/tests/test_progress.py
+@@ -91,7 +91,7 @@ class TestProgressTracker:
+         )
+         assert score.user_id == user_id
+         assert score.raw_score == 15
+-        assert score.severity_label == "moderate"
++        assert score.severity_label == "moderately_severe"
+         assert score.measure_type == MeasureType.DEPRESSION
+ 
+     def test_record_score_gad7(self) -> None:
+@@ -110,10 +110,10 @@ class TestProgressTracker:
+         tracker = ProgressTracker()
+         score = tracker.record_score(
+             user_id=uuid4(),
+-            instrument=InstrumentType.PHQ9,
+-            raw_score=13.5,
++            instrument=InstrumentType.ORS,  # a PHQ-9 has no fractions
++            raw_score=20.0,
+         )
+-        # 13.5 / 27 = 0.5
++        # 20 / 40 = 0.5
+         assert abs(score.normalized_score - 0.5) < 0.01
+ 
+     def test_score_clamping(self) -> None:
+diff --git a/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
+new file mode 100644
+index 0000000..e0f5a03
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
+@@ -0,0 +1,339 @@
++"""WS-15.F7: a session leaves the memory of the worker when nobody has used it for the pause that ends it, plus a margin.
++
++The words of a session are in clear in the process, and encrypted in Redis. What Redis has as well goes. A crisis that it
++does not have never goes. Synthetic data; the texts at risk are the constants of older tests.
++"""
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++
++from services.therapy_service.src import main
++from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.domain.service import (
++    MAX_UNCONFIRMED_COPY_SECONDS,
++    MEMORY_MARGIN_SECONDS,
++    MEMORY_SWEEP_SECONDS,
++    TherapyOrchestratorSettings,
++)
++from services.therapy_service.src.infrastructure import event_bridge
++from services.therapy_service.src.schemas import RiskLevel
++from services.therapy_service.tests.runtime_fakes import fake_runtime
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import _failing
++from services.therapy_service.tests.test_mvp_192_removed_sessions import _once
++from services.therapy_service.tests.test_ws_15_f5_risk_belongs_to_the_person import (  # noqa: F401
++    CRITICAL_TEXT,
++    ELEVATED_TEXT,
++    NORMAL,
++    _warm_lexicon,
++    _World,
++    world,
++)
++
++WORDS = "synthetic words"
++AFTER_THE_PAUSE = 91
++FIFTEEN_DAYS = 15 * 1440
++each_text = pytest.mark.parametrize("text", [WORDS, ELEVATED_TEXT, CRITICAL_TEXT], ids=["calm", "elevated", "critical"])
++
++
++async def _pause(world: _World, minutes: float) -> None:  # noqa: F811
++    """Nobody uses anything for ``minutes``."""
++    await world.pause(minutes)
++    for worker in world.workers:
++        for session_id in worker._session_manager._last_used:
++            worker._session_manager._last_used[session_id] -= minutes * 60
++
++
++def _words(worker) -> list[str]:
++    """What the user has said in the sessions in memory."""
++    return [m["content"] for s in worker._session_manager._active_sessions.values() for m in s.messages if m["role"] == "user"]
++
++
++async def _down(*args, **kwargs):
++    raise ConnectionError("synthetic")
++
++
++async def _talked(world: _World, *texts: str):  # noqa: F811
++    worker = world.worker()
++    await world.begin(worker)
++    for text in texts:
++        await world.says(worker, world.sid, text)
++    return worker
++
++
++# ---- What the store has goes ----
++
++@each_text
++async def test_a_session_that_nobody_uses_leaves_the_memory_and_stays_in_the_store(world, text) -> None:  # noqa: F811
++    worker = await _talked(world, text, NORMAL)
++    await _pause(world, AFTER_THE_PAUSE)
++    before = await world.stored()
++    assert await worker.drop_unused_sessions() == 1
++    assert _words(worker) == [] and worker._session_manager._last_used == {}
++    assert await world.stored() == before and [m["content"] for m in before.messages][0] == text
++    # Its user comes back: it is ended after the pause, and the next one has its risk and a higher number.
++    result = await world.returns(worker)
++    fresh = await world.stored()
++    assert result.success and fresh.current_risk == before.current_risk and fresh.session_number == 2
++
++
++async def test_a_session_of_a_running_conversation_stays(world) -> None:  # noqa: F811
++    worker = await _talked(world, WORDS)
++    await _pause(world, 89)
++    assert await worker.drop_unused_sessions() == 0 and WORDS in _words(worker)
++    await world.turn(worker, NORMAL)
++    await _pause(world, 89)
++    assert await worker.drop_unused_sessions() == 0
++
++
++def test_a_copy_goes_while_the_marker_of_a_removal_is_still_there() -> None:
++    """After that nobody could tell whether another worker has ended the session."""
++    longest = TherapyOrchestratorSettings().session_timeout_minutes * 60 + MEMORY_MARGIN_SECONDS + MEMORY_SWEEP_SECONDS
++    assert longest < MAX_UNCONFIRMED_COPY_SECONDS
++
++
++async def test_a_copy_that_another_worker_has_left_behind_goes(world) -> None:  # noqa: F811
++    here = await _talked(world, WORDS)
++    there = world.worker()
++    await world.turn(there, ELEVATED_TEXT)
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await here.drop_unused_sessions() == 1 and _words(here) == []
++    assert (await world.stored()).current_risk == RiskLevel.ELEVATED
++
++
++async def test_every_field_of_a_session_with_techniques_and_homework_counts_as_stored(world) -> None:  # noqa: F811
++    worker = await _talked(world, *[NORMAL] * 6)
++    session = worker._session_manager.get_session(world.sid)
++    assert session.techniques_used and session.homework_assigned
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await worker.drop_unused_sessions() == 1
++
++
++# ---- What the store does not have stays ----
++
++@each_text
++async def test_what_could_not_be_stored_stays(world, text) -> None:  # noqa: F811
++    worker = await _talked(world, NORMAL)
++    save = worker._session_store.save_session_cas_merge
++    worker._session_store.save_session_cas_merge = _down
++    await world.says(worker, world.sid, text)
++    worker._session_store.save_session_cas_merge = save
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await worker.drop_unused_sessions() == 0 and text in _words(worker)
++
++
++async def test_a_crisis_of_which_only_the_flag_is_not_stored_stays(world) -> None:  # noqa: F811
++    here = await _talked(world, WORDS)
++    here._session_manager.get_session(world.sid).safety_flags.append("self_harm")
++    await world.turn(world.worker(), NORMAL)  # the store has a newer copy, without the flag
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await here.drop_unused_sessions() == 0
++    assert here._session_manager.get_session(world.sid).safety_flags == ["self_harm"]
++
++
++async def test_a_crisis_that_the_store_has_lost_stays_without_its_words(world) -> None:  # noqa: F811
++    """The store keeps nobody's words for longer than 14 days, so the memory does not either."""
++    worker = await _talked(world, WORDS, CRITICAL_TEXT)
++    await world.look._client.flushall()
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await worker.drop_unused_sessions() == 0 and CRITICAL_TEXT in _words(worker)
++    await _pause(world, FIFTEEN_DAYS)
++    assert await worker.drop_unused_sessions() == 0 and _words(worker) == []
++    assert worker._session_manager.get_session(world.sid).current_risk == RiskLevel.CRITICAL
++    assert (await worker.end_session(world.sid, world.uid)).success is True  # it still gets its record
++    assert (await world.uow.sessions.get(world.sid)).current_risk == RiskLevel.CRITICAL
++
++
++async def test_a_calm_session_that_the_store_has_lost_goes_after_the_time_of_the_store(world) -> None:  # noqa: F811
++    worker = await _talked(world, WORDS)
++    await world.look._client.flushall()
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await worker.drop_unused_sessions() == 0  # an end can still make its record
++    await _pause(world, FIFTEEN_DAYS)
++    assert await worker.drop_unused_sessions() == 1 and _words(worker) == []
++
++
++async def test_while_the_store_does_not_answer_everything_stays(world, monkeypatch) -> None:  # noqa: F811
++    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.05)
++    worker = await _talked(world, WORDS)
++    await world.begin(worker)
++    await _pause(world, AFTER_THE_PAUSE)
++    asked = []
++
++    async def _hangs(session_id):
++        asked.append(session_id)
++        await asyncio.sleep(30)
++    get_session, worker._session_store.get_session = worker._session_store.get_session, _hangs
++    assert await worker.drop_unused_sessions() == 0
++    assert len(asked) == 1 and WORDS in _words(worker)  # the others would wait as long
++    worker._session_store.get_session = get_session
++    assert await worker.drop_unused_sessions() == 2
++
++
++async def test_a_worker_without_a_store_keeps_its_sessions(world) -> None:  # noqa: F811
++    """Only a development start has none: the memory is then all that there is."""
++    worker = world.worker(session_store=None)
++    await world.begin(worker)
++    await _pause(world, FIFTEEN_DAYS)
++    assert await worker.drop_unused_sessions() == 0
++    assert worker._session_manager.get_session(world.sid) is not None
++
++
++async def test_a_session_that_is_used_while_the_store_is_asked_stays(world) -> None:  # noqa: F811
++    worker = await _talked(world, WORDS)
++    await _pause(world, AFTER_THE_PAUSE)
++
++    async def _state() -> None:
++        assert await worker.get_session_state(world.sid) is not None
++    _once(worker._session_store, "get_session", after=_state)
++    assert await worker.drop_unused_sessions() == 0 and WORDS in _words(worker)
++
++
++# ---- Gone on another worker ----
++
++@pytest.mark.parametrize("how", ["ended", "deleted", "erased"])
++async def test_the_copy_of_a_session_that_is_gone_goes_as_well(world, how) -> None:  # noqa: F811
++    here, there = await _talked(world, WORDS), world.worker()
++    if how == "ended":
++        await there.end_session(world.sid, world.uid)
++    elif how == "deleted":
++        await there.delete_session(world.sid)
++    else:
++        await there.erase_user_data(world.uid)
++    await _pause(world, AFTER_THE_PAUSE)
++    await here.drop_unused_sessions()
++    assert _words(here) == [] and here._session_manager.get_session(world.sid) is None
++    assert (await world.uow.sessions.get(world.sid) is not None) is (how == "ended")
++
++
++@pytest.mark.parametrize("record", ["works", "fails once"])
++async def test_the_record_gets_the_risk_that_only_this_copy_knows(world, record) -> None:  # noqa: F811
++    here, there = await _talked(world, WORDS), world.worker()
++    here._session_manager.get_session(world.sid).current_risk = RiskLevel.CRITICAL
++    await there.end_session(world.sid, world.uid)
++    await _pause(world, AFTER_THE_PAUSE)
++    if record == "fails once":
++        get = here._unit_of_work.sessions.get
++        _failing(here._unit_of_work.sessions, "get", ConnectionError("synthetic"))
++        assert await here.drop_unused_sessions() == 0
++        here._unit_of_work.sessions.get = get
++        await _pause(world, AFTER_THE_PAUSE)
++    assert await here.drop_unused_sessions() == 1
++    assert (await world.uow.sessions.get(world.sid)).current_risk == RiskLevel.CRITICAL
++
++
++# ---- The limit ----
++
++async def _people(world: _World, worker, count: int) -> list:  # noqa: F811
++    """One session of each of ``count`` more people, the first one unused for the longest time."""
++    sessions = []
++    for _ in range(count):
++        started = await worker.start_session(uuid4(), uuid4(), {})
++        for session_id in worker._session_manager._last_used:
++            worker._session_manager._last_used[session_id] -= 61
++        sessions.append(started.session_id)
++    return sessions
++
++
++async def test_above_the_limit_the_least_recently_used_ones_go(world, monkeypatch) -> None:  # noqa: F811
++    worker = world.worker()
++    first, second, third, fourth = await _people(world, worker, 4)
++    assert await worker.get_session_state(first) is not None  # used again
++    monkeypatch.setattr(service_module, "MAX_CACHED_SESSIONS", 2)
++    assert await worker.drop_unused_sessions() == 2
++    assert set(worker._session_manager._active_sessions) == {fourth, first}
++    assert await worker.get_session_state(second) is not None  # from the store
++
++
++async def test_a_new_session_above_the_limit_makes_room_by_itself(world, monkeypatch) -> None:  # noqa: F811
++    worker = world.worker()
++    monkeypatch.setattr(service_module, "MAX_CACHED_SESSIONS", 2)
++    sessions = await _people(world, worker, 4)
++    for _ in range(100):
++        if worker._session_manager.get_active_session_count() <= 2:
++            break
++        await asyncio.sleep(0.01)
++    assert set(worker._session_manager._active_sessions) == set(sessions[-2:])
++
++
++@pytest.mark.parametrize("store", ["up", "down"])
++async def test_the_limit_takes_no_crisis_that_is_not_stored(world, monkeypatch, store) -> None:  # noqa: F811
++    worker = world.worker()
++    sessions = await _people(world, worker, 4)
++    worker._session_manager._active_sessions[sessions[0]].current_risk = RiskLevel.CRITICAL
++    monkeypatch.setattr(service_module, "MAX_CACHED_SESSIONS", 1)
++    if store == "down":
++        worker._session_store.get_session = _down
++    await worker.drop_unused_sessions()
++    assert set(worker._session_manager._active_sessions) == {sessions[0]}
++
++
++async def test_the_limit_leaves_what_is_in_use(world, monkeypatch) -> None:  # noqa: F811
++    worker = world.worker()
++    monkeypatch.setattr(service_module, "MAX_CACHED_SESSIONS", 1)
++    for _ in range(3):
++        await worker.start_session(uuid4(), uuid4(), {})
++    assert await worker.drop_unused_sessions() == 0
++    assert worker._session_manager.get_active_session_count() == 3
++
++
++# ---- What the user sees ----
++
++@pytest.mark.parametrize("store", ["up", "down"])
++async def test_the_progress_of_the_user_still_has_the_running_session(world, store) -> None:  # noqa: F811
++    worker = await _talked(world, *[NORMAL] * 3)
++    await _pause(world, AFTER_THE_PAUSE)
++    before = await worker.get_user_progress(world.uid)
++    await _pause(world, AFTER_THE_PAUSE)
++    assert await worker.drop_unused_sessions() == 1 and before["total_sessions"] == 1 and before["techniques_used"]
++    if store == "down":
++        worker._session_store.get_active_sessions = _down
++    after = await worker.get_user_progress(world.uid)
++    names = ("total_sessions", "engagement_score", "streak_days")
++    assert [after[n] for n in names] == ([before[n] for n in names] if store == "up" else [0, 0.0, 0])
++    assert set(after["techniques_used"]) == (set(before["techniques_used"]) if store == "up" else set())
++
++
++# ---- The task ----
++
++async def test_the_sweep_goes_on_after_an_error(world, monkeypatch) -> None:  # noqa: F811
++    monkeypatch.setattr(service_module, "MEMORY_SWEEP_SECONDS", 0.01)
++    worker, rounds = world.worker(), []
++
++    async def _round() -> int:
++        rounds.append(1)
++        raise RuntimeError("synthetic")
++    worker.drop_unused_sessions = _round
++    task = asyncio.create_task(worker.run_memory_sweep())
++    await asyncio.sleep(0.2)
++    assert len(rounds) > 1 and not task.done()
++    task.cancel()
++
++
++@pytest.mark.parametrize("has_store", [True, False])
++async def test_the_service_runs_the_sweep_when_it_has_a_store(world, monkeypatch, has_store) -> None:  # noqa: F811
++    runtime = fake_runtime()
++
++    @asynccontextmanager
++    async def _bracket(app, spec):
++        yield runtime
++
++    async def _components(runtime, settings):
++        return SimpleNamespace(orchestrator=world.worker(), llm_client=object(), event_bus=object(),
++                               session_store=world.look if has_store else None, crisis_retrier=None)
++
++    async def _bridge(**kwargs):
++        return object()
++    monkeypatch.setattr(main, "service_runtime", _bracket)
++    monkeypatch.setattr(main, "build_therapy_components", _components)
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", _bridge)
++    async with main.lifespan(FastAPI()):
++        assert ("therapy_memory_sweep" in runtime.background_tasks) is has_store
++        for task in runtime.background_tasks.values():
++            assert not task.done()
++            task.cancel()
+diff --git a/services/therapy_service/tests/test_ws_15_f7_strict_start.py b/services/therapy_service/tests/test_ws_15_f7_strict_start.py
+new file mode 100644
+index 0000000..581da30
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f7_strict_start.py
+@@ -0,0 +1,137 @@
++"""WS-15.F7: what a strict start of the therapy service refuses, and what it says of a setting that nobody reads.
++
++Strict is a service whose own environment or whose bare ``ENVIRONMENT`` is staging or production.
++"""
++from __future__ import annotations
++
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++
++import fakeredis.aioredis
++import pytest
++from fastapi import FastAPI
++from structlog.testing import capture_logs
++
++from services.shared.infrastructure import UnifiedLLMClient
++from services.therapy_service.src import main
++from services.therapy_service.src.infrastructure import event_bridge
++from services.therapy_service.src.infrastructure import repository as repository_module
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.tests.runtime_fakes import (
++    CapturingPublisher,
++    fake_runtime,
++    synthetic_codec,
++)
++from solace_clinical import screen_text
++from solace_infrastructure.runtime import StartupDependencyError
++
++FLAG = "THERAPY_KAFKA_ENABLED"
++each_strict = pytest.mark.parametrize(("own", "bare"), [
++    ("production", "production"), ("staging", "test"), ("development", "production")],
++    ids=["both", "own", "bare"])
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++@pytest.fixture
++def environment(monkeypatch):
++    def _set(own: str, bare: str) -> None:
++        monkeypatch.setenv("THERAPY_ENVIRONMENT", own)
++        monkeypatch.setenv("ENVIRONMENT", bare)
++        monkeypatch.setenv("SERVICE_MEMORY_SERVICE_URL", "http://memory-service:8005")
++    return _set
++
++
++def _runtime(own: str, **parts):
++    parts.setdefault("redis", fakeredis.aioredis.FakeRedis(decode_responses=True))
++    return fake_runtime(event_plane=CapturingPublisher(), environment=own, phi_codec=synthetic_codec(), **parts)
++
++
++# ---- The erasure (AUD-WS-15-3) ----
++
++@each_strict
++@pytest.mark.parametrize("missing", ["treatment_plans", "sessions", "outcomes"])
++async def test_a_strict_start_without_a_repository_that_can_erase_is_refused(
++        monkeypatch, environment, own, bare, missing) -> None:
++    unit_of_work = create_unit_of_work("memory")
++    environment(own, bare)
++
++    async def _no_provider(self) -> None:
++        """A strict client asks for Bedrock."""
++    monkeypatch.setattr(UnifiedLLMClient, "initialize", _no_provider)
++    for name in {"treatment_plans", "sessions", "outcomes"} - {missing}:
++        setattr(unit_of_work, name, SimpleNamespace(delete_user_data=None))
++    setattr(unit_of_work, missing, object())
++    monkeypatch.setattr(repository_module, "create_unit_of_work", lambda **kwargs: unit_of_work)
++    with pytest.raises(StartupDependencyError, match="gdpr_erasure"):
++        await main.build_therapy_components(_runtime(own), main.TherapyServiceAppSettings())
++
++
++@each_strict
++async def test_a_strict_start_without_redis_is_refused(environment, own, bare) -> None:
++    environment(own, bare)
++    with pytest.raises(StartupDependencyError, match="REDIS_URL"):
++        await main.build_therapy_components(_runtime(own, redis=None), main.TherapyServiceAppSettings())
++
++
++# ---- THERAPY_KAFKA_ENABLED (AUD-WS-06-2) ----
++
++@pytest.mark.parametrize("value", ["false", "0", "nonsense"])
++def test_the_old_flag_switches_no_events_off(monkeypatch, value) -> None:
++    """The event plane reads EVENTS_ENABLED only: with the old flag the plane ran and this service gave it no events."""
++    monkeypatch.delenv("EVENTS_ENABLED", raising=False)
++    monkeypatch.setenv(FLAG, value)
++    assert main.TherapyServiceAppSettings().events_enabled is True
++    monkeypatch.setenv("EVENTS_ENABLED", "false")
++    monkeypatch.setenv(FLAG, "true")
++    assert main.TherapyServiceAppSettings().events_enabled is False
++
++
++async def _start(monkeypatch) -> list[dict]:
++    """Run the lifespan without its parts; returns what it logs."""
++    @asynccontextmanager
++    async def _bracket(app, spec):
++        yield fake_runtime()
++
++    async def _components(runtime, settings):
++        return SimpleNamespace(orchestrator=object(), llm_client=object(), event_bus=object(), session_store=None,
++                               crisis_retrier=None)
++
++    async def _bridge(**kwargs):
++        return object()
++    monkeypatch.setattr(main, "service_runtime", _bracket)
++    monkeypatch.setattr(main, "build_therapy_components", _components)
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", _bridge)
++    with capture_logs() as logs:
++        async with main.lifespan(FastAPI()):
++            pass
++    return logs
++
++
++@each_strict
++@pytest.mark.parametrize("value", ["true", "false", ""])
++async def test_a_strict_start_says_that_the_old_flag_is_still_set(monkeypatch, environment, own, bare, value) -> None:
++    """It is no reason to refuse the start: the compose file still sets it (WS-12.13)."""
++    environment(own, bare)
++    monkeypatch.setenv(FLAG, value)
++    [entry] = [e for e in await _start(monkeypatch) if e["event"] == "therapy_ignores_setting"]
++    assert (entry["log_level"], entry["variable"]) == ("warning", FLAG) and "EVENTS_ENABLED" in entry["hint"]
++
++
++@pytest.mark.parametrize(("own", "bare", "is_set"), [("production", "production", False), ("development", "test", True)])
++async def test_nothing_is_said_without_the_flag_or_outside_strict(monkeypatch, environment, own, bare, is_set) -> None:
++    environment(own, bare)
++    monkeypatch.delenv(FLAG, raising=False)
++    if is_set:
++        monkeypatch.setenv(FLAG, "true")
++    assert "therapy_ignores_setting" not in {e["event"] for e in await _start(monkeypatch)}
++
++
++async def test_events_cannot_be_disabled_under_a_strict_bare_environment(monkeypatch, environment) -> None:
++    environment("development", "production")
++    monkeypatch.setenv("EVENTS_ENABLED", "false")
++    with pytest.raises(StartupDependencyError, match="cannot be disabled"):
++        await _start(monkeypatch)
+diff --git a/services/therapy_service/tests/test_ws_15_f7_unreadable_session.py b/services/therapy_service/tests/test_ws_15_f7_unreadable_session.py
+new file mode 100644
+index 0000000..4e582aa
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f7_unreadable_session.py
+@@ -0,0 +1,136 @@
++"""WS-15.F7: a stored session that no longer parses is given up like one whose key is lost.
++
++That is what an older release finds after a rollback, when the newer one has stored a value that it does not know. With an
++error every message of that chat would fail for up to 14 days, and five of them would open the circuit breaker that all
++users share. The real app of this service and the real agent of the orchestrator; synthetic data.
++"""
++from __future__ import annotations
++
++import json
++from uuid import UUID, uuid4
++
++import fakeredis
++import httpx
++import pytest
++
++from services.orchestrator_service.src.agents import configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.infrastructure import clients
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import RiskLevel
++from services.therapy_service.tests.runtime_fakes import AnsweringLLM
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import (
++    CRITICAL_TEXT,
++    ELEVATED_TEXT,
++    NORMAL,
++    _orch,
++    _store,
++)
++from solace_clinical import crisis_resources, screen_text
++from solace_common.request_context import acting_as_user
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++TECHNIQUE = {"technique_id": str(uuid4()), "name": "n", "modality": "a_new_modality", "category": "c", "description": "d"}
++NEWER = {"modality": {"techniques_used": [TECHNIQUE]}, "phase": {"current_phase": "a_new_phase"}}
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    screen_text("warm up")
++
++
++class _Chats:
++    """Chats of several users, from the agent of the orchestrator to one worker of this service."""
++
++    def __init__(self, monkeypatch) -> None:
++        self.server, self.uow = fakeredis.FakeServer(), create_unit_of_work("memory")
++        self.look, self.threads, self.calls = _store(self.server), InMemoryThreadRegistry(), []
++        self.caller = ""
++
++        async def headers(target, *, on_behalf_of=None):
++            self.caller = str(on_behalf_of)
++            return {"Authorization": "Bearer synthetic"}
++        monkeypatch.setattr(clients, "service_auth_headers", headers)
++        app = create_application()
++        app.state.therapy_orchestrator = _orch(self.uow, self.server, llm_client=AnsweringLLM())
++        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++            user_id=self.caller, token_type=TokenType.ACCESS, roles=["user"])
++        transport, calls = httpx.ASGITransport(app=app), self.calls
++
++        class _Noting(httpx.AsyncBaseTransport):
++            async def handle_async_request(self, request):
++                response = await transport.handle_async_request(request)
++                calls.append((request.url.path.rsplit("/", 1)[1], response.status_code))
++                return response
++        configure_agent_runtime(clients=ServiceClientFactory(transport=_Noting()), threads=self.threads)
++
++    async def begin(self, change: dict | None = None, text: str | None = None) -> tuple[UUID, str]:
++        """A user with a running chat, whose stored session has ``change``. Returns the user and their thread."""
++        user, thread = uuid4(), str(uuid4())
++        first = _orch(self.uow, self.server, llm_client=AnsweringLLM())
++        sid = (await first.start_session(user, uuid4(), {})).session_id
++        if text is not None:
++            await first.process_message(sid, user, text, [])
++        if change is not None:
++            key = self.look._session_key(sid)
++            await self.look._client.set(key, json.dumps({**json.loads(await self.look._client.get(key)), **change}))
++        with acting_as_user(str(user)):
++            await self.threads.bind_or_verify(thread_id=thread, user_id=str(user), session_id="s1", channel="rest")
++            await self.threads.set_provider_session(thread, str(user), "therapy", sid)
++        return user, thread
++
++    async def session_of(self, user: UUID, thread: str) -> UUID:
++        return (await self.threads.get_binding(thread, str(user))).therapy_session_id
++
++    async def says(self, user: UUID, thread: str, text: str = NORMAL) -> dict:
++        self.calls.clear()
++        state = create_initial_state(str(user), "s1", text, thread_id=thread, turn_id=str(uuid4()))
++        state["intent"] = "coping_strategy"
++        with acting_as_user(str(user)):
++            return await TherapyAgent().process(state)
++
++
++@pytest.fixture
++def chats(monkeypatch) -> _Chats:
++    return _Chats(monkeypatch)
++
++
++@pytest.mark.parametrize("change", NEWER.values(), ids=NEWER)
++async def test_the_chat_goes_on_in_a_new_session(chats, change) -> None:
++    user, thread = await chats.begin(change)
++    # The answer of the new session, which says that the store had to be left aside once.
++    assert (await chats.says(user, thread)).get("degraded") == ["session_store_unavailable"]
++    assert chats.calls == [("message", 404), ("start", 201), ("message", 200)]
++    for _ in range(2):
++        assert not (await chats.says(user, thread)).get("degraded")
++        assert chats.calls == [("message", 200)]
++
++
++async def test_such_sessions_do_not_take_the_therapy_from_anybody_else(chats) -> None:
++    for _ in range(6):  # five failures in a row open the breaker
++        await chats.says(*await chats.begin(NEWER["modality"]))
++    assert not (await chats.says(*await chats.begin())).get("degraded")
++    assert chats.calls == [("message", 200)]
++
++
++@pytest.mark.parametrize("change", NEWER.values(), ids=NEWER)
++async def test_the_new_session_knows_the_risk_of_the_person(chats, change) -> None:
++    """Nobody can read it in the session that is given up; the record of the person has it."""
++    user, thread = await chats.begin(change, text=ELEVATED_TEXT)
++    lost = await chats.session_of(user, thread)
++    await chats.says(user, thread)
++    sid = await chats.session_of(user, thread)
++    assert sid != lost and (await chats.look.get_session(sid)).current_risk == RiskLevel.ELEVATED
++
++
++@pytest.mark.parametrize("change", NEWER.values(), ids=NEWER)
++async def test_a_crisis_in_such_a_session_is_answered_at_once(chats, change) -> None:
++    worker = _orch(chats.uow, chats.server, llm_client=AnsweringLLM())
++    user, thread = await chats.begin(change)
++    result = await worker.process_message(await chats.session_of(user, thread), user, CRITICAL_TEXT, [])
++    assert result.success and all(r["contact"] in result.response_text for r in crisis_resources("en-US"))
+diff --git a/services/therapy_service/tests/test_ws_15_f7_window_over_all_chats.py b/services/therapy_service/tests/test_ws_15_f7_window_over_all_chats.py
+new file mode 100644
+index 0000000..121c4cc
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws_15_f7_window_over_all_chats.py
+@@ -0,0 +1,92 @@
++"""WS-15.F7: the window after a risk is one for all chats of the person, also once it is over.
++
++The turns that end it can be used up in another chat than that of the risk. The session of the risk then has an old count,
++and may not bring the window back days later. Synthetic data; the texts at risk are the constants of older tests, or come
++from the shared phrase set by level.
++"""
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from services.therapy_service.src.domain.service import watch_runs
++from services.therapy_service.src.schemas import RiskLevel
++from services.therapy_service.tests.test_ws_15_f2_crisis_watch import _lists
++from services.therapy_service.tests.test_ws_15_f5_risk_belongs_to_the_person import (  # noqa: F401
++    CRISIS_PROMPT,
++    CRITICAL_TEXT,
++    ELEVATED_TEXT,
++    NORMAL,
++    _warm_lexicon,
++    _World,
++    low_text,
++    world,
++)
++
++DAYS = 3 * 1440
++each_text = pytest.mark.parametrize("text", [ELEVATED_TEXT, CRITICAL_TEXT], ids=["elevated", "critical"])
++
++
++async def _window_used_up_elsewhere(world: _World, here, there, text: str):  # noqa: F811
++    """A risk in chat A, its three turns in chat B, and the end of its time. Returns the two sessions."""
++    first, second = await world.begin(here), await world.begin(there)
++    await world.says(here, first, text)
++    await world.prompts(there, 3, second)
++    await world.pause(31)
++    assert await world.prompts(there, 1, second) == [False]
++    return first, second
++
++
++async def _comes_back(world: _World, worker, sid) -> None:  # noqa: F811
++    """The first message after the pause ends the session, and the caller starts the next one."""
++    assert (await world.says(worker, sid)).error_code == "SESSION_NOT_FOUND"
++    world.sid = sid
++    await world.again(worker)
++
++
++@pytest.mark.parametrize("workers", ["one", "two"])
++@each_text
++async def test_the_next_session_of_the_chat_of_the_risk_starts_no_old_window_again(world, text, workers) -> None:  # noqa: F811
++    here = world.worker()
++    there = here if workers == "one" else world.worker()
++    first, _ = await _window_used_up_elsewhere(world, here, there, text)
++    await world.pause(DAYS)
++    await _comes_back(world, here, first)
++    world.llm.prompts.clear()
++    replies = [(await world.says(here, world.sid)).response_text for _ in range(4)]
++    assert [prompt == CRISIS_PROMPT for prompt in world.llm.prompts] == [False] * 4
++    assert not any(map(_lists, replies))
++    assert (await world.stored()).current_risk is not RiskLevel.NONE  # the record of the risk stays
++
++
++async def test_a_low_message_after_the_window_is_low(world, low_text) -> None:  # noqa: F811
++    """In a watch it counts as ELEVATED and starts a new window for every chat."""
++    worker = world.worker()
++    first, second = await _window_used_up_elsewhere(world, worker, worker, CRITICAL_TEXT)
++    await world.pause(DAYS)
++    await _comes_back(world, worker, first)
++    assert (await world.says(worker, world.sid, low_text)).risk_level is RiskLevel.LOW
++    assert await world.prompts(worker, 1) == [False]
++
++
++async def test_the_session_of_the_risk_itself_stays_strict_and_its_watch_ends(world) -> None:  # noqa: F811
++    """While it lives it is written under the crisis instructions (WS-15.F5), but the watch is that of the person."""
++    worker = world.worker()
++    first, _ = await _window_used_up_elsewhere(world, worker, worker, CRITICAL_TEXT)
++    assert await world.prompts(worker, 1, first) == [True]
++    assert not watch_runs(await world.stored(first))
++
++
++async def test_a_risk_of_which_nobody_knows_the_time_keeps_the_strict_side(world) -> None:  # noqa: F811
++    """The value of an older version, in a session that has no window. That another risk of the person is over says nothing
++    about this one."""
++    _, second = await _window_used_up_elsewhere(world, world.worker(), world.workers[0], ELEVATED_TEXT)
++    key = world.look._session_key(second)
++    stored = json.loads(await world.look._client.get(key))
++    old = {name: value for name, value in stored.items() if not name.startswith(("crisis_watch_", "checkin_", "risk_"))}
++    await world.look._client.set(key, json.dumps({**old, "current_risk": RiskLevel.HIGH.value}))
++    await world.pause(DAYS)
++    worker = world.worker()
++    await _comes_back(world, worker, second)
++    assert await world.prompts(worker, 4) == [True] * 4
+diff --git a/src/solace_clinical/__init__.py b/src/solace_clinical/__init__.py
+index 3bd22c6..79d4a72 100644
+--- a/src/solace_clinical/__init__.py
++++ b/src/solace_clinical/__init__.py
+@@ -2,8 +2,8 @@
+ 
+ The one shared definition of crisis-screening text normalization, the risk categories,
+ max-only risk fusion (MVP-030, D-05), crisis lexicon v1 and ``screen_text`` (D-05 provisional),
+-the per-locale versioned crisis resources (D-29) and the ``escalation_reason`` format (IF-06,
+-crisis-review F10). No I/O at import; the lexicon file is read once, on the first ``screen_text``
++the per-locale versioned crisis resources (D-29), the ``escalation_reason`` format (IF-06,
++crisis-review F10) and the published score bands of the questionnaires (WS-15.F7). No I/O at import; the lexicon file is read once, on the first ``screen_text``
+ or ``load_lexicon`` call, and cached.
+ """
+ 
+@@ -26,6 +26,7 @@ from .resources import (
+     served_locale,
+     supported_locales,
+ )
++from .score_bands import SCORE_BANDS, band_of, score_band
+ from .screen import ScreenResult, screen_text
+ 
+ __all__ = [
+@@ -58,4 +59,8 @@ __all__ = [
+     "ESCALATION_REASON_PATTERN",
+     "format_escalation_reason",
+     "parse_escalation_reason",
++    # Score bands of the questionnaires
++    "SCORE_BANDS",
++    "band_of",
++    "score_band",
+ ]
+diff --git a/src/solace_clinical/score_bands.py b/src/solace_clinical/score_bands.py
+new file mode 100644
+index 0000000..a510acc
+--- /dev/null
++++ b/src/solace_clinical/score_bands.py
+@@ -0,0 +1,27 @@
++"""The published score bands of the questionnaires: one table for every service (WS-15.F7; docs/CLINICAL-VALIDATION.md
++sections 1.1 to 1.3). The 10-item screener of the diagnosis service is another instrument than the PCL-5 here, and has
++halved cutoffs of its own."""
++from __future__ import annotations
++
++from collections.abc import Mapping, Sequence
++from types import MappingProxyType
++
++# Of each band the first score and the name, from the lowest score up.
++SCORE_BANDS: Mapping[str, tuple[tuple[int, str], ...]] = MappingProxyType({
++    "phq9": ((0, "minimal"), (5, "mild"), (10, "moderate"), (15, "moderately_severe"), (20, "severe")),
++    "gad7": ((0, "minimal"), (5, "mild"), (10, "moderate"), (15, "severe")),
++    "pcl5": ((0, "below_clinical"), (33, "clinical")),
++})
++
++
++def band_of(score: float, bands: Sequence[tuple[float, str]]) -> str:
++    """The name of the last of ``bands`` whose first score is not above ``score``; the lowest one for anything less."""
++    return next((name for first, name in reversed(bands) if score >= first), bands[0][1])
++
++
++def score_band(questionnaire: str, score: float) -> str:
++    """The published band of a total score. ``ValueError`` for a fraction: the items are whole numbers, so such a score
++    is no total of them, and nobody published what lies between two bands."""
++    if not float(score).is_integer():
++        raise ValueError(f"a {questionnaire} score must be a whole number")
++    return band_of(score, SCORE_BANDS[questionnaire])
+diff --git a/tests/clinical/test_ws15_f7_score_bands.py b/tests/clinical/test_ws15_f7_score_bands.py
+new file mode 100644
+index 0000000..4a866f8
+--- /dev/null
++++ b/tests/clinical/test_ws15_f7_score_bands.py
+@@ -0,0 +1,95 @@
++"""WS-15.F7: the bands of PHQ-9, GAD-7 and PCL-5 are the published ones, in one table that every service reads.
++
++Published: PHQ-9 0-4, 5-9, 10-14, 15-19, 20-27 (Kroenke 2001); GAD-7 0-4, 5-9, 10-14, 15-21 (Spitzer 2006); the 20-item
++PCL-5 with a cutoff of 33 (National Center for PTSD: 31 to 33). Synthetic scores.
++"""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import pytest
++
++from services.diagnosis_service.src.domain.severity import SeverityAssessor
++from services.diagnosis_service.src.domain.value_objects import SeverityScore
++from services.therapy_service.src.domain.progress import (
++    InstrumentConfig,
++    InstrumentType,
++    ProgressTracker,
++)
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.domain.value_objects import OutcomeMeasure
++from services.therapy_service.src.schemas import OutcomeInstrument, SteppedCareLevel
++from solace_common.enums import SeverityLevel
++
++# The first and the last score of every band, as published.
++PHQ9 = {"minimal": (0, 4), "mild": (5, 9), "moderate": (10, 14), "moderately_severe": (15, 19), "severe": (20, 27)}
++GAD7 = {"minimal": (0, 4), "mild": (5, 9), "moderate": (10, 14), "severe": (15, 21)}
++PCL5 = {"below_clinical": (0, 32), "clinical": (33, 80)}
++CARE = dict(zip(PHQ9, SteppedCareLevel, strict=True))
++
++
++def _scores(bands: dict[str, tuple[int, int]]) -> list[tuple[int, str]]:
++    return [(score, label) for label, (first, last) in bands.items() for score in range(first, last + 1)]
++
++
++@pytest.mark.parametrize(("score", "label"), _scores(PHQ9))
++def test_every_reader_puts_a_phq9_score_into_its_published_band(score: int, label: str) -> None:
++    level = SeverityLevel(label.upper())
++    assert InstrumentConfig.get_severity_label(InstrumentType.PHQ9, score) == label
++    assert OutcomeMeasure(uuid4(), OutcomeInstrument.PHQ9, score).severity_category is level
++    assert SeverityScore.from_phq9(score).level is level is SeverityAssessor()._interpret_phq9(score)
++    assert TreatmentPlanner.calculate_stepped_care_level(score) is CARE[label]
++
++
++@pytest.mark.parametrize(("score", "label"), _scores(GAD7))
++def test_every_reader_puts_a_gad7_score_into_its_published_band(score: int, label: str) -> None:
++    level = SeverityLevel(label.upper())
++    assert InstrumentConfig.get_severity_label(InstrumentType.GAD7, score) == label
++    assert OutcomeMeasure(uuid4(), OutcomeInstrument.GAD7, score).severity_category is level
++    assert SeverityScore.from_gad7(score).level is level is SeverityAssessor()._interpret_gad7(score)
++
++
++@pytest.mark.parametrize(("score", "label"), _scores(PCL5))
++def test_a_pcl5_score_at_the_cutoff_is_clinical_wherever_it_is_read(score: int, label: str) -> None:
++    measure = OutcomeMeasure(uuid4(), OutcomeInstrument.PCL5, score)
++    assert measure.is_clinical is (label == "clinical")
++    assert measure.severity_category is {"clinical": SeverityLevel.MODERATE, "below_clinical": SeverityLevel.MILD}[label]
++    assert InstrumentConfig.get_severity_label(InstrumentType.PCL5, score) == label
++
++
++@pytest.mark.parametrize("instrument", [i for i in OutcomeInstrument if i in OutcomeMeasure.INSTRUMENT_CONFIG])
++def test_the_band_changes_at_the_clinical_cutoff_and_not_one_score_later(instrument: OutcomeInstrument) -> None:
++    """The same slip was in every other table of the therapy service: the label and ``is_clinical`` contradicted each other."""
++    cutoff = OutcomeMeasure.INSTRUMENT_CONFIG[instrument]["clinical_cutoff"]
++    below, at = (OutcomeMeasure(uuid4(), instrument, score) for score in (cutoff - 1, cutoff))
++    assert below.is_clinical is not at.is_clinical
++    assert below.severity_category is not at.severity_category
++
++
++@pytest.mark.parametrize(("instrument", "last", "below", "above"), [
++    (InstrumentType.ORS, 24.9, "clinical", "non_clinical"), (InstrumentType.SRS, 35.9, "at_risk", "good")])
++def test_the_scales_of_the_session_read_a_tenth_of_a_point(instrument, last, below, above) -> None:
++    """ORS and SRS are marked on a line of 10 cm, so a fraction is a real score there."""
++    cutoff = InstrumentConfig.get_config(instrument)["clinical_cutoff"]
++    assert [InstrumentConfig.get_severity_label(instrument, s) for s in (last, cutoff)] == [below, above]
++
++
++def test_the_who5_keeps_its_published_bands() -> None:
++    """At or below 28 counts as low, and at or below 50 as moderate."""
++    labels = [InstrumentConfig.get_severity_label(InstrumentType.WHO5, s) for s in (0, 28, 32, 48, 52, 100)]
++    assert labels == ["low", "low", "moderate", "moderate", "high", "high"]
++
++
++@pytest.mark.parametrize("instrument", [InstrumentType.PHQ9, InstrumentType.GAD7, InstrumentType.PCL5])
++@pytest.mark.parametrize("score", [4.5, 9.9, 100.5, float("nan")])
++def test_a_fraction_of_a_questionnaire_is_refused_and_leaves_nothing(instrument, score) -> None:
++    tracker, user = ProgressTracker(), uuid4()
++    with pytest.raises(ValueError, match="whole number"):
++        tracker.record_score(user, instrument, score)
++    assert tracker.get_user_scores(user) == tracker.get_all_metrics(user) == []
++
++
++@pytest.mark.parametrize("instrument", [OutcomeInstrument.PHQ9, OutcomeInstrument.GAD7, OutcomeInstrument.PCL5])
++def test_an_outcome_measure_refuses_a_fraction(instrument) -> None:
++    with pytest.raises(ValueError, match="whole number"):
++        OutcomeMeasure(uuid4(), instrument, 4.5)
+diff --git a/tests/realinfra/therapy-service/test_ws_15_f7_sessions_in_memory_redis.py b/tests/realinfra/therapy-service/test_ws_15_f7_sessions_in_memory_redis.py
+new file mode 100644
+index 0000000..10b14a1
+--- /dev/null
++++ b/tests/realinfra/therapy-service/test_ws_15_f7_sessions_in_memory_redis.py
+@@ -0,0 +1,59 @@
++"""WS-15.F7: a session leaves the memory of one worker and comes back from a real Redis, encrypted, on the next message."""
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from datetime import timedelta
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++import redis.asyncio
++
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.src.schemas import RiskLevel
++from solace_security.phi_codec import PHICodec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def worker(redis_url) -> AsyncIterator[TherapyOrchestrator]:
++    codec = PHICodec(active_key_id="test-k1", keys={"test-k1": b"\x01" * 32}, search_salt=b"s" * 16, allow_plaintext=False)
++    client = redis.asyncio.Redis.from_url(redis_url, decode_responses=True)
++    yield TherapyOrchestrator(
++        technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++        unit_of_work=create_unit_of_work("memory"), session_store=RedisSessionRepository(client=client, codec=codec))
++    await client.aclose()
++
++
++async def _unused(worker: TherapyOrchestrator, by: timedelta) -> None:
++    for session_id in worker._session_manager._last_used:
++        worker._session_manager._last_used[session_id] -= by.total_seconds()
++
++
++async def test_a_session_at_risk_leaves_the_memory_and_comes_back_whole(worker) -> None:
++    user = uuid4()
++    sid = (await worker.start_session(user, uuid4(), {"diagnosis": "Anxiety"})).session_id
++    await worker.process_message(sid, user, "synthetic words", [], reported_risk=RiskLevel.HIGH)
++    session = worker._session_manager.get_session(sid)
++    await _unused(worker, timedelta(minutes=91))
++    assert await worker.drop_unused_sessions() == 1 and worker._session_manager.get_active_session_count() == 0
++    assert "synthetic words" not in await worker._session_store._client.get(worker._session_store._session_key(sid))
++    assert await worker._load_session(sid) == session and session.current_risk is RiskLevel.HIGH
++
++
++async def test_a_session_that_another_worker_has_removed_goes_and_a_lost_one_with_a_risk_stays(worker) -> None:
++    user, store = uuid4(), worker._session_store
++    ended, lost = [(await worker.start_session(user, uuid4(), {})).session_id for _ in range(2)]
++    await worker.process_message(lost, user, "synthetic words", [], reported_risk=RiskLevel.HIGH)
++    await store.remove_session(ended)
++    await store._client.delete(store._session_key(lost), store._version_key(lost))
++    await _unused(worker, timedelta(minutes=91))
++    assert await worker.drop_unused_sessions() == 1
++    assert [s.session_id for s in worker._session_manager.get_user_sessions(user)] == [lost]

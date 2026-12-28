@@ -2,7 +2,7 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-> **PAUSED again on the owner's word (2026-12-28, 19:30 UTC; it ran from 18:17). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`); the
+> **Final round RUNNING again since 2026-12-28, 21:03 UTC (owner's word). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`); the
 > fixes of the final round are not landed, they are saved as patches.
 >
 > - **Joined, not landed:** worktree `w4fix` (`wip/full/w4fix.patch`): WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7; the merge tests of all six are done and green.
@@ -12,23 +12,21 @@ Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-2
 >   WS-17.F3 (review after fix round 1), WS-06.F10 and WS-04.F6 (implementation). In the same session: `Workflow` with `resumeFromRunId` (run ids in `wip/README.md`). In a new one: apply the patch in a worktree on its base and
 >   start the lane again with `task-lane-w3.js`; tell the implementer that its edits are there.
 > - **Not started, in this order:** WS-09.F7 (LLM on Bedrock, after WS-11.F6), WS-03.F10 (the three AWS parts as one), WS-15.F7, WS-01.F6 (image scan), WS-12.F7 (documents),
->   WS-09.F6 (tests), WS-03.F11 (full disk), WS-11.F7 (session events), WS-13.F12 (page for clinicians, after WS-13.F11). Points and rulings of each lane:
+>   WS-09.F6 (tests), WS-03.F11 (full disk), WS-11.F7 (session events), WS-13.F12 (page for clinicians, brief written, after WS-13.F11). Points and rulings of each lane:
 >   `reviews/final-round/lanes.json`; `mkfinal.py` there makes the briefs from `hunt-confirmed.json` and `audit-confirmed.json`.
 > - **Then:** join, full test round, live run in strict and dev (all of `tests/e2e`: registration now needs an admission in strict), landing in one commit, a rehearsal of the release gate.
 > - 16 cases of `tests/scripts/test_aws_setup.py` are red in `w4fix` on purpose until WS-03.F10.
 
-## 1. Where things stand (20:35 UTC, 2026-12-27)
+## 1. Where things stand (21:05 UTC, 2026-12-28)
 
-- **Owner's words (18:59 UTC):** no pull request for now; prove that W1 to W5 are complete; hunt for critical bugs; prepare the scripts for AWS. No AWS run and no clinical sign-off for now. [ledger 18:59]
-- **Branch:** `claude/sleepy-bell-1va8qc`; HEAD is `46701e5` ("Final round after W5 under way"). W0 to W5 are on the branch. `main` is `1a720d3` and is untouched. No pull request. [git log]
-- **Tracker (set by the controller):** 331 of 334 done; 1 in review; 1 in progress; 1 to do. [tracker]
-- **Completeness audit:** 398 tasks checked; 360 with proof; 31 with a gap; 4 superseded; 3 for the owner. 97 real gaps, 8 important. Of 768 unticked hand-offs, about 50 were open. [`reviews/final-round/completeness-audit.json`]
-- **Bug hunt:** 14 important and 21 minor findings so far. The area "tests" and a second round are still running (`wf_854c8fab-e99`). [`reviews/final-round/bug-hunt.json`]
-- **Running:** WS-03.F8 and WS-03.F9 (AWS); WS-12.F6; WS-13.F10; WS-14.F7; WS-11.F6.
-- **Waiting, in this order:** WS-13.F11; WS-08.F6; WS-06.F10; WS-04.F6; WS-17.F3; WS-15.F7; WS-01.F6 (image scan); WS-05.F5 (AWS host side, after WS-03.F8); WS-12.F7 (documents); WS-11.F7 (session events); WS-09.F6 (missing tests); WS-13.F12 (page for clinicians, after WS-13.F10 and WS-13.F11). Briefs are in `exec-state/briefs/`; those not yet written are made from the findings.
-- **First real image scan:** 182 findings, 84 with a fix (`reviews/final-round/scan/`). [controller]
-- **Resume:** `exec-state/wip/README.md` names each running lane, its base and its patch. [controller]
-- **After the lanes:** join; full test round; live run; a rehearsal of the release gate on local Docker; landing. No pull request. [controller]
+- **The block at the top of this file is the newest state. Read it first.** HEAD is `26228fc` (paused on the owner's word). `main` is `1a720d3`; do not touch it. No pull request, no AWS run, no clinical sign-off for now. [git log; owner]
+- **Bug hunt over W1 to W5 is closed** (`reviews/final-round/bug-hunt.json`): 64 findings; 57 confirmed (20 important, 37 minor); 7 refuted. [ledger 2026-12-27 23:03]
+- **Completeness audit** (`reviews/final-round/completeness-audit.json`): 398 tasks; 97 real gaps; 8 important. [ledger]
+- **Joined in worktree `w4fix`, all merge tests green, NOT landed on the branch:** WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7. [ledger; block above]
+- **Owner pauses:** the work paused 01:06 to 18:17 UTC and 19:30 to 21:03 UTC on 2026-12-28. The machine restarted both times; nothing was lost. [ledger]
+- **Running:** WS-12.F6 (fix round 1); WS-13.F11 and WS-17.F3 (review after fix round 1); WS-11.F6 (fix round 2); WS-06.F10 and WS-04.F6 (implementation). [controller]
+- **Not started, in this order:** WS-09.F7, WS-03.F10, WS-15.F7, WS-01.F6, WS-12.F7, WS-09.F6, WS-03.F11, WS-11.F7, WS-13.F12. [controller]
+- **Owner only, unchanged:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch. [owner]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -46,10 +44,7 @@ Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-2
 
 ## 3. What is running now
 
-The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes still running from before may finish; no new W4 or W5 lane starts until the testing round is done. At 23:20 UTC the controller reports:
-- **Follow-up lanes (on `w3fu`):** WS-06.F3, WS-15.F2, WS-13.F4, WS-12.F5, WS-12.F4 (with them), WS-13.F6 (in review).
-- **Bug round:** `wf_23990543-f52` (read only).
-- **Still running from before:** WS-04.13, WS-03.12, WS-03.11, WS-03.17, WS-13.17, WS-16.20.
+The lanes are paused or in review as listed above. Each lane's base and patch are in `exec-state/wip/README.md`. The six lanes in the block resume with `resumeFromRunId` (run ids in `wip/README.md`). Joined, not landed: the six in `w4fix` (`wip/full/w4fix.patch`).
 
 ## 4. Held patches and landed history
 
@@ -57,13 +52,13 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt`. Lanes s
 - **Controller join patches** (`W4-JOIN-*.patch`): see section 1. They land with W4.
 - **Landed history:** the patches of tasks now on the branch stay in `pending/` as history. Do not apply them again.
 
-## 5. Next steps
+## 5. Next steps (in line with the block at the top)
 
-1. Finish the running lanes (see section 1); each lane's base and patch are in `exec-state/wip/README.md`.
-2. Work the waiting lanes in the order listed in section 1, and write any missing brief from its findings.
-3. Join all lanes; the full test round; a live run; a rehearsal of the release gate on local Docker.
-4. Land on the session branch in one commit (the controller's). No pull request.
-5. Owner only: WS-05.19 (AWS gate; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; the SMS provider under a BAA; the pilot user list. After the launch: X-15 and X-04.
+1. Finish the six running lanes (WS-12.F6, WS-13.F11, WS-17.F3, WS-11.F6, WS-06.F10, WS-04.F6); then join the six `w4fix` lanes.
+2. Raise the limit of `test_promtool_rule_unit_tests_pass` from 180 s to fit a busy machine (about 200 s); same result with the landed rules.
+3. Work the not-started list in this order: WS-09.F7, WS-03.F10, WS-15.F7, WS-01.F6 (image scan), WS-12.F7, WS-09.F6, WS-03.F11, WS-11.F7, WS-13.F12. Write each missing brief from its findings.
+4. Join all; the full test round; a live run; a release-gate rehearsal on local Docker; landing on the session branch (the controller's). No pull request.
+5. Owner only: WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06. After the launch: X-15 and X-04.
 
 ## 6. Waiting for the owner (other work continues)
 

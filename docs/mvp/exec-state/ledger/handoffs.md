@@ -684,19 +684,19 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-02.8) On the merge, re-run the W1 suites, because every service uses this code. (checked in the final round, 2026-12-27)
 - [x] (from WS-11.3) Owner of bootstrap.py (WS-04.8 or a fix task): replace asyncio.wait_for in _run_check with asyncio.wait plus cancel, so /ready answers 503 while Postgres is silent. Code and the one-line extra real-infrastructure test are in the report.
 - [ ] (from WS-11.3) Env contract and compose owner: ORCHESTRATOR_TRUSTED_PROXY_HOPS has no reader any more. Remove it from docker-compose.yml, docker-compose.prod.yml and env-contract.yaml, together with the assertions in tests/deploy/test_mvp_225_cors_origins.py and tests/security/test_config_secrets_hardening.py.
-- [ ] (from WS-11.3) Compose owner: the orchestrator has five more shutdown steps (safety_check_client, crisis_watch_flush, crisis_publish_flush, crisis_publish_retry, peer_http) and one less (rate_limit_redis). The 60 s stop grace was sized for six steps of 5 s.
+- [x] (from WS-11.3) Compose owner: the orchestrator has five more shutdown steps (safety_check_client, crisis_watch_flush, crisis_publish_flush, crisis_publish_retry, peer_http) and one less (rate_limit_redis). The 60 s stop grace was sized for six steps of 5 s.
 - [x] (from WS-11.3) Owner of docs/API-HANDOFF.md: document the chat limit of 30 a minute and the crisis key of the 429 (object, null = screened and nothing found, missing = not screened).
 - [x] (from WS-11.3) WS-13 / security: check that the pager groups repeated crisis events of one user, because refused messages are not limited in number.
 - [x] (from WS-11.3) WS-07 owner: the docstring of test_a_hand_mounted_limiter_gives_the_crisis_resources_too still names WS-11.3. (checked in the final round, 2026-12-27)
 - [x] (from WS-11.3) Owner of bootstrap.py (WS-04.8 or a named fix task): apply the _run_check change in the report (asyncio.wait without awaiting the cancelled check), with a tests/bootstrap case for a check that ignores cancellation. Then add the Postgres outage line to the Kafka case in tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py; the report has both texts.
-- [ ] (from WS-11.3) Compose owner: the orchestrator now has six more shutdown steps (refused_screens is new in this round) and one less; the 60 s stop grace was sized for six steps of 5 s.
+- [x] (from WS-11.3) Compose owner: the orchestrator now has six more shutdown steps (refused_screens is new in this round) and one less; the 60 s stop grace was sized for six steps of 5 s.
 - [x] (from WS-11.3) Observability owner: alert on the critical log events chat_refused_message_not_screened and chat_refused_messages_left_at_stop. (checked in the final round, 2026-12-27)
 - [x] (from WS-11.3) Owner of services/orchestrator_service/src/api.py: the same silent failure exists for messages that the route itself refuses. When the client has left and _page_refused then raises, _background_ended drops the exception; _owned_threads starts a page and never looks at it. Suggested: log a critical line in _page_refused.
 - [x] (from WS-11.3) The hand-offs of the earlier rounds stand unchanged in the report: TRUSTED_PROXY_HOPS env rows, stop grace in compose, API-HANDOFF.md, grouping of pages per user in WS-13, and the docstring for the WS-07 owner. (checked in the final round, 2026-12-27)
-- [ ] (from WS-10.11) Env contract owner: add a row for ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS (default 10, maximum 10); ORCHESTRATOR_SUPERVISOR_LLM_TIMEOUT_SECONDS from WS-10.7 has none either.
+- [x] (from WS-10.11) Env contract owner: add a row for ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS (default 10, maximum 10); ORCHESTRATOR_SUPERVISOR_LLM_TIMEOUT_SECONDS from WS-10.7 has none either.
 - [x] (from WS-10.11) WS-10.13 edits chat_agent.py next: keep the degraded argument of _build_state_update on the template path. (checked in the final round, 2026-12-27)
 - [x] (from WS-10.11) Orchestrator agents (WS-10/WS-11 owner): check the settings of the therapy, safety, personality, diagnosis and assessment agents at start-up, as the chat agent now does. The safety agent comes first. (checked in the final round, 2026-12-27)
-- [ ] (from WS-10.11) Env contract (WS-03/WS-05 owner), still open from the first round: ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS has no row. A value above 10 now stops the service from starting, so the row should state the maximum.
+- [x] (from WS-10.11) Env contract (WS-03/WS-05 owner), still open from the first round: ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS has no row. A value above 10 now stops the service from starting, so the row should state the maximum.
 - [x] (from WS-08.4) Owner of scripts/ci/suites.py, before merge: list each tests/realinfra/<dir> as its own entry in REALINFRA_PATHS, so that each runs in its own process. (checked in the final round, 2026-12-27)
 - [x] (from WS-08.4) WS-08.5: in RedisSessionManager.update_activity also EXPIRE the index with _index_ttl, or the index can end before the session.
 - [x] (from WS-08.4) WS-08.5: check the token type before the revocation checks in verify_token; a revoked access token sent to /auth/refresh still reaches the reuse branch.
@@ -1169,7 +1169,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-11.8) WS-11.12: use factory.agent_client("memory-service"); its limit is 8 s unless the call passes timeout_seconds.
 - [x] (from WS-11.8) WS-11.13: AgentCallTimeout maps to 'timeout'; AgentCallUnavailable (breaker open), httpx.RequestError and 5xx map to 'unavailable'. BaseServiceClient and MemoryServiceClient have no production caller left.
 - [x] (from WS-11.8) Env contract owner: ORCHESTRATOR_AGENT_TIMEOUT_SECONDS is read now, allowed above 0 and up to 10. ORCHESTRATOR_{THERAPY,DIAGNOSIS,PERSONALITY,ASSESSMENT}_AGENT_TIMEOUT_SECONDS and _MAX_RETRIES have no effect any more.
-- [ ] (from WS-11.8) Compose owner: the orchestrator has one more shutdown step, agent_clients; check the stop grace.
+- [x] (from WS-11.8) Compose owner: the orchestrator has one more shutdown step, agent_clients; check the stop grace.
 - [x] (from WS-11.8) Closed here: both WS-11.2 hand-offs to WS-11.8, the blocking one from WS-10.14, the WS-16.F2 one about the 8 s limit, and the clients.py half of those from WS-12.10 and WS-12.11.
 - [x] (from WS-11.8) Still open from WS-10.11: the agents' settings are not checked at start-up. A bad one costs that agent its reply on every turn and logs an error line.
 - [x] (from WS-11.8) WS-10.F1 or controller: the hand-off on test_mvp_161_guard_different_threads_still_run_concurrently (test_mvp_018_turn_scoped_state.py) is not done, because that file is not declared here. The test passed in this run. (checked in the final round, 2026-12-27)
@@ -1181,7 +1181,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-11.12) Compose owner: one more orchestrator shutdown step, memory_writes (up to 4 s).
 - [ ] (from WS-11.12) Alert owner: no rule reads solace_orchestrator_memory_write_failures_total.
 - [x] (from WS-11.12) WS-11.14: _answer with writer and background starts one write per item, side by side. For the order of a batch, give its items one _OrderedWrites and add them after the response. In tests use `with TestClient(app) as client` and client.portal.call(api.finish_memory_writes).
-- [ ] (from WS-11.12) Compose owner: one more shutdown step, memory_writes, 4 s at most for REST and WebSocket together; the drain of the requests does not grow.
+- [x] (from WS-11.12) Compose owner: one more shutdown step, memory_writes, 4 s at most for REST and WebSocket together; the drain of the requests does not grow.
 - [ ] (from WS-11.12) WS-17.17 (verify the two contract files) and the alert owner (no rule reads solace_orchestrator_memory_write_failures_total): unchanged from round 1.
 - [x] (from WS-05.11) WS-11.7 or the owner of run_turn, before the W2 barrier: measure the crisis budget from the arrival of the request, or take the registry wait out of it; then run both postgres_outage cases again (this was the R-17 re-run).
 - [x] (from WS-05.11) WS-11.9, 11.10, 11.11, 11.12: the last one to land removes the two entries of test_verified_user_holds_five_turn_rest_and_ws_chats ([rest], [ws]).
@@ -1267,7 +1267,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-11.10) WS-16.12: unchanged from the report. The five contract files are ready, with the seed ids named there; it removes the entry orchestrator-diagnosis.
 - [x] (from WS-11.10) Owner of handoffs.md:120 (more than one worker or replica): before test_mvp_170_one_orchestrator_process_is_deployed is changed, count the open sockets over all processes. Also store a mark for the thread before each /assess, cleared by a calm answer, that end_provider_sessions reads. (checked in the final round, 2026-12-27)
 - [x] (from WS-11.14) WS-05 / WS-11.15: /batch semantics are settled for batch.post.json and the API document: at most 10 items (422 VALIDATION_ERROR), two at a time, per-item {error, crisis?} for a foreign thread, answers in request order.
-- [ ] (from WS-11.14) WS-07: one rate-limit token still covers ten messages; not changed here.
+- [x] (from WS-11.14) WS-07: one rate-limit token still covers ten messages; not changed here.
 - [x] (from WS-11.14) WS-05 / WS-11.15: the /batch semantics have changed for batch.post.json and the API document. A batch with a crisis is answered after 2.9 s at the latest, and items that are not done carry turn_timeout.
 - [x] (from WS-11.14) WS-11 follow-up: in api._answer, start the page of a failed /chat turn before its traceback is logged. (checked in the final round, 2026-12-27)
 - [x] (from WS-11.14) WS-05 / WS-11.15: a cut /batch item can now carry a crisis object that its turn found, together with turn_timeout; the response schema is unchanged.

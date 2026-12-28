@@ -68,10 +68,42 @@ index 0000000..3cb8975
 +      - name: Run the unit suites
 +        run: python scripts/ci/run_suites.py --tier unit
 diff --git a/Caddyfile b/Caddyfile
-index 82fce96..8d8065c 100644
+index 82fce96..d6d8b2e 100644
 --- a/Caddyfile
 +++ b/Caddyfile
-@@ -112,27 +112,36 @@
+@@ -45,8 +45,11 @@
+     # When read_body fires, Go cancels the request, and Caddy 2.8 answers a cancelled proxy request with an
+     # empty 200. So each app proxy has flush_interval -1, which ignores that cancel: the client gets a 5xx.
+     # A request that arrived whole is then also finished when its client leaves.
++    # Headers: 431 above 16 KB (up to 20 KB over HTTP/1.1). Caddy's own limit is 1 MB, and a few hundred requests with so
++    # much filled the memory of a service. An access token, also in the WebSocket subprotocol, has 1 to 2 KB (WS-13.F11).
+     servers {
+         protocols h1 h2
++        max_header_size 16KB
+         timeouts {
+             read_header 10s
+             read_body 30s
+@@ -91,6 +94,19 @@
+     respond @control_characters 400
+ }
+ 
++# One header of the request goes on to the service after `header_up -*`, but not as an empty one when the client sent none:
++# the service asks whether it is there at all. find_absent stands before the proxy, pass_on inside it.
++(find_absent) {
++    map {http.request.header.{args[0]}} {absent.{args[0]}} {
++        "" {args[0]}
++        default none
++    }
++}
++(pass_on) {
++    header_up {args[0]} {http.request.header.{args[0]}}
++    header_up -{absent.{args[0]}}
++}
++
+ (security_headers) {
+     header {
+         # HSTS for 6 months with preload (browsers ignore it on the plain-HTTP dev sites)
+@@ -112,27 +128,54 @@
          max_size 1MB
      }
  
@@ -84,9 +116,11 @@ index 82fce96..8d8065c 100644
 +    # public_paths of its SPEC: it limits and opens to browsers only those (WS-13.F11). Caddy sorts this
 +    # path-matched route ahead of the catch-all below, and it has its own never_routed.
 +    # The matcher ignores the case and cleans the path, but the path goes on as it was sent, and the service limits
-+    # only what is spelled exactly. So any other spelling ends here. No WebSocket either: the limiter counts HTTP only,
-+    # and without its Upgrade header the request is an ordinary one. A body of 30000 bytes or more never gets to the
++    # only what is spelled exactly. So any other spelling ends here. A body of 30000 bytes or more never gets to the
 +    # service, which allows 8 KB: it could fill its memory, and the service answers a slightly larger one with CORS.
++    # max_size cuts off one of unknown length there.
++    # Only the headers that the service reads go on, because thousands of small ones cost the pager its time and memory. That
++    # ends WebSockets here too: the limiter counts HTTP only, and without its Upgrade header the request is an ordinary one.
 +    @crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*
 +    route @crisis_alerts {
          import never_routed
@@ -110,8 +144,24 @@ index 82fce96..8d8065c 100644
 +        respond @other_spelling 404
 +        @too_large header_regexp Content-Length ^([3-9]\d|\d{3,})\d{3}$
 +        respond @too_large 413
++        request_body {
++            max_size 30000B
++        }
++        import find_absent Authorization
++        import find_absent Origin
++        import find_absent Access-Control-Request-Method
++        import find_absent Access-Control-Request-Headers
 +        reverse_proxy notification-service:8003 {
-+            header_up -Upgrade
++            header_up -*
++            header_up Host {hostport}
++            header_up X-Forwarded-For {remote_host}
++            header_up Content-Type {header.Content-Type}
++            header_up X-Request-ID {header.X-Request-ID}
++            header_up X-Correlation-ID {header.X-Correlation-ID}
++            import pass_on Authorization
++            import pass_on Origin
++            import pass_on Access-Control-Request-Method
++            import pass_on Access-Control-Request-Headers
 +            health_uri /live
 +            health_interval 10s
 +            health_timeout 5s
@@ -190,7 +240,7 @@ index fd365dd..2af2492 100644
        SMS_ENABLED: ${SMS_ENABLED:-false}
        SMS_PROVIDER_URL: ${SMS_PROVIDER_URL:-https://api.twilio.com/2010-04-01}
 diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
-index 899ebd1..e0cd7b6 100644
+index 899ebd1..9e7a1d9 100644
 --- a/docs/API-HANDOFF.md
 +++ b/docs/API-HANDOFF.md
 @@ -34,7 +34,7 @@ All other calls send `Authorization: Bearer <access_token>`.
@@ -221,13 +271,18 @@ index 899ebd1..e0cd7b6 100644
  
  ---
  
-@@ -122,12 +127,21 @@ and a `resources_version`.
+@@ -122,12 +127,26 @@ and a `resources_version`.
  The chat limits are in [`docs/api/orchestrator.md`](api/orchestrator.md#limits), the sign-in limits in
  [`docs/api/auth.md`](api/auth.md). A 429 of a chat message route carries crisis resources: show them.
  
 +The crisis-alert routes allow 60 requests a minute for one signed-in user. The one-time links have their own 60 a minute
-+for one address. When the store of the counters is down, the alert routes stay open with the same limits. Write these paths
-+exactly as here: the edge answers any other spelling (upper case, a double slash) with 404.
++for one address. When the store of the counters is down, the alert routes stay open, after some seconds with five times these
++limits. A 429 of these routes comes after 2 seconds, and in a flood after up to 20; so do the preflights of one address above
++60 a minute. Write these paths exactly as here: the edge answers any other spelling (upper case, a double slash) with 404.
++On these routes it passes on only `Authorization`, `Content-Type`, `Origin`, `X-Request-ID`, `X-Correlation-ID` and what a
++preflight sends.
++
++On both hosts all headers of a request together may have at most 16 KB; more gets 431.
 +
 +A body may have at most 64 KB on the `auth.` host, 8 KB on the crisis-alert routes and 1 MB on the chat routes; a larger
 +one gets 413 `REQUEST_TOO_LARGE`. An address that keeps many requests without a valid token unfinished gets 429
@@ -290,19 +345,22 @@ index 222f7c3..e36d61f 100644
  ### 11.11 How to change the lexicon
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..c15c161 100644
+index b5e6572..6aece15 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -163,6 +163,12 @@ the level of the plan is.
+@@ -163,6 +163,15 @@ the level of the plan is.
    lookups of the on-call list and care team pass the request limit of
    user-service. Those pages then go to the fallback mailbox, not to the
    on-call clinicians.
 +- The public crisis-alert routes allow 60 requests a minute for one address
 +  (links) or one user (by id). A flood from very many addresses can still make
 +  the links answer "try again" and the pages come later. So can one address
-+  that keeps some thousand requests open, with bodies of unknown length or as
-+  CORS preflights: each step of a page then takes some seconds. A clinician who
-+  signs in can still acknowledge by id.
++  that keeps more than about 4,500 requests open: each step of a page then
++  takes some seconds. A clinician who signs in can still acknowledge by id.
++- While Redis is down, nobody can sign in or renew a session. The links in the
++  pages work without one, but each address gets 60 of them a minute at first
++  and 300 after five seconds. Behind an address that asks for more, only a
++  clinician whose session is still valid can acknowledge, by id.
  - Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
    until a provider is under a BAA. Push notifications are not built.
  - A service that hangs within 15 seconds of its first start is restarted
@@ -523,7 +581,7 @@ index 09c2bc9..0000000
 -UNKNOWN	gobinary	golang.org/x/crypto	v0.54.0	0.58.1-0.20261009181718-2f1f834330b2	fixed	GO-2026-5932	sops-tools
 -UNKNOWN	gobinary	golang.org/x/crypto	v0.55.0	0.58.1-0.20261009181718-2f1f834330b2	fixed	GO-2026-5932	sops-tools
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index 46996ad..58cce1a 100644
+index 46996ad..492c3cf 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
@@ -568,7 +626,7 @@ index 46996ad..58cce1a 100644
  - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
  - "Try again" means that the service did not answer. Treat the alert as not acknowledged.
 -- The mails to the fallback mailbox have a link too. Use it only when a clinician has confirmed that they take over: it ends the re-pages.
-+- "Too many requests" (HTTP 429) means that there were more than 60 requests with links in a minute from your network. The alert is not acknowledged. Sign in and do step 3: it has a limit of its own for each person. It also works while somebody floods the links and they answer "try again".
++- "Too many requests" (HTTP 429) means that there were more than 60 requests with links in a minute from your network. The alert is not acknowledged. Sign in and do step 3: it has a limit of its own for each person. It also works while somebody floods the links and they answer "try again". While Redis is down nobody can sign in, so the links have a higher limit then: 300 a minute, five seconds after Redis failed. If they still answer 429, use a session that is already open, ask from another network, or wait a minute.
 +- The mails to the fallback mailbox have a link too. It ends the re-pages and does not know who asks, so it also works for the patient. Use it only as in [Who reads the fallback mailbox](#who-reads-the-fallback-mailbox).
  
 -With a clinician or admin login (`Authorization: Bearer <token>`):
@@ -2732,7 +2790,7 @@ index 588ff32..19febd0 100644
  
  
 diff --git a/src/solace_infrastructure/runtime/http.py b/src/solace_infrastructure/runtime/http.py
-index 964b3b6..4b12e25 100644
+index 964b3b6..82f6324 100644
 --- a/src/solace_infrastructure/runtime/http.py
 +++ b/src/solace_infrastructure/runtime/http.py
 @@ -20,12 +20,14 @@
@@ -2767,7 +2825,7 @@ index 964b3b6..4b12e25 100644
  )
  from solace_infrastructure.runtime.metrics import HTTP_DURATION, HTTP_REQUESTS, METRICS_PATH
  from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
-+from solace_security.rate_limit import carries_messages, has_valid_bearer, is_below
++from solace_security.rate_limit import carries_messages, has_valid_bearer, hold_preflight, is_below
  
  REQUEST_ID_HEADER = "X-Request-ID"
  CORRELATION_ID_HEADER = "X-Correlation-ID"
@@ -2960,7 +3018,7 @@ index 964b3b6..4b12e25 100644
  
  
  # --------------------------------------------------------------------------- error bodies
-@@ -705,15 +792,31 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
+@@ -705,15 +792,33 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
      return origins
  
  
@@ -2974,9 +3032,11 @@ index 964b3b6..4b12e25 100644
 +        self._paths = paths
 +
 +    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-+        if scope["type"] == "http" and not is_below(scope["path"], self._paths):
-+            await self.app(scope, receive, send)
-+            return
++        if scope["type"] == "http":
++            if not is_below(scope["path"], self._paths):
++                await self.app(scope, receive, send)
++                return
++            await hold_preflight(Request(scope, receive))
 +        await super().__call__(scope, receive, send)
 +
 +
@@ -2995,7 +3055,7 @@ index 964b3b6..4b12e25 100644
          allow_origins=["*"] if wildcard else list(origins),
          allow_credentials=not wildcard,
          allow_methods=list(CORS_ALLOW_METHODS),
-@@ -732,6 +835,7 @@ __all__ = [
+@@ -732,6 +837,7 @@ __all__ = [
      "UNMATCHED_ROUTE",
      "RequestBodyLimitMiddleware",
      "RequestContextMiddleware",
@@ -3044,7 +3104,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..4c7adf9 100644
+index 4eaa41b..1d685b1 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -20,6 +20,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -3076,7 +3136,7 @@ index 4eaa41b..4c7adf9 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -95,6 +103,20 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+@@ -95,6 +103,32 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
      }
  )
  
@@ -3085,19 +3145,31 @@ index 4eaa41b..4c7adf9 100644
 +# budget of their own, so that a flood of links leaves the clinicians who sign in at the same address alone.
 +CRISIS_ALERT_LIMITS: Mapping[str, int] = MappingProxyType({"crisis-alert-link": 60, "crisis-alert": 60})
 +_CRISIS_ALERTS = "/api/v1/notifications/crisis-alerts"
-+# How long a 429 of those routes is held back. The crisis pager runs on the same event loop, and a flood that is answered at
-+# once sends the next request at once.
++# With Redis down there is no sign-in either (D-26), so the links are all that a clinic without a login has: a process then
++# allows each caller this many times the limit. Not before Redis has given no answer for some seconds, because a flood can
++# make it look down for a moment.
++CRISIS_ALERT_OUTAGE_FACTOR = 5
++_OUTAGE_AFTER_SECONDS = 5.0
++# Browsers ask for the CORS rules of these routes before a call. A caller gets this many answers a minute at once and the
++# others late: refusing them would keep a clinician at the same address out.
++PREFLIGHTS_PER_MINUTE = 60
++# How long a 429 of those routes, or such a late answer, is held back. The crisis pager runs on the same event loop, and a
++# flood that is answered at once sends the next request at once. The more are held, the longer: about HELD_ANSWERS_PER_SECOND
++# of them go out, however many connections ask.
 +CRISIS_ALERT_REFUSAL_SECONDS = 2.0
-+# How much memory the requests that wait for that may take together. One takes about 32 KB, and as much of its body as the
-+# server reads ahead, which is about 128 KB. Without room for one more, the 429 goes out at once.
++HELD_ANSWERS_PER_SECOND = 250
++# How much memory the requests that wait for that may take together: each one this much, and its headers. Without room for
++# one more, the answer goes out at once.
 +MAX_HELD_REFUSAL_BYTES = 160 * 1024 * 1024
 +_HELD_REQUEST_BYTES = 32 * 1024
-+_READ_AHEAD_BYTES = 128 * 1024
++_HELD_HEADER_BYTES = 200  # for one header, besides its text
++# The body of a request that is held is read and dropped. A longer one is not held. The edge lets none through (Caddyfile).
++_MAX_HELD_BODY_BYTES = 32 * 1024
 +
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
      {
-@@ -212,6 +234,68 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+@@ -212,6 +246,114 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
      return f"ip:{client_ip(request, trusted_proxy_hops)}"
  
  
@@ -3117,8 +3189,9 @@ index 4eaa41b..4c7adf9 100644
 +
 +    One address with some thousand open requests keeps the event loop so busy that Redis seems not to answer in time.
 +    The limiter then failed as in an outage: it let the flood on to the crisis alerts, and answered sign-ins with 503.
-+    So a caller who has used up the limit in this process is refused before Redis is asked. With Redis down, the
-+    crisis-alert routes, which stay open, keep this limit; an auth route is closed then, and what it refuses does not count.
++    So a caller who has used up the limit in this process is refused before Redis is asked. With Redis down for a while, the
++    crisis-alert routes, which stay open, have a higher limit (``CRISIS_ALERT_OUTAGE_FACTOR``); an auth route is closed then,
++    and what it refuses does not count.
 +
 +    Chat messages are never counted here: with Redis down they are all served, because one can be a crisis message.
 +    """
@@ -3129,6 +3202,7 @@ index 4eaa41b..4c7adf9 100644
 +        self._limits = limits
 +        # (route, caller) to the end of its minute, which is that of Redis once it has answered, and its count
 +        self._minutes: OrderedDict[tuple[str | None, str], tuple[float, int]] = OrderedDict()
++        self._failing_since: float | None = None  # the first failure of Redis after its last answer
 +
 +    def refusal(self, route: str | None, identifier: str) -> Any | None:
 +        """Count one request. None within the limit."""
@@ -3141,6 +3215,9 @@ index 4eaa41b..4c7adf9 100644
 +        ends, count = self._minutes.get(key, (0.0, 0))
 +        if ends <= now:
 +            ends, count = now + 60.0, 0
++        if (route in CRISIS_ALERT_LIMITS and self._failing_since is not None
++                and now - self._failing_since >= _OUTAGE_AFTER_SECONDS):
++            limit *= CRISIS_ALERT_OUTAGE_FACTOR  # Redis is still asked each time, and its answer ends this
 +        if count < limit:
 +            self._minutes[key] = ends, count + 1
 +            return None
@@ -3151,6 +3228,7 @@ index 4eaa41b..4c7adf9 100644
 +
 +    def answered(self, route: str | None, identifier: str, result: Any) -> None:
 +        """Take over the minute of Redis, and its refusal: other processes count there too."""
++        self._failing_since = None
 +        minute = self._minutes.get((route, identifier))
 +        if minute is not None:
 +            left = (result.reset_at - datetime.now(UTC)).total_seconds()
@@ -3158,30 +3236,71 @@ index 4eaa41b..4c7adf9 100644
 +            self._minutes[route, identifier] = time.monotonic() + left, count
 +
 +    def not_answered(self, route: str | None, identifier: str) -> None:
++        if self._failing_since is None:
++            self._failing_since = time.monotonic()
 +        minute = self._minutes.get((route, identifier))
 +        if minute is not None and route in AUTH_ROUTE_LIMITS:
 +            self._minutes[route, identifier] = minute[0], max(0, minute[1] - 1)
 +
 +
++class _HeldAnswers:
++    """The answers that wait before they go out, so that a flood leaves the crisis pager its time."""
++
++    def __init__(self) -> None:
++        self._count = self._bytes = 0
++
++    async def wait(self, request: Request) -> bool:
++        """Wait while there is room for it. False: at once, or with a body that has not ended, so the connection should close."""
++        size = _HELD_REQUEST_BYTES + sum(_HELD_HEADER_BYTES + 2 * (len(name) + len(value)) for name, value in request.scope["headers"])
++        if self._bytes + size > MAX_HELD_REFUSAL_BYTES or _declared_size(request) > _MAX_HELD_BODY_BYTES:
++            return False
++        seconds = CRISIS_ALERT_REFUSAL_SECONDS + self._count / HELD_ANSWERS_PER_SECOND
++        self._count += 1
++        self._bytes += size
++        whole = False
++        try:
++            async with asyncio.timeout(seconds):
++                whole = await _drop_body(request)
++                if whole:
++                    await asyncio.sleep(seconds)
++        except (TimeoutError, ClientDisconnect):
++            pass
++        finally:
++            self._count -= 1
++            self._bytes -= size
++        return whole
++
++
++async def _drop_body(request: Request) -> bool:
++    """Read the body and keep nothing of it, so that the server does not hold it in memory. False: it is too long."""
++    size = 0
++    async for chunk in request.stream():
++        size += len(chunk)
++        if size > _MAX_HELD_BODY_BYTES:
++            return False
++    return True
++
++
  class RateLimitMiddleware(BaseHTTPMiddleware):
      """Enforce per-caller request limits and surface Retry-After on 429."""
  
-@@ -226,6 +310,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -226,6 +368,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          trusted_proxy_hops: int | None = None,
          route_resolver: Callable[[Request], str | None] | None = None,
          auth_route_predicate: Callable[[str], bool] | None = None,
 +        only_paths: tuple[str, ...] = (),
 +        limits_here: Mapping[str, int] = MappingProxyType({}),
++        held: _HeldAnswers | None = None,
      ) -> None:
          super().__init__(app)
          self._limiter = limiter
-@@ -239,18 +325,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -239,18 +384,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          self._route_resolver = route_resolver
          self._auth_route_predicate = auth_route_predicate
          self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
 +        self._only_paths = only_paths
 +        self._here = _CountedHere(limits_here)
-+        self._held_bytes = 0
++        self._held = held or _HeldAnswers()
  
      def _default_principal(self, request: Request) -> str:
          return _default_principal(request, self._trusted_proxy_hops)
@@ -3200,7 +3319,7 @@ index 4eaa41b..4c7adf9 100644
              return await call_next(request)
  
          try:
-@@ -263,13 +352,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -263,13 +411,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          # Prefer the async path so a Redis-backed limiter enforces shared, cross-instance
          # limits (atomic INCR); fall back to the sync in-memory path otherwise.
          try:
@@ -3224,38 +3343,20 @@ index 4eaa41b..4c7adf9 100644
              return await self._backend_unavailable(exc, request, call_next)
  
          if not result.allowed:
-@@ -283,19 +376,37 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -283,7 +435,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                  method=request.method,
                  principal=kind if kind in ("user", "ip") else "other",
              )
 -            return await self._refuse(request, result.to_headers())
 +            headers = result.to_headers()
-+            if route_name in CRISIS_ALERT_LIMITS:
-+                headers |= await self._hold(request)
++            if route_name in CRISIS_ALERT_LIMITS and not await self._held.wait(request):
++                # So that the server does not read the rest of the body, and a flood without room has to connect again.
++                headers["Connection"] = "close"
 +            return await self._refuse(request, headers)
  
          response = await call_next(request)
          for key, value in result.to_headers().items():
-             response.headers[key] = value
-         return response
- 
-+    async def _hold(self, request: Request) -> dict[str, str]:
-+        """Hold a refusal back while there is room for it. Returns the headers that it adds to the answer."""
-+        body_bytes = _READ_AHEAD_BYTES if "transfer-encoding" in request.headers else min(_declared_size(request), _READ_AHEAD_BYTES)
-+        size = _HELD_REQUEST_BYTES + body_bytes
-+        room = self._held_bytes + size <= MAX_HELD_REFUSAL_BYTES
-+        if room:
-+            self._held_bytes += size
-+            try:
-+                await asyncio.sleep(CRISIS_ALERT_REFUSAL_SECONDS)
-+            finally:
-+                self._held_bytes -= size
-+        # Connection: close, so that the server does not read the rest of the body, and a flood without room has to
-+        # connect again.
-+        return {"Connection": "close"} if body_bytes or not room else {}
-+
-     async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
-         """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
+@@ -295,7 +451,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
          app = request.scope.get("app")
          registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
@@ -3264,7 +3365,40 @@ index 4eaa41b..4c7adf9 100644
              hook, max_body_bytes, on_failure = registered
  
              async def read_body(limit: int = max_body_bytes) -> bytes | None:
-@@ -385,13 +496,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
+@@ -349,10 +505,32 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+ 
+ 
+ _REFUSED_HOOK_STATE = "refused_message_hook"
++_PREFLIGHTS_STATE = "rate_limit_preflights"
++_PREFLIGHT_ROUTE = "crisis-alert-preflight"
+ # On the state of a request: the ``loc`` claim of the token that the limiter has verified for it.
+ _LOCALE_STATE = "rate_limit_locale"
+ 
+ 
++class _Preflights:
++    """The preflights of the crisis-alert routes, which the CORS middleware answers outside the limiter."""
++
++    def __init__(self, address_of: PrincipalResolver, held: _HeldAnswers) -> None:
++        self._address_of, self._held = address_of, held
++        self._here = _CountedHere({_PREFLIGHT_ROUTE: PREFLIGHTS_PER_MINUTE})
++
++    async def wait(self, request: Request) -> None:
++        if self._here.refusal(_PREFLIGHT_ROUTE, self._address_of(request)) is not None:
++            await self._held.wait(request)
++
++
++async def hold_preflight(request: Request) -> None:
++    """Called before a preflight of a crisis-alert route is answered: one of too many from its address waits."""
++    app = request.scope.get("app")
++    preflights = getattr(app.state, _PREFLIGHTS_STATE, None) if app is not None else None
++    if preflights is not None and is_preflight(request):
++        await preflights.wait(request)
++
++
+ def set_refused_message_hook(
+     app: FastAPI,
+     hook: RefusedMessageHook,
+@@ -385,13 +563,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
          logger.error("rate_limit_refused_message_not_noted", error_type=type(exc).__name__)
  
  
@@ -3284,7 +3418,7 @@ index 4eaa41b..4c7adf9 100644
      chunks: list[bytes] = []
      size = 0
      reason = "too_large" if declared_size > max_body_bytes else None
-@@ -414,7 +529,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+@@ -414,7 +596,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
      return None
  
  
@@ -3294,7 +3428,7 @@ index 4eaa41b..4c7adf9 100644
      return path.rstrip("/") in _MESSAGE_PATHS
  
  
-@@ -428,7 +544,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+@@ -428,7 +611,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
      body: dict[str, Any] = {
          "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
      }
@@ -3303,7 +3437,7 @@ index 4eaa41b..4c7adf9 100644
          served = crisis_resource_set(resolve_locale(locale))
          body["crisis_resources"] = list(served.resources)
          body["resources_version"] = served.version
-@@ -449,6 +565,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+@@ -449,6 +632,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
          return name, True
      if path == _CHAT_PATH:
          return _CHAT_ROUTE, False
@@ -3314,7 +3448,7 @@ index 4eaa41b..4c7adf9 100644
      return None, path.startswith(_AUTH_PREFIX)
  
  
-@@ -469,15 +589,19 @@ def _limit_overrides() -> dict[str, int]:
+@@ -469,15 +656,19 @@ def _limit_overrides() -> dict[str, int]:
      if not isinstance(overrides, dict):
          raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
      for route, limit in overrides.items():
@@ -3336,7 +3470,7 @@ index 4eaa41b..4c7adf9 100644
  
      A route that already has a policy keeps it and only its limit changes: a second policy on the
      same route would let the stricter of the two win, whatever the override says.
-@@ -495,20 +619,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -495,20 +686,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
  
      overrides = _limit_overrides()
      limiter = create_solace_rate_limiter(redis_client=redis_client)
@@ -3361,7 +3495,7 @@ index 4eaa41b..4c7adf9 100644
              )
          )
      if overrides:
-@@ -563,14 +686,36 @@ class _LimiterRedis:
+@@ -563,14 +753,36 @@ class _LimiterRedis:
  
  
  def _ignores_bearer(path: str) -> bool:
@@ -3399,7 +3533,7 @@ index 4eaa41b..4c7adf9 100644
  def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      """``user:<sub>`` for a signature-valid access token, else ``ip:<client address>``.
  
-@@ -583,22 +728,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+@@ -583,22 +795,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      def resolve(request: Request) -> str:
          if _ignores_bearer(request.url.path):
              return _default_principal(request, trusted_proxy_hops)
@@ -3440,7 +3574,7 @@ index 4eaa41b..4c7adf9 100644
  def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
  
-@@ -607,7 +758,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+@@ -607,7 +825,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """
      if app.middleware_stack is not None:
          raise RuntimeError("install_rate_limiting must be called before the application starts")
@@ -3450,7 +3584,7 @@ index 4eaa41b..4c7adf9 100644
      app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
  
  
-@@ -629,7 +781,7 @@ def install_rate_limiting(
+@@ -629,7 +848,7 @@ def install_rate_limiting(
          ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
      """
      environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
@@ -3459,21 +3593,25 @@ index 4eaa41b..4c7adf9 100644
      if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
          return
  
-@@ -643,6 +795,8 @@ def install_rate_limiting(
+@@ -643,6 +862,11 @@ def install_rate_limiting(
          logger.warning("rate_limit_in_memory_store", service=spec.service_name)
  
      hops = _trusted_hops(os.environ, strict=strict)
 +    limits = {**AUTH_ROUTE_LIMITS, **CRISIS_ALERT_LIMITS, **_limit_overrides()} if backend is not None else {}
 +    limits.pop(_CHAT_ROUTE, None)
++    held = _HeldAnswers()
++    if getattr(spec, "public_paths", ()):
++        setattr(app.state, _PREFLIGHTS_STATE, _Preflights(partial(client_ip, trusted_proxy_hops=hops), held))
      _insert_inside_cors(
          app,
          Middleware(
-@@ -653,6 +807,8 @@ def install_rate_limiting(
+@@ -653,6 +877,9 @@ def install_rate_limiting(
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
 +            only_paths=getattr(spec, "public_paths", ()),  # empty for an edge service: all of it counts
 +            limits_here=limits,
++            held=held,
          ),
      )
      logger.info(
@@ -4148,10 +4286,10 @@ index 0000000..52b9859
 +        assert resolved.status_code == 200, f"resolve: HTTP {resolved.status_code}"
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
 new file mode 100644
-index 0000000..8d7e94f
+index 0000000..6538288
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,331 @@
 +"""WS-13.F11: the browser app reaches the crisis alerts through the repository's Caddyfile in the pinned image.
 +
 +Behind it runs the app of notification-service as ``main`` builds it, on a port of this host, with its stores in memory.
@@ -4160,16 +4298,22 @@ index 0000000..8d7e94f
 +
 +import asyncio
 +import http.client
++import json
++import os
 +import re
 +import secrets
 +import shutil
 +import socket
++import statistics
 +import subprocess
 +import sys
 +import time
++from collections import Counter
++from contextlib import asynccontextmanager
 +from pathlib import Path
 +from uuid import uuid4
 +
++import asyncpg
 +import httpx
 +import pytest
 +import pytest_asyncio
@@ -4177,6 +4321,7 @@ index 0000000..8d7e94f
 +
 +import notification_repo_contract as contract
 +from notification_fakes import FixedClock
++from solace_infrastructure.database.connection_manager import init_connection
 +from solace_infrastructure.runtime import create_service_app
 +from solace_infrastructure.runtime.bootstrap import ServiceRuntime
 +from solace_security.auth import TokenType
@@ -4185,7 +4330,7 @@ index 0000000..8d7e94f
 +from src import main
 +from src.api import crisis_router
 +from src.api import router as notification_router
-+from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository, PostgresCrisisAlertRepository
 +from tests.deploy.conftest import CADDY_IMAGE, REPO, _free_port
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -4214,6 +4359,8 @@ index 0000000..8d7e94f
 +
 +    async def recorded(scope, receive, send):
 +        reached.append((scope.get("method", scope["type"]), scope["path"]))
++        if scope["path"] != "/live":
++            app.state.headers = dict(scope["headers"])
 +        await app(scope, receive, send)
 +
 +    app.state.runtime = ServiceRuntime(main.SPEC)  # for /live, which Caddy asks; the lifespan is off
@@ -4368,6 +4515,112 @@ index 0000000..8d7e94f
 +    print(f"{before} MB, {most - before} MB more")
 +    assert flood.returncode == 0 and most - before < 150
 +    assert (await client.post(path, content=b"{}")).status_code in (200, 404, 429)  # the service still answers
++
++
++# Every connection sends the request on stdin again as soon as it has its answer. Prints how many answers there were of each status.
++FLOOD = """
++import asyncio, collections, json, sys, time
++port, count, ends = int(sys.argv[1]), int(sys.argv[2]), time.monotonic() + float(sys.argv[3])
++ask, codes = sys.stdin.buffer.read(), collections.Counter()
++async def one():
++    while time.monotonic() < ends:
++        writer = None
++        try:
++            reader, writer = await asyncio.open_connection("127.0.0.1", port)
++            while time.monotonic() < ends:
++                writer.write(ask)
++                head = (await asyncio.wait_for(reader.readuntil(b"\\r\\n\\r\\n"), 60)).lower()
++                codes[int(head[9:12])] += 1
++                if b"connection: close" in head or b"content-length: " not in head:
++                    break
++                await reader.readexactly(int(head.split(b"content-length: ")[1].split(b"\\r")[0]))
++        except (OSError, EOFError, TimeoutError):
++            await asyncio.sleep(0.05)
++        if writer:
++            writer.close()
++async def main():
++    await asyncio.gather(*(one() for _ in range(count)))
++    print(json.dumps(codes))
++asyncio.run(main())
++"""
++
++
++@asynccontextmanager
++async def _flood(client: httpx.AsyncClient, count: int, request: str, headers: dict[str, str], body: str = "", *, seconds: int = 10):
++    """``count`` connections of one address that ask all the time. Yields the statuses, which are there after the block."""
++    lines = [f"{request} HTTP/1.1", "Host: api.localhost:8088", *(f"{name}: {value}" for name, value in headers.items()), "", body]
++    flood = await asyncio.create_subprocess_exec(sys.executable, "-c", FLOOD, str(client.base_url.port), str(count), str(seconds),
++                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
++    ended = asyncio.create_task(flood.communicate("\r\n".join(lines).encode()))
++    codes: Counter = Counter()
++    try:
++        yield codes
++        codes.update({int(code): number for code, number in json.loads((await ended)[0]).items()})
++    finally:
++        if flood.returncode is None:
++            flood.kill()
++        await asyncio.gather(ended, return_exceptions=True)
++
++
++ACKNOWLEDGE = f"POST {ALERTS}/5f1c7f0e-0000-4000-8000-000000000001/acknowledge"
++PREFLIGHT = {"Origin": APP_ORIGIN, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization"}
++FLOODS = {  # connections, request, headers, body
++    "links": (2000, f"GET {ALERTS}/ack/x", {}, ""),
++    "one-byte-of-unknown-length": (2000, ACKNOWLEDGE, {"Transfer-Encoding": "chunked"}, "1\r\nx\r\n0\r\n\r\n"),
++    "link-with-one-byte-of-unknown-length": (2000, f"GET {ALERTS}/ack/x", {"Transfer-Encoding": "chunked"}, "1\r\nx\r\n0\r\n\r\n"),
++    "body-of-29-kb": (2000, ACKNOWLEDGE, {"Content-Length": "29000"}, "x" * 29000),
++    "preflight": (3000, f"OPTIONS {ALERTS}/x/acknowledge", PREFLIGHT, ""),
++}
++
++
++@pytest.mark.parametrize("flood", FLOODS)
++async def test_a_flood_of_one_address_leaves_the_pager_its_time(edge, pg_migrated, flood) -> None:
++    """The store part of a detection, which shares the event loop with the refusals. A page takes several such steps in 30 s."""
++    client, _ = edge
++    took: list[float] = []
++    async with asyncpg.create_pool(pg_migrated.dsn_app, min_size=1, max_size=8, init=init_connection) as pool:
++        repo = PostgresCrisisAlertRepository(pool)
++        async with _flood(client, *FLOODS[flood]) as codes:
++            await asyncio.sleep(2)
++            ends = time.monotonic() + 7
++            while time.monotonic() < ends:
++                began, user = time.monotonic(), uuid4()
++                async with repo.transaction() as tx:
++                    await repo.lock_user(tx, user)
++                    await repo.find_by_correlation(tx, user, uuid4())
++                    assert await repo.latest_for_user(tx, user) is None
++                took.append(time.monotonic() - began)
++                await asyncio.sleep(0.05)
++    print(f"{flood}: {dict(codes)}, a detection {statistics.median(took) * 1000:.0f} ms, at most {max(took) * 1000:.0f} ms, load {os.getloadavg()[0]:.0f}")
++    assert codes.total() > 100
++    assert statistics.median(took) < 0.5
++
++
++@pytest.mark.parametrize("connections,headers,reaches_the_service", [
++    (400, {f"X-A{number}": "y" * 112_500 for number in range(8)}, False), (1000, {f"h{number}": "" for number in range(1800)}, True)],
++    ids=["900 KB", "1800 small ones"])
++async def test_the_headers_of_refusals_that_are_held_back_do_not_fill_the_memory(edge, connections, headers, reaches_the_service) -> None:
++    client, app = edge
++    app.state.reached.clear()
++    before = most = _rss_mb()
++    async with _flood(client, connections, f"GET {ALERTS}/ack/x", headers, seconds=5) as codes:
++        for _ in range(120):
++            most = max(most, _rss_mb())
++            await asyncio.sleep(0.05)
++    print(f"{before} MB, {most - before} MB more, {dict(codes)}")
++    assert most - before < 100
++    assert any(path != "/live" for _, path in app.state.reached) is reaches_the_service
++
++
++async def test_only_the_headers_that_the_service_reads_get_through(edge) -> None:
++    client, app = edge
++    await client.get(f"{ALERTS}?status=open", headers={"X-Synthetic": "1", "Cookie": "a=b", "X-Forwarded-For": "203.0.113.9"})
++    plain = app.state.headers
++    token = f"Bearer {'x' * 8000}"  # much longer than an access token
++    assert (await client.get(f"{ALERTS}?status=open", headers={"Authorization": token, "Origin": APP_ORIGIN})).status_code == 200
++    assert not {b"x-synthetic", b"cookie", b"authorization", b"origin", b"access-control-request-method"} & set(plain)
++    assert plain[b"host"] == b"api.localhost:8088" and plain[b"x-forwarded-for"] != b"203.0.113.9"
++    assert (app.state.headers[b"authorization"], app.state.headers[b"origin"]) == (token.encode(), APP_ORIGIN.encode())
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_limiter_under_load.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_limiter_under_load.py
 new file mode 100644
 index 0000000..cd2bd09
@@ -4487,10 +4740,10 @@ index 0000000..cd2bd09
 +    assert others[200] > 10
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py
 new file mode 100644
-index 0000000..2e2d7c3
+index 0000000..e5c440c
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_links_leave_connections_pg.py
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,141 @@
 +"""WS-13.F11 on real PostgreSQL: a flood of acknowledgement links holds two connections at most, so the pager finds one."""
 +from __future__ import annotations
 +
@@ -4612,6 +4865,26 @@ index 0000000..2e2d7c3
 +    assert lost, "the flood waited for no turn, so this case shows nothing"
 +    assert (answer.status_code, rows) == (200, [("acknowledge", "success", None)])
 +    assert (await repo.get(episode.alert_id)).status == "acknowledged"
++
++
++async def test_an_acknowledgement_waits_behind_one_lookup_and_not_behind_all_that_wait(pool) -> None:
++    repo, clock = PostgresCrisisAlertRepository(pool), FixedClock()
++    episode = await contract.open_episode(repo, clock)
++    raw = await repo.issue_ack_token(episode.alert_id, recipient_hash="a" * 64, now=clock(), ttl_seconds=86_400)
++    turns: list[str] = []
++
++    async def look_up_slowly() -> None:
++        async with repo._link_turn():
++            turns.append("lookup")
++            await asyncio.sleep(0.5)
++
++    flood = [asyncio.create_task(look_up_slowly()) for _ in range(12)]
++    await asyncio.sleep(0.05)
++    assert (await repo.acknowledge_with_token(raw, now=clock())).outcome == "acknowledged"
++    turns.append("acknowledgement")
++    await asyncio.gather(*flood)
++    # Two lookups held the turns and one was next. Behind all of them it would come last.
++    assert len(turns) == 13 and turns.index("acknowledgement") <= 5, turns
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
 index 881f63d..0ffde66 100644
 --- a/tests/realinfra/notification-alert-delivery/test_ws13_f4_ack_level_pg.py
@@ -4679,10 +4952,10 @@ index 881f63d..0ffde66 100644
 +    assert (await raising.get(ep.alert_id)).last_update_sent_at is None
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
-index 0000000..526f542
+index 0000000..b6a1907
 --- /dev/null
 +++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,331 @@
 +"""WS-13.F11: the shared limiter on the crisis-alert routes, which the edge publishes for clinicians."""
 +from __future__ import annotations
 +
@@ -4696,6 +4969,7 @@ index 0000000..526f542
 +from fastapi import FastAPI
 +from fastapi.testclient import TestClient
 +
++from solace_infrastructure.runtime.http import install_cors
 +from solace_security import rate_limit
 +from solace_security.rate_limit import build_rate_limiter, classify_route, install_rate_limiting
 +
@@ -4725,6 +4999,33 @@ index 0000000..526f542
 +
 +    async def ttl(self, _key):
 +        return 42
++
++
++class _MendedRedis(_CountingRedis):
++    """Down until ``down`` is set to False."""
++
++    down = True
++
++    async def eval(self, *args):
++        if self.down:
++            raise ConnectionError("redis down")
++        return await super().eval(*args)
++
++
++class _Clock:
++    def __init__(self) -> None:
++        self.now = time.monotonic()
++
++    def monotonic(self) -> float:
++        return self.now
++
++
++@pytest.fixture
++def clock(monkeypatch) -> _Clock:
++    """The clock of the limiter: it stands still until a test moves it."""
++    clock = _Clock()
++    monkeypatch.setattr(rate_limit, "time", clock)
++    return clock
 +
 +
 +class _Jwt:
@@ -4789,20 +5090,37 @@ index 0000000..526f542
 +    assert _codes(client, by_id, 60, "POST", authorization="Bearer good-clinician") == [200] * 60
 +
 +
-+def test_the_routes_stay_open_when_redis_fails_and_keep_their_limit():
-+    """The outage locks nobody out, and a flood cannot make one to get rid of the limit: it is the same for each process."""
++def test_the_routes_stay_open_when_redis_fails_and_keep_their_limit(clock):
++    """The outage locks nobody out, and a flood cannot make one to get rid of the limit: Redis can seem down for a moment."""
 +    client = _client(redis_client=_DownRedis())
 +    assert _codes(client, LINK, 65) == [200] * 60 + [429] * 5
++    clock.now += 4
++    assert _codes(client, LINK, 1) == [429]
 +    assert _codes(client, f"{ALERTS}/7/resolve", 65, "POST") == [200] * 60 + [429] * 5
 +    assert _codes(client, f"{ALERTS}/7/resolve", 60, "POST", authorization="Bearer good-clinician") == [200] * 60
 +    assert client.get(LINK, headers={"x-forwarded-for": "203.0.113.9"}).status_code == 200
 +
 +
-+def test_the_limit_of_an_outage_begins_again_after_a_minute(monkeypatch):
-+    client, now = _client(redis_client=_DownRedis()), time.monotonic()
-+    assert _codes(client, LINK, 61)[-1] == 429
-+    monkeypatch.setattr(rate_limit, "time", SimpleNamespace(monotonic=lambda: now + 120))
-+    assert _codes(client, LINK, 61) == [200] * 60 + [429]
++def test_while_redis_stays_down_a_clinic_has_more_links(clock):
++    """Nobody can sign in then (503), so the links are all that the clinicians behind one address have."""
++    client = _client(redis_client=_DownRedis())
++    _codes(client, LINK, 61)
++    clock.now += 5
++    assert _codes(client, LINK, 241) == [200] * 240 + [429]  # 300 in the minute
++    assert _codes(client, f"{ALERTS}/7/resolve", 301, "POST") == [200] * 300 + [429]
++    clock.now += 60
++    assert _codes(client, LINK, 301) == [200] * 300 + [429]
++
++
++def test_the_first_answer_of_redis_ends_the_higher_limit(clock):
++    redis = _MendedRedis()
++    client = _client(redis_client=redis)
++    _codes(client, LINK, 1)
++    clock.now += 61
++    assert _codes(client, LINK, 100) == [200] * 100
++    redis.down = False
++    assert _codes(client, LINK, 2) == [200, 429]  # Redis allows the first, and that answer ends the outage
++    assert _codes(client, LINK, 61, **{"x-forwarded-for": "203.0.113.9"}) == [200] * 60 + [429]
 +
 +
 +@pytest.mark.parametrize("path,limit", [(LINK, 60), (f"{ALERTS}/7/resolve", 60), ("/api/v1/auth/login", 20),
@@ -4832,7 +5150,10 @@ index 0000000..526f542
 +    assert _codes(client, "/api/v1/auth/login", 45, "POST") == [503] * 45
 +
 +
-+def test_a_chat_message_is_served_in_an_outage_however_many_there_are():
++@pytest.mark.parametrize("overrides", ["", '{"chat-message": 2}'])
++def test_a_chat_message_is_served_in_an_outage_however_many_there_are(monkeypatch, overrides):
++    """Also when the operator has set a limit for them: one can be a crisis message."""
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", overrides)
 +    client = _client(redis_client=_DownRedis(), public_paths=())
 +    assert _codes(client, "/api/v1/orchestrator/chat", 70, "POST") == [200] * 70
 +
@@ -4875,29 +5196,85 @@ index 0000000..526f542
 +    assert [seconds(LINK), seconds(LINK), seconds(EMAIL)] == [(200, False), (429, True), (200, False)]
 +
 +
-+@pytest.mark.parametrize("headers,kilobytes", [
-+    ({"content-length": "0"}, 32), ({"content-length": "8192"}, 40), ({"content-length": "990000"}, 160), ({"transfer-encoding": "chunked"}, 160)])
-+async def test_only_so_many_refusals_are_held_and_the_others_go_out_at_once(monkeypatch, headers, kilobytes):
-+    """Each one takes memory while it waits, one with a body much more: without a limit a flood of them got the process killed."""
-+    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 1.0)
-+    monkeypatch.setattr(rate_limit, "MAX_HELD_REFUSAL_BYTES", 3 * kilobytes * 1024)
-+    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"crisis-alert-link": 1}')
-+    app = _client().app
-+
-+    async def seconds(client: httpx.AsyncClient) -> tuple[float, str | None]:
++async def _at_once(app: FastAPI, count: int, **request) -> list[tuple[float, int, str | None]]:
++    """``count`` requests at the same time: the seconds, the status and the Connection header of each."""
++    async def one(client: httpx.AsyncClient) -> tuple[float, int, str | None]:
 +        began = time.monotonic()
-+        answer = await client.post(LINK, headers={**ADDRESS, **headers})
-+        assert answer.status_code == 429
-+        return time.monotonic() - began, answer.headers.get("connection")
++        content = request.get("content")
++        answer = await client.request(request.get("method", "POST"), LINK, headers={**ADDRESS, **request.get("headers", {})},
++                                      content=content() if content else None)
++        return time.monotonic() - began, answer.status_code, answer.headers.get("connection")
 +
 +    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://probe") as client:
-+        await client.get(LINK, headers=ADDRESS)
-+        for _ in range(2):  # the places are free again after the first round
-+            answers = await asyncio.gather(*(seconds(client) for _ in range(12)))
-+            held = [close for spent, close in answers if spent >= 1.0]
-+            assert len(held) == 3, answers
-+            assert set(held) == {None if headers.get("content-length") == "0" else "close"}
-+            assert {close for spent, close in answers if spent < 1.0} == {"close"}
++        return await asyncio.gather(*(one(client) for _ in range(count)))
++
++
++@pytest.fixture
++def used_up(monkeypatch) -> FastAPI:
++    """The one request for a link that the address had is used up."""
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"crisis-alert-link": 1}')
++    client = _client()
++    assert _codes(client, LINK, 2) == [200, 429]
++    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 1.0)
++    return client.app
++
++
++async def _bytes(size: int):
++    for _ in range(size // 1000):
++        yield b"x" * 1000
++
++
++@pytest.mark.parametrize("request_,kilobytes", [
++    ({}, 36), ({"content": lambda: _bytes(1000)}, 36), ({"headers": {"content-length": "8192"}}, 36),
++    ({"headers": {"x-long": "y" * 20_000}}, 76), ({"headers": {f"h{n}": "" for n in range(100)}}, 58)],
++    ids=["nothing", "a small body of unknown length", "a small body", "long headers", "many headers"])
++async def test_only_so_many_refusals_are_held_and_the_others_go_out_at_once(used_up, monkeypatch, request_, kilobytes):
++    """Each one takes memory while it waits, with its headers: without a limit a flood of them got the process killed. The
++    body takes none, however its length is stated, because it is read and dropped."""
++    monkeypatch.setattr(rate_limit, "MAX_HELD_REFUSAL_BYTES", 3 * kilobytes * 1024)
++    for _ in range(2):  # the places are free again after the first round
++        answers = await _at_once(used_up, 12, **request_)
++        assert {status for _, status, _ in answers} == {429}
++        assert [close for spent, _, close in answers if spent >= 1.0] == [None] * 3, answers
++        assert {close for spent, _, close in answers if spent < 1.0} == {"close"}
++
++
++@pytest.mark.parametrize("request_", [{"headers": {"content-length": "990000"}}, {"content": lambda: _bytes(40_000)}])
++async def test_a_refusal_with_a_large_body_is_not_held(used_up, request_):
++    """The server would read ahead of it. The answer ends the connection, so nothing more of it is read."""
++    for spent, status, close in await _at_once(used_up, 3, **request_):
++        assert (spent < 1.0, status, close) == (True, 429, "close")
++
++
++async def test_a_body_that_does_not_end_is_held_no_longer_than_any_other(used_up):
++    async def never_ends():
++        yield b"x"
++        await asyncio.sleep(30)
++
++    [(spent, status, close)] = await _at_once(used_up, 1, content=never_ends)
++    assert (1.0 <= spent < 10.0, status, close) == (True, 429, "close")
++
++
++async def test_the_more_are_held_the_longer_so_that_they_do_not_go_out_together(used_up, monkeypatch):
++    monkeypatch.setattr(rate_limit, "HELD_ANSWERS_PER_SECOND", 10)
++    spent = sorted(seconds for seconds, *_ in await _at_once(used_up, 11))
++    assert spent[-1] >= 2.0 and spent[5] >= 1.5
++
++
++async def test_only_the_preflights_over_60_a_minute_come_late(monkeypatch):
++    """A refused preflight would keep a clinician at the same address out. A flood of them took the pager its time."""
++    client = _client()
++    install_cors(client.app, ["https://app.example.test"], paths=(ALERTS,))
++    asked = {"origin": "https://app.example.test", "access-control-request-method": "POST"}
++    assert _codes(client, LINK, 60, "OPTIONS", **asked) == [200] * 60
++    monkeypatch.setattr(rate_limit, "CRISIS_ALERT_REFUSAL_SECONDS", 0.5)
++
++    def seconds(path: str = LINK, **headers: str) -> tuple[int, bool]:
++        began = time.monotonic()
++        return client.options(path, headers={**ADDRESS, **asked, **headers}).status_code, time.monotonic() - began >= 0.5
++
++    assert [seconds(), seconds(**{"x-forwarded-for": "203.0.113.9"}), seconds(EMAIL)] == [(200, True), (200, False), (200, False)]
++    assert _codes(client, LINK, 1) == [200]  # they use up nobody's requests
 +
 +
 +def test_the_refusal_of_any_other_route_comes_at_once(monkeypatch):

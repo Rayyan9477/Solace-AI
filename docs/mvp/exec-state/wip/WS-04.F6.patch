@@ -1249,13 +1249,13 @@ index 7817ebb..2a26be2 100644
        # any more, grows old like one that stays: its last time counts for 14 days, read once an hour after the first 2 days.
        # Prometheus keeps 15 days (its default), so a longer look back needs a longer retention.
 diff --git a/infrastructure/prometheus/tests/solace_rules_test.yml b/infrastructure/prometheus/tests/solace_rules_test.yml
-index f391a89..a1239e8 100644
+index f391a89..1c8eaa7 100644
 --- a/infrastructure/prometheus/tests/solace_rules_test.yml
 +++ b/infrastructure/prometheus/tests/solace_rules_test.yml
-@@ -600,6 +600,73 @@ tests:
+@@ -599,6 +599,73 @@ tests:
+       - {eval_time: 1h10m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held, *ratelimit_orchestrator_held]}
        - {eval_time: 1h17m, alertname: RateLimitBackendErrors, exp_alerts: []}
  
-   # Without 5 minutes of history (an empty or stopped Prometheus) every counter above 0 looks new and fires once.
 +  # WS-04.F6: the limiter of the WebSocket has a counter of its own, for the same Redis
 +  - name: RateLimitBackendErrors, a limiter of the sockets that Redis does not answer, alone and together with the other counter
 +    interval: 15s
@@ -1323,9 +1323,9 @@ index f391a89..a1239e8 100644
 +      - {eval_time: 45m, alertname: PostgresCertificateExpires, exp_alerts: []}
 +      - {eval_time: 56m, alertname: PostgresCertificateExpires, exp_alerts: *certificate}
 +
+   # Without 5 minutes of history (an empty or stopped Prometheus) every counter above 0 looks new and fires once.
    - name: RateLimitBackendErrors, an old total stays silent once its first hour is over, and only a new failure fires again
      interval: 15s
-     input_series:
 diff --git a/infrastructure/test/fake-llm/Dockerfile b/infrastructure/test/fake-llm/Dockerfile
 index faed975..0729d95 100644
 --- a/infrastructure/test/fake-llm/Dockerfile
@@ -1380,7 +1380,7 @@ index 7859653..3828d71 100644
  
  -- 3. Alerts that are open, which notification-service sends again in its first minute.
 diff --git a/scripts/db/migrate.py b/scripts/db/migrate.py
-index f4c7044..af8e839 100644
+index f4c7044..dbff7f0 100644
 --- a/scripts/db/migrate.py
 +++ b/scripts/db/migrate.py
 @@ -15,7 +15,8 @@ Every step fails closed:
@@ -1434,16 +1434,18 @@ index f4c7044..af8e839 100644
      return _Database(dsn=dsn, shown=redact(dsn),
                       secrets=frozenset(_password_forms(url) | _password_forms(dsn) | {url, dsn}))
  
-@@ -225,8 +244,7 @@ def resolve_database_url(environ: Mapping[str, str]) -> str | None:
+@@ -225,9 +244,8 @@ def resolve_database_url(environ: Mapping[str, str]) -> str | None:
  
      DATABASE_URL when it is set and not empty; else, when POSTGRES_PASSWORD is set, a URL built from
      ``PostgresSettings`` (POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE and POSTGRES_USER, or their defaults) with
 -    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``, which does not encode
 -    yet: MVP-273); else None. Raises :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_*
-+    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``); else None. Raises :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_*
-     values do not validate.
+-    values do not validate.
++    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``); else None. Raises
++    :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_* values do not validate.
      """
      url = (environ.get("DATABASE_URL") or "").strip()
+     if url:
 diff --git a/services/analytics-service/Dockerfile b/services/analytics-service/Dockerfile
 index 3f6ae15..82aa32b 100644
 --- a/services/analytics-service/Dockerfile
@@ -1576,7 +1578,7 @@ index b448d0b..016a03e 100644
              for c in clinicians
          ],
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
-index 2b160ad..13757b0 100644
+index 2b160ad..fdf6147 100644
 --- a/services/user-service/src/domain/erasure.py
 +++ b/services/user-service/src/domain/erasure.py
 @@ -115,6 +115,8 @@ FIRST_PASS_SECONDS = 30.0  # after the start of the service
@@ -1588,12 +1590,13 @@ index 2b160ad..13757b0 100644
  
  
  @dataclass(frozen=True)
-@@ -254,13 +256,13 @@ async def repeat_due_erasures(
+@@ -254,13 +256,14 @@ async def repeat_due_erasures(
  
      ``delays`` count from the request, and a repeat also waits until the last event was sent the first delay ago: after
      an outage of the broker or of this service the events do not go out together. A repeat that fails or hangs is logged
 -    and stays due. Two processes can call this at the same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
-+    and stays due. A request that some service has not confirmed in time is logged too. Two processes can call this at the same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
++    and stays due. A request that some service has not confirmed in time is logged too. Two processes can call this at the
++    same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
  
      Returns:
          Number of repeats published
@@ -1604,7 +1607,7 @@ index 2b160ad..13757b0 100644
      """
      due = await run_within(requests.due_repeats(delays, finished_since=REPEATS_EXIST_SINCE), REPEAT_LIMIT_SECONDS)
      published = 0
-@@ -273,6 +275,9 @@ async def repeat_due_erasures(
+@@ -273,6 +276,9 @@ async def repeat_due_erasures(
                  raise asyncio.CancelledError from exc
              # Type only: a database error can quote a row.
              logger.warning("erasure_repeat_failed", request_id=str(repeat.request_id), error_type=type(exc).__name__)
