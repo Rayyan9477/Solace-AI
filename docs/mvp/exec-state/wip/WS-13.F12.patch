@@ -151,6 +151,104 @@ index bccc230..23d1d67 100644
  - Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
    until a provider is under a BAA. Push notifications are not built.
  - A service that hangs within 15 seconds of its first start is restarted
+diff --git a/docs/mvp/exec-state/reports/WS-13.F12-report.md b/docs/mvp/exec-state/reports/WS-13.F12-report.md
+new file mode 100644
+index 0000000..7fa7c5e
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.F12-report.md
+@@ -0,0 +1,92 @@
++# WS-13.F12 report: a page on which a clinician acknowledges an alert by its id
++
++Base tree `742faa19d3befde806b563734497b4f6d74cea23`, head tree: see the ledger line of the checkpoint "WS-13.F12:head".
++
++## What there is now
++
++- `GET /api/v1/notifications/crisis-alerts/sign-in`: one static file (`src/domain/alert_page.html`), the same for everybody. `alert_page.py`
++  reads it once and makes the CSP from the hashes of its one script and one style; a second script stops the start.
++- Sign-in, second factor (code or recovery code), the alert of the address first, the other open alerts, the acknowledged ones on demand,
++  acknowledge at the shown level, resolve with a confirmation. An alert that is not in the list (or a list that does not load) can still be
++  acknowledged with the level of the mail.
++- The tokens are variables of the script. The page signs out (and calls logout) on close, on reload, after 5 minutes without a touch (warning
++  after 4), and 30 s before the access token ends. The refresh token is never read.
++- The mail of a page has a line `Sign in: <origin>/.../sign-in#<alert id>`; the page after the link has the same address as a link.
++- Edge: three POST paths of user-service on the API site, spelled exactly (`@clinician_sign_in`). The proxy block of user-service moved
++  into the snippet `(user_service)`, which both sites import, so its limits cannot drift apart.
++
++## Files
++
++Code: `Caddyfile`, `services/notification-service/src/api.py`, `src/domain/{alert_page.html,alert_page.py,ack_pages.py,crisis_paging.py,templates.py}`.
++Documents: `docs/runbooks/crisis-escalation.md`, `docs/KNOWN-LIMITATIONS.md`, `docs/API-HANDOFF.md`, `docs/CLINICAL-VALIDATION.md` (the mail, word for word).
++New tests: `services/notification-service/tests/{test_ws13_f12_alert_page.py,test_ws13_f12_alert_page_browser.py,alert_page_stage.py,alert_page_browser.js}`,
++`tests/realinfra/notification-alert-delivery/test_ws13_f12_page_through_the_edge.py`.
++Adapted: `tests/deploy/test_mvp_042_notification_env.py`, `test_mvp_115_caddy_limits.py`, `test_mvp_250_caddy_edge.py` (the third upstream of the API
++site, and new cases for the sign-in paths), `tests/security/test_mvp_314_service_routes_guarded.py` and
++`services/notification-service/tests/test_ws13_f5_patient_access_audit.py` (the new route in their lists),
++`services/notification-service/tests/test_ws12_f2_clinical_record.py` (the new variable of the mail).
++
++## RED
++
++- `test_ws13_f12_alert_page.py`: 17 failed (404 for the page, no `Sign in:` line, `alert_id` unknown to `render_result_page`, documents).
++- Browser: the first run failed for a fault of the test stage as well, so it was repeated on a copy of the finished tree with the route taken
++  away: 23 failed, 1 passed (the case that only counts the scenarios).
++- Edge: 4 failed (`test_adapted_sites_proxy_to_exactly_these_upstreams[api]`, `test_running_edge_sends_only_crisis_alert_paths_to_notification`,
++  `test_adapted_never_routed_precedes_the_proxy_in_both_sites[api]`, `test_adapted_limits_cover_every_app_site_and_proxy`).
++- 13 mutations of the page on a copy (level left out, crisis time sent without the tick or reformatted, no idle sign-out, no logout on close,
++  an empty 200 taken as success, no pause between lists, a second press, the patient id too early, ...): 11 killed at once; two showed a gap
++  (a phone that slept, a late answer after the sign-out) and got a test, then killed.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` (24 browser cases in it) | 1854 passed |
++| `tests/realinfra/notification-alert-delivery` with containers | 177 passed; the new edge file once more on the final text: 4 passed |
++| Caddy files of `tests/deploy` with containers (042, 250, 115) | 144 passed; `test_ws03f5` without the image build: 2 passed |
++| `tests/deploy` | 1476 passed, 119 skipped (they need the containers) |
++| `tests/security tests/solace_infrastructure` | 1159 passed |
++| `tests/bootstrap` | 822 passed, 185 skipped, 1 failed, see below |
++| `tests/solace_testing tests/solace_security tests/clinical/test_ws12_f2_clinical_record.py` | 7202 passed |
++
++The one failure is in the base and not from here: `tests/bootstrap/test_ws13_f11_public_paths.py::test_a_chat_message_with_a_valid_bearer_is_never_refused`.
++Its stand-in for the JWT manager has `validate_access_token` only, and since WS-09.F6 (`9d05341`) the limiter asks `read_access_token_claims`.
++The real manager has both. The file is not declared for this task, so it was left as it is.
++
++By hand: screenshots at 360 x 640 (light and dark) and 1280 x 800 were looked at (sign-in, second factor, alert, acknowledged, level changed,
++newer crisis, own alert, not in the list, slow). Once, outside the suite, the page ran against the real code of user-service (its app with
++stores in memory): wrong password, password, wrong code, code, acknowledge, logout (401, 200, 401, 200, 204).
++
++## Rulings (proposed)
++
++1. The API site passes exactly `POST /api/v1/auth/login`, `/mfa/verify` and `/logout` to user-service - `connect-src 'self'` and the CORS settings stay
++   as they are, and nothing on the API site answered these paths (orchestrator has no `/api/v1/auth` route) - if wrong: three more public
++   paths to the same limited routes that the auth site has anyway.
++2. The page shows the patient id only, and says that a name and a contact are in the mail - no route that ruling 2 allows gives them - if wrong:
++   the clinician looks once more into the mail.
++3. An alert that the list does not show can be acknowledged with the level of the mail, chosen by hand - own alerts are left out of the list, and
++   a broken list must not stop an acknowledgement; the API still decides - if wrong: an acknowledgement of an alert whose details the page did not show.
++4. 5 minutes without a touch, or the end of the access token, sign out; there is no refresh - ruling 3 wants a short time - if wrong: one more sign-in,
++   and "Take over in my name" shows the patient id again.
++5. The list is asked for at most every 10 s by hand (3 s for a new address) - it shares the 60 requests a minute of a person with the
++   acknowledgement (ruling 8) - if wrong: a short wait.
++6. The page belongs to the budget `crisis-alert` of an address, not to that of the links - so neither the links nor a signed-in person pay for it -
++   if wrong: a flood without a login from the same address keeps the page away; the request of the runbook still works.
++7. The update mail keeps no link (`docs/CLINICAL-VALIDATION.md` 11.10 says so) - only the page mail leads to the page - if wrong: the clinician opens the
++   address of the earlier mail.
++8. `docs/api/notification.md` does not exist; `docs/API-HANDOFF.md` documents these routes and was extended - if wrong: a short extra file.
++9. `docs/CLINICAL-VALIDATION.md` was changed although the brief does not name it - a test holds the text of the mail against it word for word - if wrong:
++   the clinician signs an old text.
++
++## Hand-offs
++
++- `tests/bootstrap/test_ws13_f11_public_paths.py`: give the stand-in `_Jwt` the method `read_access_token_claims` (WS-13.F11 and WS-09.F6 met here).
++- The clinician who signs `docs/CLINICAL-VALIDATION.md` (X-15) sees a mail with one more line and one more sentence.
++- WS-05: one live case (page mail, `Sign in:` address, real login with a second factor, acknowledge) for the strict stack.
++- Owner or app team: a staff screen that opens the record. The page ends at the patient id.
++- Deploy the Caddyfile together with notification-service: without it the mail leads to a page whose sign-in answers 404.
++
++## Not verified
++
++The whole path on the compose stack with TLS; Safari and Firefox (only Chromium is here); a real screen reader; password managers. In CI the
++browser tests are skipped as long as Playwright for Node is not installed there. The adapted mail was not sent through a real relay.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
 index 94d6586..2de57b9 100644
 --- a/docs/runbooks/crisis-escalation.md

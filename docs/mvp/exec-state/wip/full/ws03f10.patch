@@ -475,10 +475,10 @@ index 0000000..50721d4
 +    sys.exit(main())
 diff --git a/deploy/aws/calls.py b/deploy/aws/calls.py
 new file mode 100644
-index 0000000..ee385ad
+index 0000000..b83316c
 --- /dev/null
 +++ b/deploy/aws/calls.py
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,474 @@
 +"""Every AWS call that the owner's tool can make, and the only way to make one (WS-03.F9).
 +
 +``CALLS`` is the one list: which profile, which operation, the IAM actions behind it with their resources and context, the
@@ -517,6 +517,7 @@ index 0000000..ee385ad
 +
 +ACCOUNT, REGION, HOST_STACK = GATE_ACCOUNT, GATE_REGION, GATE_STACK
 +DEPLOYER_USER: Final = "MedCodex-Local"
++WATCH_STACK: Final = f"{HOST_STACK}-watch"
 +MAIL_USER: Final = "solace-staging-mail-sender"
 +BOUNDARY_ARN: Final = f"arn:aws:iam::{ACCOUNT}:policy/solace-staging-boundary"
 +SESSION_DOCUMENT: Final = "SSM-SessionManagerRunShell"
@@ -555,8 +556,8 @@ index 0000000..ee385ad
 +_OURS = {"aws:ResourceAccount": ACCOUNT}
 +_ARTIFACTS = "arn:aws:s3:::solace-staging-artifactbucket-*"
 +_AMI = f"arn:aws:ssm:{REGION}::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
-+_DEPLOYER_STACKS = {"StackName": r"solace-staging(-watch)?"}
-+_ADMIN_STACKS = {"StackName": r"solace-(grant|mail)"}
++_DEPLOYER_STACKS = {"StackName": GATE_STACK}
++_ADMIN_STACKS = {"StackName": rf"solace-(grant|mail)|{WATCH_STACK}"}
 +_ID = r"i-[0-9a-f]{8,17}"
 +
 +
@@ -587,11 +588,13 @@ index 0000000..ee385ad
 +    return Call(who, client, operation, (*grants, *more), only or {}, writes)
 +
 +
-+def _stack_calls(who: str, stacks: Mapping[str, str], names: Sequence[str]) -> list[Call]:
++def _stack_calls(who: str, stacks: Mapping[str, str], names: Sequence[str], *, reads: Sequence[str] = ()) -> list[Call]:
++    """``reads`` are stacks of somebody else, of which this profile may read the state and the outputs only."""
 +    on = [f"{_STACK}/{name}/*" for name in names]
 +    tags = [("cloudformation:TagResource", place, {}) for place in on]
 +    return [
-+        _call(who, "cfn", "describe_stacks", "cloudformation:DescribeStacks", on, only=stacks),
++        _call(who, "cfn", "describe_stacks", "cloudformation:DescribeStacks", [*on, *(f"{_STACK}/{name}/*" for name in reads)],
++              only={"StackName": "|".join([stacks["StackName"], *reads])}),
 +        _call(who, "cfn", "describe_stack_events", "cloudformation:DescribeStackEvents", on, only=stacks),
 +        _call(who, "cfn", "describe_change_set", "cloudformation:DescribeChangeSet", on, only=stacks),
 +        # it makes a plan and changes nothing else, but it is no read either
@@ -605,7 +608,7 @@ index 0000000..ee385ad
 +    # AWS answers this one without any right
 +    _call("deployer", "sts", "get_caller_identity"),
 +    _call("admin", "sts", "get_caller_identity"),
-+    *_stack_calls("deployer", _DEPLOYER_STACKS, ("solace-staging", "solace-staging-watch")),
++    *_stack_calls("deployer", _DEPLOYER_STACKS, (HOST_STACK,), reads=(WATCH_STACK,)),
 +    _call("deployer", "cfn", "describe_stack_resource", "cloudformation:DescribeStackResource", f"{_STACK}/solace-staging/*",
 +          only=_DEPLOYER_STACKS),
 +    _call("deployer", "ec2", "describe_instances", "ec2:DescribeInstances"),
@@ -636,7 +639,7 @@ index 0000000..ee385ad
 +    _call("deployer", "iam", "simulate_principal_policy", "iam:SimulatePrincipalPolicy", f"arn:aws:iam::{ACCOUNT}:user/{DEPLOYER_USER}",
 +          only={"PolicySourceArn": f"arn:aws:iam::{ACCOUNT}:user/{DEPLOYER_USER}"}),
 +    # ---- the owner's admin profile
-+    *_stack_calls("admin", _ADMIN_STACKS, ("solace-grant", "solace-mail")),
++    *_stack_calls("admin", _ADMIN_STACKS, ("solace-grant", "solace-mail", WATCH_STACK)),
 +    _call("admin", "iam", "list_roles", "iam:ListRoles"),
 +    _call("admin", "iam", "get_role", "iam:GetRole", f"arn:aws:iam::{ACCOUNT}:role/solace-staging-*"),
 +    _call("admin", "iam", "get_policy", "iam:GetPolicy", f"arn:aws:iam::{ACCOUNT}:policy/*"),
@@ -647,7 +650,7 @@ index 0000000..ee385ad
 +          only={"UserName": MAIL_USER}, writes=True),
 +    _call("admin", "iam", "update_access_key", "iam:UpdateAccessKey", f"arn:aws:iam::{ACCOUNT}:user/{MAIL_USER}",
 +          only={"UserName": MAIL_USER, "Status": "Inactive"}, writes=True),
-+    # one synthetic sentence, and it costs a fraction of a cent
++    # a synthetic sentence, and it costs a few cents at most
 +    _call("admin", "runtime", "converse", "bedrock:InvokeModel", ["arn:aws:bedrock:*::foundation-model/*",
 +          f"arn:aws:bedrock:{REGION}:{ACCOUNT}:inference-profile/*"], only={"modelId": r"[A-Za-z0-9._:-]+"}, writes=True),
 +)
@@ -952,10 +955,10 @@ index 0000000..ee385ad
 +            self.say(f"  and reads, to check and to wait: {', '.join(_INDEX[who, client, operation].grants[0][0] for client, operation in along)}")
 diff --git a/deploy/aws/preflight.py b/deploy/aws/preflight.py
 new file mode 100644
-index 0000000..8f6fb30
+index 0000000..c1a8580
 --- /dev/null
 +++ b/deploy/aws/preflight.py
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,423 @@
 +"""What is ready and what is missing for a step, and how the host is (WS-03.F9).
 +
 +One line per point: ``ready``, ``missing`` or ``not checked``, what to do, the open item (X-nn) and the section of
@@ -973,7 +976,7 @@ index 0000000..8f6fb30
 +
 +from deploy import render_secrets
 +from deploy.aws import ship, stacks
-+from deploy.aws.calls import HOST_STACK, PROGRAMS, AwsError, Stop, command, one_line
++from deploy.aws.calls import HOST_STACK, PROGRAMS, WATCH_STACK, AwsError, Stop, command, one_line
 +from deploy.aws.settings import Empty
 +from scripts.test import release_gate
 +
@@ -985,7 +988,7 @@ index 0000000..8f6fb30
 +VPC: Final = "vpc-07664ce966d106387"        # the default network of the account, and the default of the template
 +#: Caddy serves the domain itself and these names under it (Caddyfile)
 +HOST_NAMES: Final = ("api", "auth", "grafana", "jaeger")
-+_WATCH = f"{HOST_STACK}-watch-"
++_WATCH = f"{WATCH_STACK}-"
 +ALERTS, BUILD, GATE, ON_CALL, SECRETS = ("Alert routing", "Build, CI and deploy checks", "Gate runs", "On-call coverage",
 +                                        "Secrets rotation")
 +
@@ -1122,51 +1125,87 @@ index 0000000..8f6fb30
 +                  "AWS console, EC2, Instances", "X-01")]
 +
 +
-+def alarm_mail(app: App) -> list[Point]:
-+    aws = app.aws("deployer")
-+    topic = stacks.host_outputs(app, aws, "AlarmTopicArn")["AlarmTopicArn"]
++def _confirmed(aws: Clients, topic: str, title: str, nobody: str) -> list[Point]:
 +    rows = [row for page in aws.sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=topic) for row in page["Subscriptions"]]
 +    waiting = [row for row in rows if not row.get("SubscriptionArn", "").startswith("arn:")]
 +    if not rows or waiting:
-+        return [Point(MISSING, "the alarm mail is not confirmed, so no alarm of the host reaches anybody. Open the mail from AWS in the on-call mailbox "
++        return [Point(MISSING, f"{title} is not confirmed, so {nobody}. Open the mail from AWS in the on-call mailbox "
 +                      "and choose \"Confirm subscription\". The link works for about two days", box=ALERTS)]
-+    return [Point(READY, "the alarm mail is confirmed", box=ALERTS)]
++    return [Point(READY, f"{title} is confirmed", box=ALERTS)]
 +
 +
-+def _states(aws: Clients) -> dict[str, str]:
++def alarm_mail(app: App) -> list[Point]:
++    aws = app.aws("deployer")
++    return _confirmed(aws, stacks.host_outputs(app, aws, "AlarmTopicArn")["AlarmTopicArn"], "the mail of the host alarms", "no alarm of the host reaches anybody")
++
++
++def watch_mail(app: App) -> list[Point]:
++    """The watcher has a topic of its own, so AWS sends a second mail for it."""
++    aws = app.aws("deployer")
++    topic = stacks.outputs(stacks.find(aws, WATCH_STACK)).get("WatchTopicArn")
++    if not topic:
++        return [Point(MISSING, f"the stack {WATCH_STACK} is not made, so nothing outside the host notices when its alerts stop, and nobody watches "
++                      f"the costs. Make it: {command('stack watch --plan')}", box=ALERTS)]
++    return _confirmed(aws, topic, "the mail of the watcher, the second one from AWS,", "nobody hears when the alerts of the host stop")
++
++
++class Alarm(NamedTuple):
++    state: str
++    mails: bool
++
++
++def _states(aws: Clients) -> dict[str, Alarm]:
 +    pages = aws.cloudwatch.get_paginator("describe_alarms").paginate(AlarmNamePrefix=f"{HOST_STACK}-")
-+    return {row["AlarmName"]: row["StateValue"] for page in pages for row in page.get("MetricAlarms", [])}
++    return {row["AlarmName"]: Alarm(row["StateValue"], row.get("ActionsEnabled") is not False) for page in pages for row in page.get("MetricAlarms", [])}
 +
 +
-+def _judged(states: dict[str, str], title: str, none: str, bad: str) -> Point:
++def _judged(app: App, states: dict[str, Alarm], title: str, none: str, bad: str) -> list[Point]:
 +    if not states:
-+        return Point(MISSING, f"{title}: there are none. {none}", box=ALERTS)
-+    not_well = [f"{name} is {state}" for name, state in sorted(states.items()) if state != "OK"]
-+    if not_well:
-+        return Point(MISSING, f"{title}: {', '.join(not_well)}. {bad}", box=ALERTS)
-+    return Point(READY, f"{title}: all {len(states)} are OK", box=ALERTS)
-+
-+
-+def _alarms(app: App, *, watch: bool, host_too: bool) -> list[Point]:
-+    states = _states(app.aws("deployer"))
++        return [Point(MISSING, f"{title}: there are none. {none}", box=ALERTS)]
 +    found = []
-+    if host_too:
-+        found.append(_judged({n: s for n, s in states.items() if not n.startswith(_WATCH)}, "the alarms of the host",
-+                             f"Make the host: {command('stack host --plan')}",
-+                             "A new host needs about 15 minutes. An alarm that never leaves this state sends no further mail (DEPLOY.md, section 4)"))
-+    if watch:
-+        found.append(_judged({n: s for n, s in states.items() if n.startswith(_WATCH)}, "the alarms of the stack watch",
-+                             f"Nothing outside the host notices when its alerts stop. Make them: {command('stack watch')}",
-+                             "They need the product on the host and its heartbeat (docs/runbooks/alerting.md)"))
-+    return found
++    if not_well := [f"{name} is {alarm.state}" for name, alarm in sorted(states.items()) if alarm.state != "OK"]:
++        found.append(Point(MISSING, f"{title}: {', '.join(not_well)}. {bad}", box=ALERTS))
++    if silent := sorted(name for name, alarm in states.items() if not alarm.mails):     # after a planned stop somebody forgets it
++        found.append(Point(MISSING, f"{title}: the mails of {len(silent)} are switched off, so nobody hears of them. When they say OK, switch them on again "
++                           f"(DEPLOY.md, section 3.1): {stacks.aws_command(app, 'admin', f'cloudwatch enable-alarm-actions --alarm-names {chr(32).join(silent)}')}",
++                           box=ALERTS))
++    return found or [Point(READY, f"{title}: all {len(states)} are OK", box=ALERTS)]
++
++
++def _split(app: App) -> tuple[dict[str, Alarm], dict[str, Alarm]]:
++    """The alarms of the host, and those of the watcher."""
++    if "alarms" not in app.memo:
++        app.memo["alarms"] = _states(app.aws("deployer"))
++    states: dict[str, Alarm] = app.memo["alarms"]
++    return {n: s for n, s in states.items() if not n.startswith(_WATCH)}, {n: s for n, s in states.items() if n.startswith(_WATCH)}
++
++
++def _of_host(app: App, states: dict[str, Alarm]) -> list[Point]:
++    return _judged(app, states, "the alarms of the host", f"Make the host: {command('stack host --plan')}",
++                   "A new host needs about 15 minutes. An alarm that never leaves this state sends no further mail (DEPLOY.md, section 4)")
++
++
++def _of_watch(app: App, states: dict[str, Alarm]) -> list[Point]:
++    return _judged(app, states, "the alarms of the stack watch",
++                   f"Nothing outside the host notices when its alerts stop. Make them: {command('stack watch --plan')}",
++                   "Before the first start of the product that is expected: no heartbeat comes yet. After it they need about 15 minutes; when they stay so, "
++                   "look into docs/runbooks/alerting.md")
 +
 +
 +def host_alarms(app: App) -> list[Point]:
-+    return _alarms(app, watch=False, host_too=True)
++    return _of_host(app, _split(app)[0])
++
++
++def watch_alarms(app: App) -> list[Point]:
++    return _of_watch(app, _split(app)[1])
 +
 +
 +def all_alarms(app: App) -> list[Point]:
-+    return _alarms(app, watch=True, host_too=True)
++    of_host, of_watch = _split(app)
++    return [*_of_host(app, of_host), *_of_watch(app, of_watch)]
++
++
++GATE_COMMAND: Final = ".\\scripts\\test\\release_gate.ps1 -Rev COMMIT -Environment production"
 +
 +
 +def gate(app: App) -> list[Point]:
@@ -1175,7 +1214,12 @@ index 0000000..8f6fb30
 +        release_gate._preflight(app.aws("deployer"), HOST_STACK)      # type: ignore[arg-type]
 +    except release_gate._Stop as stop:
 +        return [Point(MISSING, f"the release gate would stop: {stop}. See the rights: {command('check-grant')}, and the host: {command('status')}", "X-01", GATE)]
-+    return [Point(READY, "the release gate can start. The computer must not sleep for up to 8 hours", "X-01", GATE)]
++    profile = app.settings.text("deployer_profile")
++    named = "" if profile == release_gate.GATE_PROFILE else f' -AwsProfile "{profile}"'
++    return [Point(READY, f"the release gate can start, when the product does not run on the host. In PowerShell: {GATE_COMMAND}{named} (COMMIT is "
++                  "the full id in the first line of: git log -1). When it says that running "
++                  "scripts is disabled, first type: Set-ExecutionPolicy -Scope Process Bypass. The computer must not sleep until it ends, which can take "
++                  f"up to {release_gate.TIMEOUT_HOURS} hours", "X-01", GATE)]
 +
 +
 +def dns(app: App) -> list[Point]:
@@ -1227,6 +1271,8 @@ index 0000000..8f6fb30
 +    if code:
 +        lines = [line.removeprefix("render_secrets: ") for line in said.getvalue().splitlines() if "problems" not in line]
 +        return [Point(MISSING, f"the encrypted file {path.name} has {len(lines)} problems, first: {one_line(lines[0]) if lines else 'unknown'}", "X-07", SECRETS)]
++    if missing := ship.relay_password_missing(app, path):
++        return [Point(MISSING, missing, "X-07", SECRETS)]
 +    return [Point(READY, f"the encrypted file {path.name} is complete and for the right keys", "X-07", SECRETS)]
 +
 +
@@ -1242,8 +1288,7 @@ index 0000000..8f6fb30
 +            if release_gate._green(json.loads(path.read_text(encoding="utf-8")), rev, "production"):
 +                good.append(rev)
 +    if not good:
-+        return [Point(MISSING, f"no passed release gate for production under {app.folder}. Run it: .\\scripts\\test\\release_gate.ps1 -Rev COMMIT "
-+                      "-Environment production", "X-01", GATE)]
++        return [Point(MISSING, f"no passed release gate for production under {app.folder}. Run it: {GATE_COMMAND}", "X-01", GATE)]
 +    return [Point(READY, f"the release gate passed for {', '.join(dict.fromkeys(good))}; compare it with the commit that goes live", "X-01", GATE)]
 +
 +
@@ -1266,10 +1311,11 @@ index 0000000..8f6fb30
 +    "grant": (_settings_for(stacks.STACKS["grant"].needs), admin_sign_in),
 +    "mail": (_settings_for(stacks.STACKS["mail"].needs), admin_sign_in),
 +    "host": (_settings_for(stacks.STACKS["host"].needs), deployer_sign_in, grant, subnet, model),
-+    "gate": (git, deployer_sign_in, host, alarm_mail, host_alarms, gate),
++    "gate": (git, deployer_sign_in, host, alarm_mail, watch_mail, host_alarms, gate),
 +    "ship": (git, docker, _settings_for(ship.NEEDS), custodians, encrypted_file, host),
-+    "start": (aws_cli, plugin, session_log, host, dns, alarm_mail, mail_service),
-+    "pilot": (gate_result, all_alarms, alarm_mail, mail_service, model, people),
++    # without the alarms of the watcher: they wait for the first heartbeat, which comes with the first start
++    "start": (aws_cli, plugin, session_log, host, dns, alarm_mail, watch_mail, mail_service),
++    "pilot": (gate_result, all_alarms, alarm_mail, watch_mail, mail_service, model, people),
 +}
 +
 +
@@ -1285,9 +1331,15 @@ index 0000000..8f6fb30
 +
 +def _report(app: App, checks: Sequence[Callable[[Any], list[Point]]]) -> list[Point]:
 +    points: list[Point] = []
++    told: dict[str, str] = app.memo.setdefault("reasons", {})      # a reason, and the first check that had it
 +    for check in checks:
 +        for point in _look(app, check):
 +            points.append(point)
++            name, _, why = point.text.partition(": ")
++            if point.state == UNKNOWN and why in told:          # one missing sign-in stops many checks
++                point = point._replace(text=f'{name}: for the same reason as "{told[why]}" above')
++            elif point.state == UNKNOWN and why:
++                told[why] = name
 +            app.say(str(point))
 +    return points
 +
@@ -1317,19 +1369,25 @@ index 0000000..8f6fb30
 +
 +def status(app: App) -> int:
 +    """How the host is now, from the outside."""
-+    points = _report(app, (host, alarm_mail, all_alarms))
-+    if all(point.state == READY for point in points):
-+        app.say("The host is well, as far as AWS can see it.")
-+        return 0
-+    app.say("Not everything is well. Work on the lines above from the top; without a host, begin with: " + command("stack host --plan"))
-+    return 1
-+
++    the_host = _report(app, (host, alarm_mail, host_alarms))
++    # the host can be well before the product has ever run, and its watcher cannot
++    the_watcher = _report(app, (watch_mail, watch_alarms))
++    if any(point.state != READY for point in the_host):
++        app.say("Not everything is well. Work on the lines above from the top; without a host, begin with: " + command("stack host --plan"))
++        return 1
++    if any(point.state != READY for point in the_watcher):
++        silent = any("switched off" in point.text for point in the_watcher)
++        app.say("Not everything is well: the mails of the watcher are off." if silent else
++                "The host itself is well. The lines about the watcher are what is left; before the first start of the product only its mail has to be confirmed.")
++        return 1
++    app.say("The host is well, as far as AWS can see it.")
++    return 0
 diff --git a/deploy/aws/settings.py b/deploy/aws/settings.py
 new file mode 100644
-index 0000000..5e389e7
+index 0000000..2d00b18
 --- /dev/null
 +++ b/deploy/aws/settings.py
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,206 @@
 +"""The owner's settings file, ``~/solace-release/owner-settings.yaml`` (WS-03.F9).
 +
 +One flat YAML file outside the repository, without any secret. Each wrong line is named with its number and what is expected;
@@ -1391,6 +1449,7 @@ index 0000000..5e389e7
 +    Key("alert_relay_user", r"[A-Za-z0-9._%+@=-]+", "a login name without spaces, or nothing"),
 +    Key("bedrock_model_id", r"[A-Za-z0-9._:-]+", "a model id that the command models has shown"),
 +    Key("bedrock_model_arns", _ARN, "a list of values that begin with arn:aws:bedrock, as the command models shows them", many=True),
++    Key("bedrock_effort", "low|medium|high|xhigh|max", "low, medium, high, xhigh or max, or nothing"),
 +    Key("llm_for_real_users", "true|false", "true or false"),
 +    Key("encryption_key_id", r"[A-Za-z0-9_-]{1,32}", "the name of a key, for example k1"),
 +    Key("web_origins", rf"https://(?!localhost){_DOMAIN}(:[0-9]+)?", "a list of addresses that begin with https://, for example "
@@ -1537,10 +1596,10 @@ index 0000000..5e389e7
 +    return None
 diff --git a/deploy/aws/ship.py b/deploy/aws/ship.py
 new file mode 100644
-index 0000000..be67277
+index 0000000..f08792d
 --- /dev/null
 +++ b/deploy/aws/ship.py
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,237 @@
 +"""The way onto the host: one commit with its settings file, and a session for a person (WS-03.F9; DEPLOY.md, sections 5 and 6).
 +
 +The code goes as an archive of exactly one commit through ``artifacts/`` of the artifact bucket, and so does the settings file. The
@@ -1551,8 +1610,10 @@ index 0000000..be67277
 +
 +import hashlib
 +import json
++import re
 +import signal
 +from collections.abc import Mapping
++from pathlib import Path
 +from typing import TYPE_CHECKING, Any, Final
 +
 +from deploy import render_secrets
@@ -1568,6 +1629,15 @@ index 0000000..be67277
 +NEEDS: Final = ("deployer_profile", "environment", "domain", "certificate_email", "web_origins", "crisis_mail_from", "fallback_oncall_email",
 +                "alert_mail_to", "alert_mail_from", "alert_relay", "encryption_key_id", "llm_for_real_users")
 +UNPACK_SECONDS: Final = 900
++
++
++def relay_password_missing(app: App, path: Path) -> str:
++    """What is wrong when the alert relay has a login name and the encrypted file no password for it, or nothing. SOPS leaves the names readable.
++    Without this the first start would fail on the host, after the build."""
++    if app.settings.text("alert_relay_user") and not re.search(r"^ALERTMANAGER_SMTP_PASSWORD:", path.read_text(encoding="utf-8"), re.M):
++        return (f"{path.name} has no ALERTMANAGER_SMTP_PASSWORD, and alert_relay_user of your settings names a login. Type the password in "
++                f"{command('secrets-shell')} (docs/runbooks/secrets.md, \"Create the file of an environment\")")
++    return ""
 +
 +
 +def host_settings(settings: Settings, outputs: Mapping[str, str]) -> str:
@@ -1590,6 +1660,7 @@ index 0000000..be67277
 +        "ALERTMANAGER_SMTP_SMARTHOST": text("alert_relay"),
 +        "ALERTMANAGER_SMTP_USERNAME": text("alert_relay_user"),
 +        "BEDROCK_MODEL_ID": text("bedrock_model_id"),
++        "BEDROCK_EFFORT": text("bedrock_effort"),
 +        "LLM_PHI_EGRESS_APPROVED": text("llm_for_real_users"),
 +        "BACKUP_TARGET_DIR": "/mnt/solace-backup/postgres",
 +        "ENCRYPTION_KEY_ID": text("encryption_key_id"),
@@ -1656,6 +1727,8 @@ index 0000000..be67277
 +    app.say(f"The encrypted file {secrets}:")
 +    if render_secrets.main(["--check", "--env", environment, "--sops-file", str(app.root / secrets)]) != 0:
 +        raise Stop(f"the encrypted file is not ready; the lines above say why. Nothing was sent. Mend it: {command('secrets-shell')} (X-07)")
++    if missing := relay_password_missing(app, app.root / secrets):
++        raise Stop(f"{missing}. Nothing was sent")
 +    committed = _git(app, git, f"that commit does not hold the encrypted file {secrets}. Commit the file and ship that commit",
 +                     "rev-parse", f"{rev}:{secrets}")
 +    if committed != _git(app, git, f"git cannot read {secrets} on this computer. Repeat the command", "hash-object", str(app.root / secrets)):
@@ -1704,6 +1777,7 @@ index 0000000..be67277
 +        return 1
 +    app.say(f"Done: the host has the commit {rev} and the settings of {environment}.")
 +    app.say(f"Next: open a session ({command('session')}), there `sudo -i`, then: bash /opt/solace/deploy/host/solace-host.sh unlock")
++    app.say("When the product runs on the host already, go on with step 3 of \"Upgrade\" in docs/runbooks/deploy.md instead.")
 +    return 0
 +
 +
@@ -1750,6 +1824,8 @@ index 0000000..be67277
 +                   "Manager, Session Manager, Preferences (S3 logging and CloudWatch logging)")
 +    aws.cli.allow("start_session", Target=instance)
 +    app.say(f"The session on {instance} opens now. First type: sudo -i")
++    app.say("To start the product on a new host, or after the host has started again: bash /opt/solace/deploy/host/solace-host.sh unlock, then the same "
++            "with first-start, and a few minutes later with check")
 +    app.say("Leave it with: exit (twice)")
 +    # Ctrl-C belongs to the command on the host. A function, because a program would inherit SIG_IGN and never get it.
 +    before = signal.signal(signal.SIGINT, lambda *_: None)
@@ -1763,10 +1839,10 @@ index 0000000..be67277
 +    return 0
 diff --git a/deploy/aws/sops_shell.py b/deploy/aws/sops_shell.py
 new file mode 100644
-index 0000000..250066f
+index 0000000..6cea89c
 --- /dev/null
 +++ b/deploy/aws/sops_shell.py
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,224 @@
 +"""The shell for the encrypted file, and the mail login of Amazon SES (WS-03.F9; D-07, D-12).
 +
 +Both use the tools image of deploy/sops/Dockerfile, without a network. Docker Desktop shows every file of Windows as readable for
@@ -1843,12 +1919,24 @@ index 0000000..250066f
 +        raise Stop("Docker could not make the tools image. Start Docker Desktop, wait until it says that it runs, and repeat the command")
 +
 +
++def _who() -> list[str]:
++    return [] if os.name == "nt" else [f"{os.getuid()}", f"{os.getgid()}"]
++
++
++def memory(place: str) -> str:
++    """One ``--tmpfs`` value: a directory in memory that only the user of the container can read."""
++    return f"{place}:mode=0700" + (",uid={},gid={}".format(*_who()) if _who() else "")
++
++
 +def _container(docker: str, *options: str) -> list[str]:
 +    """No network, no image from the internet under this name, and a directory in memory that only its user can read."""
-+    who = [] if os.name == "nt" else [f"{os.getuid()}", f"{os.getgid()}"]
-+    owner = ["--user", ":".join(who)] if who else []
-+    memory = "/run/solace:mode=0700" + (f",uid={who[0]},gid={who[1]}" if who else "")
-+    return [docker, "run", "--rm", "--pull", "never", "--network", "none", *owner, "--tmpfs", memory, *options]
++    owner = ["--user", ":".join(_who())] if _who() else []
++    return [docker, "run", "--rm", "--pull", "never", "--network", "none", *owner, "--tmpfs", memory("/run/solace"), *options]
++
++
++def _commit(environment: str) -> str:
++    """The whole folder: the creation rule and the list of the custodians belong to the file. Git leaves out what is not encrypted."""
++    return f'commit the file: git add {SECRETS}, then: git commit -m "Secrets of {environment}", and read the id of the commit in the first line of: git log -1'
 +
 +
 +def secrets_shell(app: App) -> int:
@@ -1859,14 +1947,17 @@ index 0000000..250066f
 +        keys.mkdir(mode=0o700)
 +        app.say(f"A new folder for the keys: {keys}. Its disk must be encrypted, and each key needs a second copy offline.")
 +    _build(app, docker)
-+    app.say(f"The shell opens now. Your files are in /src, the folder {keys} is /keys, and a copy of the keys is in memory. After you have "
-+            "made a new key, type: load_keys")
-+    app.say("What to do in it: docs/runbooks/secrets.md. Leave it with: exit")
-+    ended = app.run([*_container(docker, "-it"), "--mount", mount(app.root, "/src"), "--mount", mount(keys, "/keys"),
++    app.say(f"The shell opens now. Your files are in /src, and the folder {keys} is /keys. A copy of each key is in /run/solace, in memory, and "
++            "SOPS_AGE_KEY_FILE names the one of the environment.")
++    app.say("After a block that makes a new key, type: load_keys")
++    app.say(f"When it was the first key of {environment}: load_keys && export SOPS_AGE_KEY_FILE=/run/solace/{environment}.agekey")
++    app.say("What to do in it: docs/runbooks/secrets.md, \"On Windows\" first. Leave it with: exit")
++    ended = app.run([*_container(docker, "-it", "--tmpfs", memory("/plain")), "--mount", mount(app.root, "/src"), "--mount", mount(keys, "/keys"),
 +                     "-e", f"SOPS_AGE_KEY_FILE=/run/solace/{environment}.agekey", IMAGE, "bash", "-euc", SHELL], capture=False)
 +    if ended.returncode:
 +        app.say(f"The shell ended with the code {ended.returncode}.")
-+    app.say(f"Next, when the encrypted file is new: {command('smtp-credentials')}. When it is complete, commit it, then: {command('preflight --for ship')}")
++    app.say(f"Next, when the encrypted file is new: {command('smtp-credentials')}")
++    app.say(f"When it is complete, {_commit(environment)}, then: {command('preflight --for ship')}")
 +    return 0
 +
 +
@@ -1924,7 +2015,7 @@ index 0000000..250066f
 +        if row["Status"] == "Active":
 +            app.say(f"The key {row['AccessKeyId']} of before still works. When the host sends mail with the new one, or there is no host yet, switch it off: "
 +                    + aws_command(app, "admin", f"iam update-access-key --user-name {MAIL_USER} --access-key-id {row['AccessKeyId']} --status Inactive"))
-+    app.say(f"Next: commit the file, then: {command('preflight --for ship')}")
++    app.say(f"Next: {_commit(environment)}, then: {command('preflight --for ship')}")
 +    return 0
 +
 +
@@ -1978,10 +2069,10 @@ index 0000000..250066f
 +    return "The new key was switched off. Repeat the command when Docker works"
 diff --git a/deploy/aws/stacks.py b/deploy/aws/stacks.py
 new file mode 100644
-index 0000000..0ff68bd
+index 0000000..c99fc09
 --- /dev/null
 +++ b/deploy/aws/stacks.py
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,879 @@
 +"""The four CloudFormation stacks of the staging host, the check of the grant and the choice of the model (WS-03.F9).
 +
 +A stack changes in two steps. ``--plan`` makes a change set and shows it; ``--execute NAME`` runs that one and no other,
@@ -2007,6 +2098,7 @@ index 0000000..0ff68bd
 +    DEPLOYER_USER,
 +    HOST_STACK,
 +    REGION,
++    WATCH_STACK,
 +    AwsError,
 +    Stop,
 +    command,
@@ -2025,6 +2117,8 @@ index 0000000..0ff68bd
 +QUOTA_CODE: Final = "L-1216C47A"
 +#: the instance runs the product; the others hold what cannot be made again
 +KEEP: Final = ("Instance", "DataVolume", "BackupBucket", "BackupKmsKey")
++#: the alarms of solace-staging-watch.yaml, whose names are fixed
++WATCH_ALARMS: Final = tuple(f"{WATCH_STACK}-{name}" for name in ("alert-path", "mail-relay", "edge"))
 +
 +
 +@dataclass(frozen=True)
@@ -2041,14 +2135,18 @@ index 0000000..0ff68bd
 +                   f"Next: see that every right works as planned: {command('check-grant')}"),
 +    "mail": Stack("solace-mail", "admin", "solace-mail.yaml", ("admin_profile", "domain", "crisis_mail_from"),
 +                  "Next: when the DNS is not in Route 53, make the DKIM records above there. Then ask for production access: AWS console, "
-+                  "Amazon SES, Account dashboard, Request production access (X-03). Until AWS agrees, only verified mailboxes get mail."),
++                  "Amazon SES, Account dashboard, Request production access (X-03). Until AWS agrees, only verified mailboxes get mail. "
++                  f"Meanwhile go on with the language model: {command('models')}"),
 +    "host": Stack(HOST_STACK, "deployer", "solace-staging.yaml",
 +                  ("deployer_profile", "environment", "domain", "subnet_id", "instance_type", "on_call_email"),
 +                  "Next: open the mail from AWS in the on-call mailbox and choose \"Confirm subscription\". When hosted_zone_id is empty, make "
-+                  f"the A records of the domain and its names yourself, to the address PublicIp. Wait 15 minutes, then: {command('status')}"),
-+    "watch": Stack("solace-staging-watch", "deployer", "solace-staging-watch.yaml",
-+                   ("deployer_profile", "on_call_email", "monthly_budget_usd"),
-+                   f"Next: stop Alertmanager on the host once and wait for the alarm mail, then: {command('status')}"),
++                  f"the A records of the domain and its names yourself, to the address PublicIp. Wait 15 minutes, then: {command('status')}. "
++                  f"When the host is well: {command('stack watch')}"),
++    # with the admin profile: CloudFormation needs rights for a budget that the grant leaves out
++    "watch": Stack(WATCH_STACK, "admin", "solace-staging-watch.yaml", ("admin_profile", "on_call_email", "monthly_budget_usd"),
++                   "Next: AWS sends a second mail to the on-call mailbox. Open it too and choose \"Confirm subscription\". The three alarms of this "
++                   "stack may mail once now and say ALARM until the first start of the product: that is expected, so do not wait for them. "
++                   f"Then see whether the release gate can start: {command('preflight --for gate')}"),
 +}
 +
 +
@@ -2109,15 +2207,14 @@ index 0000000..0ff68bd
 +    return body
 +
 +
-+def values(app: App, stack: Stack, host_outputs: Mapping[str, str]) -> dict[str, str]:
++def values(app: App, stack: Stack) -> dict[str, str]:
 +    """What the owner's settings say for the parameters of this template."""
 +    text = app.settings.text
 +    dns = {"DomainName": text("domain"), "HostedZoneId": text("hosted_zone_id")}
 +    if stack is STACKS["mail"]:
-+        return {**dns, "FromAddress": text("crisis_mail_from")}
++        return {**dns, "SenderAddress": text("crisis_mail_from")}
 +    if stack is STACKS["watch"]:
-+        return {"AlarmTopicArn": host_outputs.get("AlarmTopicArn", ""), "OnCallEmail": text("on_call_email"),
-+                "MonthlyBudgetUsd": text("monthly_budget_usd")}
++        return {"OnCallEmail": text("on_call_email"), "HostStackName": HOST_STACK, "MonthlyBudgetUsd": text("monthly_budget_usd")}
 +    if stack is STACKS["host"]:
 +        return {**dns, "EnvironmentName": text("environment"), "InstanceType": text("instance_type"), "SubnetId": text("subnet_id"),
 +                "OnCallEmail": text("on_call_email"), "BedrockInvokeResourceArns": text("bedrock_model_arns")}
@@ -2191,7 +2288,12 @@ index 0000000..0ff68bd
 +
 +def aws_command(app: App, who: str, text: str) -> str:
 +    """A command of the AWS CLI on one line, which PowerShell takes as it is."""
-+    return f"aws {text} --profile \"{app.settings.text(f'{who}_profile')}\" --region {REGION}"
++    return f"aws {text} --profile \"{app.settings.text(f'{who}_profile') or f'{who.upper()}_PROFILE'}\" --region {REGION}"
++
++
++def watcher_mails(app: App, switch: str) -> str:
++    """The command that switches the mails of the watcher off for a planned stop, or on again (DEPLOY.md 3.1)."""
++    return aws_command(app, "admin", f"cloudwatch {switch}-alarm-actions --alarm-names {' '.join(WATCH_ALARMS)}")
 +
 +
 +def _failures(aws: Clients, stack: Stack) -> list[str]:
@@ -2278,6 +2380,16 @@ index 0000000..0ff68bd
 +                 "this host with its database." if makes_a_stack else "")
 +        raise Stop(f"the host was made as {present}, and your settings say {wanted}. Nothing was changed. A host keeps its environment. "
 +                   f"Correct the line environment in your settings file to {present}.{other}")
++
++
++def _same_mailbox(app: App, live: Mapping[str, Any]) -> None:
++    """AWS cannot change the mails of a budget, and its name is taken, so CloudFormation would fail in the middle."""
++    present = next((row.get("ParameterValue") for row in live.get("Parameters", []) if row["ParameterKey"] == "OnCallEmail"), None)
++    if present and present != app.settings.text("on_call_email"):
++        raise Stop(f"the stack {WATCH_STACK} mails to another address than on_call_email of your settings, and AWS cannot change that in a stack "
++                   f"that exists. Nothing was changed. Delete the stack: "
++                   f"{aws_command(app, 'admin', f'cloudformation delete-stack --stack-name {WATCH_STACK}')}. Wait until it is gone, which takes a "
++                   f"few minutes, and make it again: {command('stack watch --plan')}. Until then nobody outside watches the host")
 +
 +
 +def instance(aws: Clients, instance_id: str) -> dict[str, Any]:
@@ -2382,7 +2494,7 @@ index 0000000..0ff68bd
 +    if key == "replace-host":
 +        app.say("  the newest Amazon image; everything else stays as it is")
 +    else:
-+        given = values(app, stack, {"AlarmTopicArn": "(from the host stack)"})
++        given = values(app, stack)
 +        _parameters(app, stack, body, None, given)
 +        _say_policies(app, key)
 +    app.say(f"Next: make the plan and look at it: {command(f'{_command_of(key)} --plan')}")
@@ -2397,22 +2509,19 @@ index 0000000..0ff68bd
 +    body = _body(app, stack)
 +    aws = app.aws(stack.who, writes=True)
 +    live = _usable(app, aws, stack)
-+    host_outputs: dict[str, str] = {}
 +    if replace and live is None:
 +        raise Stop(f"there is no host to replace. Make it: {command('stack host --plan')}")
 +    if stack is STACKS["host"] and live:
 +        _same_environment(app, live, makes_a_stack=True)
 +    if key == "grant":
 +        _before_grant(app, aws, live)
-+    if key == "watch":
-+        host_outputs = outputs(find(aws, HOST_STACK))
-+        if not host_outputs.get("AlarmTopicArn"):
-+            raise Stop(f"the host stack is not there yet, and the watcher needs its alarm topic. First: {command('stack host --plan')}")
++    if key == "watch" and live:
++        _same_mailbox(app, live)
 +    app.say(f"Stack {stack.name}:")
 +    if replace:
 +        given = {"PinnedAmiId": ""}         # empty: AWS takes the newest image
 +    else:
-+        given = values(app, stack, host_outputs)
++        given = values(app, stack)
 +        if stack is STACKS["host"] and live:
 +            given["PinnedAmiId"] = _running_image(aws, live)
 +        if key == "host" and not given["BedrockInvokeResourceArns"]:
@@ -2443,16 +2552,50 @@ index 0000000..0ff68bd
 +    app.say("Nothing was changed yet.")
 +    if replace:
 +        _say_how_to_stop(app, outputs(live)["InstanceId"])
-+    elif any(row["LogicalResourceId"] == "Instance" and row.get("Replacement") == "Conditional" for row in changes):
-+        app.say("The host stops and starts: its secrets are gone afterwards, so have the key ready for `unlock`.")
++    elif _restarts(changes):
++        app.say("AWS stops the host for this and starts it again. Its secrets are gone afterwards, so have the key ready for `unlock`.")
++        _say_how_to_stop(app)
 +    app.say(f"Next: read the plan. When it is right: {command(f'{_command_of(key)} --execute {name}')}")
 +    return 0
 +
 +
-+def _say_how_to_stop(app: App, instance_id: str) -> None:
-+    app.say("Before you run it, on the host: check that the last backup is in the bucket (`docker compose run --rm --quiet-build backup status` says s3), "
-+            "and stop the services in order (docs/runbooks/deploy.md). Then stop the host itself:")
-+    app.say(f"  {aws_command(app, 'deployer', f'ec2 stop-instances --instance-ids {instance_id}')}")
++def _restarts(changes: Sequence[Mapping[str, Any]]) -> bool:
++    return any(row["LogicalResourceId"] == "Instance" and row.get("Replacement") == "Conditional" for row in changes)
++
++
++def _say_how_to_stop(app: App, instance_id: str = "") -> None:
++    """A planned stop, as in DEPLOY.md, sections 2.1, 3.1 and 8. Without ``instance_id`` AWS stops the host by itself."""
++    app.say("Before you run it, stop the product, one step after the other. When it was never started on this host, leave steps 1 to 4 out. "
++            "On the host, first type the lines `cd` and `export` of DEPLOY.md, section 6.5, as root.")
++    app.say("  1. On the host: `docker compose run --rm --quiet-build backup status` must say s3, so the last backup is in the bucket.")
++    app.say("  2. On this computer: switch the mails of the watcher off, or the person on call gets three mails for a stop that is planned "
++            "(DEPLOY.md, section 3.1). From then on nobody hears when the alerts die:")
++    app.say(f"     {watcher_mails(app, 'disable')}")
++    app.say("  3. On the host: stop the services in order (docs/runbooks/deploy.md), and read what they say.")
++    app.say("  4. On the host: `docker compose stop`, so that the backup agent sends its last files (DEPLOY.md, section 8).")
++    if instance_id:
++        app.say("  5. On this computer: stop the host itself:")
++        app.say(f"     {aws_command(app, 'deployer', f'ec2 stop-instances --instance-ids {instance_id}')}")
++
++
++def _say_after(app: App, stack: Stack, *, replace: bool, restarts: bool, update: bool) -> None:
++    """What comes after a run that went well."""
++    on_host = "there `sudo -i`, then `unlock` and `first-start` of /opt/solace/deploy/host/solace-host.sh"
++    mails_on = (f"When the three alarms of {WATCH_STACK} say OK, which takes about 15 minutes, switch their mails on again (DEPLOY.md, section 3.1): "
++                f"{watcher_mails(app, 'enable')}")
++    if replace:
++        app.say("Next: the volume and the address are the old ones, but the new host has no code, no settings and no secrets yet. "
++                f"Wait 15 minutes and look at it: {command('status')}")
++        sent = sorted(app.folder.glob(f"*-{app.settings.text('environment')}.env"), key=lambda path: path.stat().st_mtime)
++        before = sent[-1].name[:40] if sent else "COMMIT"       # `ship` keeps the settings file that it sent under the id of the commit
++        app.say(f"Then send it the commit that ran before: {command(f'ship --rev {before} --apply')}")
++        app.say(f"Then open a session: {command('session')}, {on_host}")
++        app.say(mails_on)
++    elif restarts:
++        app.say(f"Next: open a session: {command('session')}, {on_host}")
++        app.say(mails_on)
++    else:
++        app.say(f"Next: {command('status')}" if update and stack is STACKS["host"] else stack.after)
 +
 +
 +# --------------------------------------------------------------------------- the run
@@ -2501,8 +2644,7 @@ index 0000000..0ff68bd
 +    app.say(f"Done: the stack {stack.name} is {now['StackStatus']}.")
 +    for output, value in outputs(now).items():
 +        app.say(f"  {output} = {value}")
-+    app.say("Next: wait 15 minutes and look at the host (" + command("status") + "), then open a session (" + command("session") + "), and there "
-+            "`unlock` and `first-start` of deploy/host/solace-host.sh. The volume and the address are the old ones." if replace else stack.after)
++    _say_after(app, stack, replace=replace, restarts=_restarts(changes), update=live is not None)
 +    return 0
 +
 +
@@ -2620,8 +2762,10 @@ index 0000000..0ff68bd
 +    asked, tagged = (("aws:RequestTag/Project", HOST_STACK),), (("aws:ResourceTag/Project", HOST_STACK),)
 +    role = f"{iam}:role/solace-staging-role"
 +    yes, no = "allowed", "implicitDeny"
++    watch = f"arn:aws:cloudformation:{REGION}:{ACCOUNT}:stack/{WATCH_STACK}/check"
 +    yield Row(yes, ("cloudformation:CreateStack", "cloudformation:DescribeStacks"),
 +              f"arn:aws:cloudformation:{REGION}:{ACCOUNT}:stack/solace-staging/check")
++    yield Row(yes, ("cloudformation:DescribeStacks",), watch)
 +    yield Row(yes, ("ec2:RunInstances",), f"{ec2}:instance/*", asked)
 +    yield Row(yes, ("ssm:StartSession", "ssm:SendCommand"), f"{ec2}:instance/i-check", (("ssm:resourceTag/Project", HOST_STACK),))
 +    yield Row(yes, ("ec2:RunInstances",), f"arn:aws:ec2:{REGION}::image/ami-check", (("ec2:Owner", "amazon"),))
@@ -2637,6 +2781,8 @@ index 0000000..0ff68bd
 +    yield Row(yes, ("kms:CreateKey",), "*", asked)
 +    yield Row(yes, ("s3:PutBucketObjectLockConfiguration",), "arn:aws:s3:::solace-staging-check")
 +    yield Row(yes, ("sns:Subscribe",), f"arn:aws:sns:{REGION}:{ACCOUNT}:solace-staging-check", (("sns:Protocol", "email"),))
++    yield Row(yes, ("iam:SimulatePrincipalPolicy",), f"{iam}:user/{DEPLOYER_USER}")
++    yield Row(no, ("cloudformation:CreateChangeSet", "cloudformation:DeleteStack"), watch)
 +    yield Row(no, ("iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy"), role)
 +    yield Row(no, ("iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary", "iam:UpdateAssumeRolePolicy"), role)
 +    yield Row(no, ("iam:CreatePolicyVersion",), BOUNDARY_ARN)
@@ -2645,6 +2791,7 @@ index 0000000..0ff68bd
 +    yield Row(no, ("ec2:TerminateInstances",), f"{ec2}:instance/i-other")
 +    yield Row(no, ("ssm:GetParameters",), f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/check")
 +    yield Row(no, ("ec2:DeleteVolume",), f"{ec2}:volume/vol-other")
++    yield Row(no, ("iam:SimulatePrincipalPolicy",), f"{iam}:user/another")
 +    yield Row(no, ("kms:ScheduleKeyDeletion", "kms:DisableKey", "kms:PutKeyPolicy"), f"arn:aws:kms:{REGION}:{ACCOUNT}:key/check")
 +    yield Row("explicitDeny", ("s3:DeleteObjectVersion", "s3:BypassGovernanceRetention"),
 +              "arn:aws:s3:::solace-staging-backupbucket-check/wal/check")
@@ -2733,29 +2880,62 @@ index 0000000..0ff68bd
 +    return 0
 +
 +
++#: the calls of the product, as DEPLOY.md 0.4 has them: whose, the room for the answer (2000 of it for reasoning), the time that it waits in ms
++TRIES: Final = (("the intent classifier", 2100, 4000), ("the safety assessor", 2300, 1500), ("the chat", 2500, 10000), ("therapy", 3024, None))
++#: synthetic, never the words of a person
++_SYSTEM: Final = [{"text": "You are a test. Answer with one short JSON object."}]
++_MESSAGES: Final = [{"role": "user", "content": [{"text": "Synthetic test: say that it works."}]}]
++
++
 +def _try_model(app: App, name: str, *, apply: bool) -> int:
 +    if not re.fullmatch(r"[A-Za-z0-9._:-]+", name):
 +        raise Stop(f"that is no model id. See the list: {command('models')}")
 +    if not apply:
 +        app.show_calls("admin", [("runtime", "converse")])
-+        app.say(f"One made-up sentence goes to {name}. It costs a fraction of a cent, and the first call accepts the terms of the model.")
++        app.say(f"A made-up sentence goes to {name}, {len(TRIES)} times, in the shape of the calls of the product (DEPLOY.md, section 0.4). It costs a few "
++                "cents at most, and the first call accepts the terms of the model.")
 +        app.say(f"Next: {command(f'models --try {name} --apply')}")
 +        return 0
++    effort = app.settings.text("bedrock_effort")
++    more = {"additionalModelRequestFields": {"output_config": {"effort": effort}}} if effort else {}
 +    aws = app.aws("admin", writes=True)
-+    try:
-+        answer = aws.runtime.converse(modelId=name, messages=[{"role": "user", "content": [{"text": "Reply with the word OK."}]}],
-+                                      inferenceConfig={"maxTokens": 5})
-+    except AwsError as error:
-+        if error.code not in ("AccessDeniedException", "ResourceNotFoundException"):
-+            raise
-+        # https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html
-+        app.say(f"FAILED: AWS does not let the account use {name} yet ({error.code}: {one_line(error.detail)}).")
-+        app.say("For most Anthropic models somebody first fills in a use case form: AWS console, Amazon Bedrock, Model catalog, choose the model. "
-+                "The first call also needs the rights of AWS Marketplace and a valid way to pay. After that it can take 15 minutes.")
++    wrong = []
++    for whose, room, limit in TRIES:
++        try:
++            answer = aws.runtime.converse(modelId=name, system=_SYSTEM, messages=_MESSAGES, inferenceConfig={"maxTokens": room}, **more)
++        except AwsError as error:
++            return _refused_model(app, name, error, effort)
++        end, took = answer.get("stopReason", "unknown"), answer.get("metrics", {}).get("latencyMs", 0)
++        app.say(f"  {whose}: {end} after {took} ms" + (f"; the product waits {limit} ms" if limit else ""))
++        if end != "end_turn":
++            wrong.append(f"{whose} got no whole answer ({end})")
++        elif limit and took >= limit:
++            wrong.append(f"{whose} would have given up after {limit} ms")
++    if wrong:
++        app.say(f"FAILED: {'; '.join(wrong)}. With this model the users would get no answer, or a late one.")
++        app.say(("bedrock_effort is low already, so choose" if effort == "low" else "Write low behind bedrock_effort in the settings file and repeat the "
++                 "command. When that does not help, choose") + f" another model: {command('models')}")
 +        return 1
-+    app.say(f"The model {name} answers ({answer.get('usage', {}).get('totalTokens', '?')} tokens).")
-+    app.say(f"Next: put it into the settings file ({command(f'models --profile-id {name}')}), then: {command('stack host')}")
++    app.say(f"The model {name} answers, and in time.")
++    if app.settings.text("bedrock_model_id") == name:
++        app.say(f"Next: {command('stack host')}")
++    else:
++        app.say(f"Next: put it into the settings file ({command(f'models --profile-id {name}')}), then: {command('stack host')}")
 +    return 0
++
++
++def _refused_model(app: App, name: str, error: AwsError, effort: str) -> int:
++    if effort and error.code == "ValidationException":
++        app.say(f"FAILED: {name} refuses the call ({one_line(error.detail)}). When that is about the effort: this model does not take the bedrock_effort of your "
++                "settings, so leave it empty there and repeat the command.")
++        return 1
++    if error.code not in ("AccessDeniedException", "ResourceNotFoundException"):
++        raise error
++    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html
++    app.say(f"FAILED: AWS does not let the account use {name} yet ({error.code}: {one_line(error.detail)}).")
++    app.say("For most Anthropic models somebody first fills in a use case form: AWS console, Amazon Bedrock, Model catalog, choose the model. "
++            "The first call also needs the rights of AWS Marketplace and a valid way to pay. After that it can take 15 minutes.")
++    return 1
 +
 +
 +def host_outputs(app: App, aws: Clients, *names: str) -> dict[str, str]:
@@ -3326,10 +3506,10 @@ index 0000000..dd1c3cd
 +WantedBy=timers.target
 diff --git a/deploy/host/solace-host.sh b/deploy/host/solace-host.sh
 new file mode 100644
-index 0000000..1859168
+index 0000000..cc21aa7
 --- /dev/null
 +++ b/deploy/host/solace-host.sh
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,493 @@
 +#!/bin/bash
 +# solace-host: what the owner does on the AWS host, as root (WS-05.F5; infrastructure/aws-staging/DEPLOY.md section 6).
 +#
@@ -3440,7 +3620,8 @@ index 0000000..1859168
 +    render_secrets || die "the secrets were not rendered, and those of the last render are unchanged. The message above names the problem"
 +    destroy_key
 +    say "the secrets are in /run/secrets/$NAME, and the key is destroyed"
-+    say "next: first-start. When the stack runs, stop the services in order instead, and start them again (docs/runbooks/deploy.md)"
++    say "next: first-start. When the stack runs, first switch the mails of the watcher off (DEPLOY.md 3.1), stop the services in order"
++    say "and start them again (docs/runbooks/deploy.md)"
 +}
 +
 +# --- first-start: DEPLOY.md 6.4 to 6.6 -----------------------------------------------------------------------------
@@ -3516,7 +3697,8 @@ index 0000000..1859168
 +    [ -z "$BLIND" ] || heartbeat=
 +    die "the stack runs. This start would stop its database before the services, and a crisis of that moment would be lost.
 +${heartbeat}When you want nothing new, run check: if all is ok, there is nothing to start.
-+When something is not ok, and for a new release, secret or setting, do \"Stop the services in order\" of docs/runbooks/deploy.md, and read what they say. Then repeat this command"
++When something is not ok, and for a new release, secret or setting, switch the mails of the watcher off (DEPLOY.md 3.1),
++do \"Stop the services in order\" of docs/runbooks/deploy.md, and read what they say. Then repeat this command"
 +}
 +
 +NOW= # what runs, and what to do next, when first-start is broken off
@@ -6664,7 +6846,7 @@ index 46996ad..94d6586 100644
  
  A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The same is true for an event that is in Kafka while notification-service is stopped or stands still. An unsent event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index a8f0e86..2af046c 100644
+index a8f0e86..d545e02 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
 @@ -9,7 +9,9 @@ The start command in section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md) an
@@ -6700,7 +6882,7 @@ index a8f0e86..2af046c 100644
  From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
 -first, and choose a quiet hour.
 +first, and choose a quiet hour. On the AWS host, silence the watcher too (DEPLOY.md section 3.1), or its alarms go off during a longer
-+stop, and switch it on again afterwards.
++stop, and switch it on again afterwards. `python -m deploy.aws status` names alarms whose mails are still off.
  
  1. Set the two exports from the top of this page, in the shell that you go on with: without them compose does not know autoheal, Loki
     and Alloy. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
@@ -6896,7 +7078,7 @@ index a8f0e86..2af046c 100644
  The same revision in both: go on with step 5. Two different revisions: go on with step 4. If Postgres does not
  start with the release before either, the release is not the cause: `docker compose logs postgres` names it. Never remove the
  volume.
-@@ -285,9 +334,9 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
+@@ -285,16 +334,52 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
  profile: every suite twice, both green with equal counts.
  
  **Prerequisite, an owner step:** the owner has attached `solace-staging-deployer-policy.json` to the existing IAM user
@@ -6907,10 +7089,54 @@ index a8f0e86..2af046c 100644
 +0.1), and the stack of DEPLOY.md section 2 exists. The gate needs no secret. If the policy is still not attached when the gate
 +is due, the gate stops for the owner. It never falls back to local Docker or to another host.
  
- From the operator's workstation:
+-From the operator's workstation:
++**The gate starts a whole strict stack of its own on that host, so it runs before the product is started, and never beside a stack with users.** The
++host has memory for one. The gate stops at once when the stack runs, when another gate runs, or when less than 12 GB of memory is free. On a host
++that has run the stack, first switch the mails of the watcher off (DEPLOY.md section 3.1), do [Stop the services in order](#stop-the-services-in-order),
++read what they said, and then stop the rest with the first block of DEPLOY.md section 8. For a host with users that means that nobody can write and nobody is paged for
++up to a day, so take a second host for the gate instead.
++
++From the operator's workstation, which must not sleep until it ends (up to 24 hours; `-TimeoutHours` allows up to 48):
  
+ ```powershell
+ .\scripts\test\release_gate.ps1 -Rev <commit id> -Environment production
+ ```
+ 
++When PowerShell answers that running scripts is disabled, type `Set-ExecutionPolicy -Scope Process Bypass` first, in the same window.
++
+ It runs a read-only preflight first (exit 3 is the stop). Record the commit id and the two run results in the
+ [readiness review](../release/PRR.md), and only those of a run that ended with `GATE PASSED`. `-Rehearsal` runs on local
+ Docker and never counts.
++
++### When a gate was cut off
++
++At its end the gate removes its stack, its images and its files from the host, also when it fails or its time is over. It cannot do that when the host started again
++in the middle or somebody cancelled the command in the AWS console. And when the workstation slept or lost its network, the gate may still run, although
++the window says `GATE FAILED`. The next gate removes what an earlier one left, and does not start while one still runs. To look, on the host, as root:
++
++```bash
++flock -n /run/solace-release-gate.lock true && echo "no gate runs" || echo "a gate still runs"
++```
++
++A gate that still runs and that nobody waits for is ended with the next command. It then uploads what it has and cleans up by itself, which takes some
++minutes. Look again with the first one:
++
++```bash
++pkill -f 'scripts/(test/release_gate|ci/build_images)\.py'; flock -n /run/solace-release-gate.lock true && echo "no gate runs" || echo "a gate still runs"
++```
++
++Only when no gate runs, and you do not start another one now, remove what is left. These commands never touch the stack of the product, whose names
++begin with `solace-` and the name of a service, or its volumes:
++
++```bash
++docker ps -aq --filter name=solace-e2e- | xargs -r docker rm -f -v >/dev/null
++docker volume ls -q --filter name=solace-e2e- | xargs -r docker volume rm >/dev/null
++docker network ls -q --filter name=solace-e2e- | xargs -r docker network rm >/dev/null
++docker images --filter reference='solace/*:gate-*' --format '{{.Repository}}:{{.Tag}}' | xargs -r docker rmi >/dev/null
++rm -rf /opt/solace-release /tmp/????????????????????????????????????????.zip
++```
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 0aa58de..2e45fd6 100644
+index 0aa58de..e953e7c 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -25,7 +25,10 @@ are not used; `docker-compose.prod.yml` lists them. An `ALERTMANAGER_SMTP_USERNA
@@ -6950,7 +7176,22 @@ index 0aa58de..2e45fd6 100644
  
  ```bash
  docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
-@@ -184,6 +192,40 @@ To look at the file or change it by hand, use an editor on the workstation with
+@@ -158,9 +166,12 @@ PY
+ ```
+ 
+ Type the values that somebody else issued. **Run the last three lines one at a time**: each waits for its value and shows
+-nothing. The SMTP login is the SES SMTP user name and password (D-12). `BASIC_AUTH_HASH` is the output of
++nothing. The SMTP login is the SES SMTP user name and password (D-12). On AWS the tool makes it and puts it into the file:
++`.venv\Scripts\python.exe -m deploy.aws smtp-credentials --apply`, in PowerShell, after you have left this shell. Then leave the two lines `EMAIL_SMTP_` out.
++`BASIC_AUTH_HASH` is the output of
+ `docker run --rm -it caddy:2.8-alpine caddy hash-password` (another terminal; it prints the hash, not the password).
+-An optional secret is entered the same way.
++An optional secret is entered the same way. When `alert_relay_user` of the owner's settings (`ALERTMANAGER_SMTP_USERNAME`) names a login, this is
++one of them: `type_secret ALERTMANAGER_SMTP_PASSWORD`. Without it Alertmanager does not start.
+ 
+ ```bash
+ FILE=deploy/secrets/staging.sops.yaml
+@@ -184,6 +195,50 @@ To look at the file or change it by hand, use an editor on the workstation with
  (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
  editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
  
@@ -6963,17 +7204,27 @@ index 0aa58de..2e45fd6 100644
 +.venv\Scripts\python.exe -m deploy.aws secrets-shell
 +```
 +
-+By hand it is this, after the `docker build` line above, with `solace-keys` as a folder of your user directory. It also has the directory in memory, `/plain`, that
-+the recovery from a bundle needs ([Escrow](#escrow)), so use this one there:
++Docker Desktop shows every file of a Windows folder with the mode 0777, whatever `chmod` says, and our commands refuse a private key that others can read
++(nobody has tried this on Windows yet). So the tool puts a copy of every key of `solace-keys` into `/run/solace/`, which is in the memory of the container and gone when
++you leave the shell. `SOPS_AGE_KEY_FILE` is set already, to the copy of the environment's key.
++Four things differ from the blocks of this page:
++
++- **After every block that makes a key** (type it as it stands, with `/keys/`), type `load_keys`: it copies the new key into the memory too. After the
++  first block of a new file also name the key again, because that block has named the one in `/keys/`:
++  `load_keys && export SOPS_AGE_KEY_FILE=/run/solace/staging.agekey`.
++- In every other block that says `/keys/` for a private key, in `SOPS_AGE_KEY_FILE` or after `--identity`, write `/run/solace/`.
++- The shell has the directory in memory, `/plain`, that the recovery from a bundle needs ([Escrow](#escrow)), so do not start another one there.
++- The tool always takes the key with the name of the environment. After a [re-key](#re-key-after-a-compromise), rename the files in `solace-keys`: the old
++  `staging.agekey` to `staging-1.agekey`, and then `staging-2.agekey` to `staging.agekey`.
++
++By hand it is this, after the `docker build` line above, with `solace-keys` as a folder of your user directory:
 +
 +```powershell
 +New-Item -ItemType Directory -Force "${HOME}\solace-keys" | Out-Null
 +docker run --rm -it --network none --tmpfs "/plain:mode=0700" -v "${PWD}:/src" -v "${HOME}\solace-keys:/keys" solace/sops-tools bash
 +```
 +
-+Docker Desktop shows every file of a Windows folder with the mode 0777, whatever `chmod` says, and our commands refuse a private key that others can read
-+(nobody has tried this on Windows yet). So give them a copy in the memory of the container, which is gone when you leave the shell. The tool does this for the
-+environment's key by itself; by hand:
++This shell copies no key and has no `load_keys`. So make the copy yourself, in `/dev/shm/`, which is in memory too:
 +
 +```bash
 +install -m 0400 /keys/staging.agekey /dev/shm/staging.agekey
@@ -6991,7 +7242,7 @@ index 0aa58de..2e45fd6 100644
  ### Escrow
  
  Whoever loses the last copy of a key loses the data for good: no stored record and no backup can be read without
-@@ -199,7 +241,7 @@ everything back, so choose them with that in mind.
+@@ -199,7 +254,7 @@ everything back, so choose them with that in mind.
  The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
  fails and no file can be shipped.
  
@@ -7000,17 +7251,17 @@ index 0aa58de..2e45fd6 100644
  
  ```bash
  age-keygen -o /keys/escrow.agekey 2>/dev/null && chmod 0400 /keys/escrow.agekey && age-keygen -y /keys/escrow.agekey
-@@ -266,7 +308,8 @@ section, from its second point on.
+@@ -266,7 +321,8 @@ section, from its second point on.
  **When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
  `escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. When `.sops.yaml` is still
  there, it names the lost key: run only the first block of [Re-key after a compromise](#re-key-after-a-compromise) instead, which makes
 -the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`:
-+the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`. On Windows, use the PowerShell line of
-+[On Windows](#on-windows) instead, copy `escrow.pem` to `/dev/shm/`, and give `--identity /dev/shm/escrow.pem` in the second block:
++the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`. On Windows, use the shell of
++[On Windows](#on-windows) instead, and give `--identity` the copy of `escrow.pem` that is in memory in the second block:
  
  ```bash
  docker run --rm -it --network none --user "$(id -u):$(id -g)" \
-@@ -307,12 +350,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
+@@ -307,12 +363,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
  
  - **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
    purpose. Repeat the key, the render and the start.
@@ -7029,7 +7280,7 @@ index 0aa58de..2e45fd6 100644
  
  ```bash
  cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
-@@ -324,7 +371,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
+@@ -324,7 +384,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
    '
  ```
  
@@ -7039,7 +7290,7 @@ index 0aa58de..2e45fd6 100644
  
  ### Rotate a secret
  
-@@ -413,11 +461,11 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -413,11 +474,11 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
  
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
@@ -7054,7 +7305,7 @@ index 0aa58de..2e45fd6 100644
  
  ### Rotate the audit key
  
-@@ -443,7 +491,7 @@ retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
+@@ -443,7 +504,7 @@ retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
  
  Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
  and 4), checkpoint, shipment, render, [the stop in order](deploy.md#stop-the-services-in-order), and recreate **all services in one rollout** with
@@ -7063,7 +7314,7 @@ index 0aa58de..2e45fd6 100644
  trail; the answer must be `"ok": true`:
  
  ```bash
-@@ -454,7 +502,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
+@@ -454,7 +515,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
  
  **If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
  command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
@@ -7073,7 +7324,7 @@ index 0aa58de..2e45fd6 100644
  old key back from the history copy that you made before the change, then finish as above once more, with a new escrow
  bundle: the last one lacks the old key.
  
-@@ -471,11 +520,13 @@ can add rows that pass, so treat a row signed with it after the rollout as forge
+@@ -471,11 +533,13 @@ can add rows that pass, so treat a row signed with it after the rollout as forge
  ### Database passwords
  
  The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
@@ -7088,7 +7339,7 @@ index 0aa58de..2e45fd6 100644
  docker compose up -d --force-recreate --wait postgres
  docker compose exec -T postgres sh -c '
    APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
-@@ -491,7 +542,7 @@ ALTER ROLE solace_app PASSWORD :'app';
+@@ -491,7 +555,7 @@ ALTER ROLE solace_app PASSWORD :'app';
  ALTER ROLE solace_migrator PASSWORD :'migrator';
  ALTER ROLE postgres PASSWORD :'superuser';
  SQL
@@ -7140,10 +7391,10 @@ index c51b403..6d354bd 100644
  }
  
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index f8c1178..a5be737 100644
+index f8c1178..ed51484 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -5,18 +5,71 @@ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral
+@@ -5,18 +5,74 @@ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral
  cost-capped; **synthetic data only** until the go-live gate (D-31) is recorded as passed.
  
  Artifacts in this folder:
@@ -7175,7 +7426,10 @@ index f8c1178..a5be737 100644
 +```
 +
 +Without `--execute` or `--apply` the tool changes nothing and only shows what it would do. `stack <name> --plan` shows a change set, and
-+`stack <name> --execute <change set>` runs exactly that one. Nothing here has run on AWS yet.
++`stack <name> --execute <change set>` runs exactly that one. Most commands end with what comes next. Nothing here has run on AWS yet.
++
++When PowerShell answers that running scripts is disabled (step 8), type `Set-ExecutionPolicy -Scope Process Bypass` first. It counts for that
++window only.
 +
 +| # | Step | Needs |
 +|---|---|---|
@@ -7183,16 +7437,16 @@ index f8c1178..a5be737 100644
 +| 2 | `init`, fill in the settings file that it names, then `preflight` | two AWS CLI profiles (admin and deployer), the domain and its DNS, a public subnet (section 1, with the admin profile), the mailboxes, a second mail provider for the alerts (D-12) |
 +| 3 | `stack grant`, then `check-grant` (sections 0.1, 0.2) | the admin profile (X-01) |
 +| 4 | `stack mail`; ask for SES production access in the AWS console, early, because AWS decides on it (section 0.3) | the admin profile; the DNS of the domain (X-03) |
-+| 5 | `models`, choose one, then `models --try` (section 0.4) | the admin profile with the right to subscribe to a model (X-08) |
++| 5 | `models`, choose one, put its two lines into the settings file (`models --profile-id <id>`), then `models --try <id> --apply` (section 0.4) | the admin profile with the right to subscribe to a model (X-08) |
 +| 6 | `stack host`; confirm the mail of SNS; `status` until every alarm of the host says `OK` (sections 2 and 4) | steps 3 and 5 |
-+| 7 | `stack watch`; confirm its mail too (section 3). Its three alarms may mail once now, because no heartbeat comes yet | the admin profile, step 6: the budget has to count from the first day of the host |
-+| 8 | `.\scripts\test\release_gate.ps1 -Rev <commit> -Environment production` (section 0.5) | step 6 and no secret; the stack does not run on the host; the workstation stays awake (up to 8 hours) |
++| 7 | `stack watch`; confirm its mail too (section 3). Its three alarms may mail once now and say `ALARM` until step 11, because no heartbeat comes yet: do not wait for them | the admin profile, step 6: the budget has to count from the first day of the host |
++| 8 | `preflight --for gate`, then `.\scripts\test\release_gate.ps1 -Rev <commit> -Environment production` (section 0.5) | step 6 and no secret; the stack does not run on the host; the workstation stays awake (up to 24 hours; -TimeoutHours allows up to 48) |
 +| 9 | Two custodians make their keys; then the environment's key and the SOPS file in `secrets-shell` ([secrets runbook](../../docs/runbooks/secrets.md)); then `smtp-credentials` | the custodians (X-07), step 4, the login of the alert relay |
 +| 10 | Commit the encrypted file, `preflight --for ship`, then `ship --rev <commit>` (section 5) | steps 6 and 9 |
-+| 11 | `session`; on the host `unlock` and `first-start` (section 6) | step 10, the age key of the environment, DNS records that work |
++| 11 | `preflight --for start`, then `session`; on the host `sudo -i`, then `unlock` and `first-start` (section 6) | step 10, the age key of the environment, DNS records that work |
 +| 12 | Wait until the three alarms of `watch` say `OK`. Stop Alertmanager once and wait for the mail. Then the test alert, the test clinicians and a test page ([alerting](../../docs/runbooks/alerting.md), [clinicians](../../docs/runbooks/clinician-onboarding.md)) | steps 7 and 11; while SES is in its sandbox, only verified mailboxes get mail |
 +| 13 | `drill` on the host; then practise `replace-host`. The new host has no code, settings or secrets, so repeat steps 10 and 11 and switch the watcher on again (section 3.1). Then one rotation of a secret and one [rollback](../../docs/runbooks/deploy.md#rollback) | step 12, synthetic data only |
-+| 14 | Tear the staging host down (section 8), then repeat steps 6 and 9 to 12 with `environment: production`, and switch the mails of the watcher on again (section 3.1) | step 8 passed for the commit that goes live; an age key and secrets of their own for production |
++| 14 | Tear the staging host down (section 8). Write `environment: production` into the settings file and repeat step 6. Repeat step 9 for production and commit the encrypted file. Repeat step 8 for that commit, before anything is started: it is the one that goes live. Then repeat steps 10 to 12, and switch the mails of the watcher on again (section 3.1) | an age key and secrets of their own for production; a day for the gate |
 +| 15 | `preflight --for pilot`, tick the [readiness review](../../docs/release/PRR.md) with the evidence, admit the named users | on-call clinicians (X-05), the legal review (X-06), the list of users, SES production access |
 +
 +When a repair in steps 9 to 13 changes the commit, repeat step 8 for the new one, with the staging stack
@@ -7220,7 +7474,7 @@ index f8c1178..a5be737 100644
  ## 0. Prerequisite: AWS access
  
  Nothing below has been run yet: these are owner steps. Until the policies are attached and the check in
-@@ -27,17 +80,25 @@ the local encrypted-volume target, and the drill report says so.
+@@ -27,17 +83,37 @@ the local encrypted-volume target, and the drill report says so.
  
  The deployer is the existing IAM user `MedCodex-Local` (CLI profiles `default` and `medcodex-local`).
  It needs three customer managed policies: `solace-staging-deployer-policy.json`,
@@ -7246,11 +7500,23 @@ index f8c1178..a5be737 100644
 +.venv\Scripts\python.exe -m deploy.aws stack grant --execute <change set>
 +```
 +
++**What your admin profile does.** The deployer may do none of the changes below, and everything else runs with its profile. The tool says so each
++time before it uses yours:
++
++| Command | What it asks AWS |
++|---|---|
++| `stack grant`, `stack mail` and `stack watch` | `cloudformation:DescribeStacks`, `cloudformation:DescribeStackEvents`, `cloudformation:CreateChangeSet`, `cloudformation:DescribeChangeSet`, `cloudformation:ExecuteChangeSet` and `cloudformation:TagResource`, for these three stacks; CloudFormation then makes their parts with your rights |
++| `stack grant` | first `iam:ListRoles`, `iam:GetRole`, `iam:GetPolicy`, `route53:GetHostedZone` and `servicequotas:GetServiceQuota`, only to look |
++| `models --try <id>` | `bedrock:InvokeModel`, four times with a made-up sentence |
++| `smtp-credentials` | `iam:ListAccessKeys`, `iam:CreateAccessKey` and `iam:UpdateAccessKey`, for the user `solace-staging-mail-sender` only |
++
++You also type a few commands of the AWS CLI with it: the subnet (section 1), the mails of the watcher (section 3.1) and the teardown (section 8).
++
 +**By hand,** in this order, from this folder. Use one way or the other: a policy that exists already stops the second one.
  
  **Step 1: look for older roles.** This must print nothing. The grant cannot check `iam:PassRole` for a
  boundary, so a `solace-staging-*` role from before would escape it: delete it first (section 8 has the loop).
-@@ -58,213 +119,17 @@ backups: no role may delete one or change its lock, and only a role that runs on
+@@ -58,213 +134,17 @@ backups: no role may delete one or change its lock, and only a role that runs on
  at all. They have to be a `Deny`: what a bucket policy gives to a role session is not cut off by a mere omission here.
  
  ```bash
@@ -7467,7 +7733,7 @@ index f8c1178..a5be737 100644
  aws iam attach-user-policy --user-name MedCodex-Local \
    --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingRolesForMedCodexLocal \
    --profile "$ADMIN"
-@@ -287,21 +152,27 @@ is somewhere else: then the stack makes no record.
+@@ -287,21 +167,27 @@ is somewhere else: then the stack makes no record.
  
  ```bash
  ZONE_ID=HOSTEDZONEIDNOTSET
@@ -7501,7 +7767,7 @@ index f8c1178..a5be737 100644
  
  The keys give no right to change, disable or delete the backup key. The host policy denies them every read, change and
  deletion of a backup, and the boundary denies the same to the roles that they create, except on an EC2 instance. What is left:
-@@ -325,8 +196,13 @@ and `bedrock:ListFoundationModels`. It implicitly denied `cloudformation:CreateS
+@@ -325,8 +211,13 @@ and `bedrock:ListFoundationModels`. It implicitly denied `cloudformation:CreateS
  `GetParameter`, `iam:CreateRole` and `PassRole`, `s3:CreateBucket` and `PutObject`, `kms:CreateKey`,
  and `ses:SendEmail` and `VerifyDomainIdentity`.
  
@@ -7517,15 +7783,26 @@ index f8c1178..a5be737 100644
  
  ```bash
  PROFILE=medcodex-local
-@@ -361,6 +237,7 @@ check ec2:AllocateAddress "arn:aws:ec2:us-east-1:$ACCT:elastic-ip/*" aws:Request
+@@ -344,6 +235,7 @@ check() {
+ # expected: allowed
+ check "cloudformation:CreateStack cloudformation:DescribeStacks" \
+   "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging/check"
++check cloudformation:DescribeStacks "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging-watch/check"
+ check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:instance/*" aws:RequestTag/Project solace-staging
+ check "ssm:StartSession ssm:SendCommand" "arn:aws:ec2:us-east-1:$ACCT:instance/i-check" \
+   ssm:resourceTag/Project solace-staging
+@@ -361,7 +253,10 @@ check ec2:AllocateAddress "arn:aws:ec2:us-east-1:$ACCT:elastic-ip/*" aws:Request
  check kms:CreateKey "*" aws:RequestTag/Project solace-staging
  check s3:PutBucketObjectLockConfiguration "arn:aws:s3:::solace-staging-check"
  check sns:Subscribe "arn:aws:sns:us-east-1:$ACCT:solace-staging-check" sns:Protocol email
 +check iam:SimulatePrincipalPolicy "arn:aws:iam::$ACCT:user/MedCodex-Local"
  # expected: implicitDeny
++check "cloudformation:CreateChangeSet cloudformation:DeleteStack" \
++  "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging-watch/check"
  check "iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy" "arn:aws:iam::$ACCT:role/solace-staging-role"
  check "iam:PutRolePermissionsBoundary iam:DeleteRolePermissionsBoundary iam:UpdateAssumeRolePolicy" \
-@@ -371,6 +248,7 @@ check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-other"
+   "arn:aws:iam::$ACCT:role/solace-staging-role"
+@@ -371,6 +266,7 @@ check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-other"
  check ec2:TerminateInstances "arn:aws:ec2:us-east-1:$ACCT:instance/i-other"
  check ssm:GetParameters "arn:aws:ssm:us-east-1:$ACCT:parameter/check"
  check ec2:DeleteVolume "arn:aws:ec2:us-east-1:$ACCT:volume/vol-other"
@@ -7533,7 +7810,7 @@ index f8c1178..a5be737 100644
  check "kms:ScheduleKeyDeletion kms:DisableKey kms:PutKeyPolicy" "arn:aws:kms:us-east-1:$ACCT:key/check"
  # expected: explicitDeny
  check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace-staging-backupbucket-check/wal/check"
-@@ -379,17 +257,53 @@ check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace
+@@ -379,17 +275,54 @@ check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace
  ### 0.3 Owner actions before real-user traffic
  
  - [x] The AWS BAA in AWS Artifact: the owner confirmed on 2026-11-02 that it is in place (X-02).
@@ -7581,8 +7858,9 @@ index f8c1178..a5be737 100644
  
  ### 0.4 The model check
  
-+`models` lists what the account offers, with `--profile-id <id>` also the ARNs of an inference profile. `models --try <id> --apply` makes one synthetic
-+call with the admin profile, which also opens the model for the account:
++`models` lists what the account offers, with `--profile-id <id>` also the ARNs of an inference profile. `models --try <id> --apply` makes the four synthetic
++calls below with the admin profile, with the `bedrock_effort` of the settings file, and the first one also opens the model for the account. It says
++`FAILED` when an answer does not end with `end_turn` or comes too late:
 +
 +```powershell
 +.venv\Scripts\python.exe -m deploy.aws models
@@ -7593,7 +7871,7 @@ index f8c1178..a5be737 100644
  ```bash
  aws bedrock list-foundation-models --by-provider anthropic --region us-east-1 --profile "$PROFILE" \
    --query "modelSummaries[].[modelId,modelArn,modelLifecycle.status]" --output table
-@@ -403,10 +317,40 @@ The result sets two values, never a guess: `BEDROCK_MODEL_ID` (the model id or t
+@@ -403,10 +336,46 @@ The result sets two values, never a guess: `BEDROCK_MODEL_ID` (the model id or t
  id) and the stack parameter `BedrockInvokeResourceArns` (the foundation-model ARN, or the
  inference-profile ARN plus every ARN of the last command). Wildcards are refused.
  
@@ -7621,7 +7899,7 @@ index f8c1178..a5be737 100644
 +- [ ] Each call is well inside the time limits of the product: 1.5 s for the safety assessor, 4 s for the intent classifier,
 +      10 s for the chat. A model that thinks is often slower. Then try `BEDROCK_EFFORT=low`, by adding
 +      `--additional-model-request-fields '{"output_config":{"effort":"low"}}'` to the calls. A model without effort levels
-+      refuses it; leave the variable empty for that one.
++      refuses it; leave the variable empty for that one. With the tool it is `bedrock_effort` in the settings file.
 +- [ ] No sampling setting is sent. Set `BEDROCK_SEND_TEMPERATURE=true` only for a model that takes a temperature: the
 +      Anthropic models from Claude Opus 4.7 on refuse one that is not the default. The proof is one call with
 +      `--inference-config '{"maxTokens":2100,"temperature":0.2}'`: a `ValidationException` means that it must stay `false`.
@@ -7631,11 +7909,17 @@ index f8c1178..a5be737 100644
  - The preflight only reads: `DescribeStacks`, `DescribeInstanceInformation`, and the
 -  `iam:SimulatePrincipalPolicy` call that the user's existing IAM read-only access allows.
 +  `iam:SimulatePrincipalPolicy` call that the host policy allows for this user's own ARN only.
-+- It needs the host of section 2 and no secret: no SOPS file and no age key. The stack itself must not run on the host at that time.
++- It needs the host of section 2 and no secret: no SOPS file and no age key. The stack itself must not run on the host at that time, because the gate
++  starts a whole strict stack of its own: it stops when the stack runs, when less than 12 GB of memory is free, or when another gate runs. **Never
++  start it beside a stack with users.** On a host that has run the stack, first silence the watcher (section 3.1),
++  [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order) and then `docker compose stop`.
++- It removes its stack, its images and its files at the end. When it was cut off (this computer slept, the host started again, somebody cancelled the command):
++  [When a gate was cut off](../../docs/runbooks/deploy.md#when-a-gate-was-cut-off).
++- With another name than `medcodex-local` for the deployer's profile, add `-AwsProfile <name>`; `preflight --for gate` shows the whole command.
  - The gate runs from a commit: the archive of that commit goes to `artifacts/<commit id>.zip` in the bucket of the
    `ArtifactBucketName` output. The host may read `artifacts/` but never write to it.
  - The gate runs through `aws ssm send-command` with the `AWS-RunShellScript` document. Results come
-@@ -419,9 +363,17 @@ inference-profile ARN plus every ARN of the last command). Wildcards are refused
+@@ -419,9 +388,17 @@ inference-profile ARN plus every ARN of the last command). Wildcards are refused
  
  ## 1. Pick a public subnet in the default VPC
  
@@ -7654,7 +7938,7 @@ index f8c1178..a5be737 100644
    --filters "Name=vpc-id,Values=$VPC" "Name=map-public-ip-on-launch,Values=true" \
    --query "Subnets[].{Subnet:SubnetId,AZ:AvailabilityZone}" --output table
  ```
-@@ -429,13 +381,23 @@ Pick any `SubnetId` from the list.
+@@ -429,13 +406,23 @@ Pick any `SubnetId` from the list.
  
  ## 2. Create the stack
  
@@ -7679,7 +7963,7 @@ index f8c1178..a5be737 100644
  | `AllowedHttpCidr` | Leave it out. The default is everyone, because the certificate check comes from anywhere on port 80. |
  | `DataVolumeSizeGb` | The size of the data volume, 100 by default. It can grow later, never shrink. |
  
-@@ -483,7 +445,7 @@ Then:
+@@ -483,7 +470,7 @@ Then:
    The memory and disk alarms count missing data as an alarm, so they fire while the host is being built, and whenever it is
    stopped or its CloudWatch agent is dead. **A mail goes out only when an alarm changes its state**, so one that never leaves
    `ALARM` stays silent for ever: do the alarm check of section 4.
@@ -7688,7 +7972,7 @@ index f8c1178..a5be737 100644
    to the address of the output `PublicIp`. It stays the same when the host stops, starts or is replaced. Caddy gets its
    certificates only after the records work.
  - **When the stack fails** at `ElasticIpAssociation` and the message names a `network-interface`: AWS then also asks for the right on the
-@@ -495,6 +457,20 @@ Then:
+@@ -495,6 +482,20 @@ Then:
  
  ### 2.1 Change the stack later
  
@@ -7709,7 +7993,7 @@ index f8c1178..a5be737 100644
  **Never update it without `PinnedAmiId`.** CloudFormation looks up the newest Amazon image at every update, also with
  `UsePreviousValue=true`. A newer image replaces the host: the new one starts empty, and the update fails because the old
  one still holds the data volume. So give the image of the running host, and look at the plan before it runs. `INSTANCE`
-@@ -526,27 +502,85 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
+@@ -526,27 +527,85 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
  ```
  - A larger `DataVolumeSizeGb` also needs `sudo xfs_growfs /var/lib/docker` on the host. AWS allows one change of a volume in some hours.
  - UserData runs once, when the host is made. A change of it in the template does not reach a running host, but the update stops
@@ -7728,12 +8012,12 @@ index f8c1178..a5be737 100644
 +  and the secrets were on the old root disk and in memory. So do sections 5 and 6 again (steps 10 and 11 of the order), and when all three alarms of the watcher
 +  say `OK`, switch the watcher on again (section 3.1). Repeat the alarm check of section 4, because the alarms now watch another instance.
 +  Nobody has tried this on AWS yet, so practise it before real users come.
-+
+ 
+-## 3. (Optional) cost-guardrail budget
 +## 3. The watcher outside the host, and the budget
 +
 +The stack `solace-staging-watch` does two things:
- 
--## 3. (Optional) cost-guardrail budget
++
 +- **Three alarms** on the heartbeat that the host sends every five minutes: `AlertPathOk` (Prometheus and Alertmanager work), `MailRelayOk` (both mail
 +  relays accept the login) and `EdgeOk` (the API and the login answer under their public names). A bad heartbeat raises the alarm after about 15 minutes. When the
 +  heartbeat stays away, CloudWatch first looks further back for data, so that can take
@@ -7766,9 +8050,9 @@ index f8c1178..a5be737 100644
 +
 +- It has an SNS topic of its own, so **a second mail wants to be confirmed**. Until then none of the three alarms reaches anybody.
 +- Make it right after the host. No heartbeat comes before the first start of the stack, so each alarm goes to `ALARM` and mails at most once. That is
-+  expected. After the first start all three must say `OK`; only from then on does the watcher watch.
++  expected, and `status` says so. After the first start all three must say `OK`; only from then on does the watcher watch.
 +- It stays when the host is replaced or its stack is made again: the alarms go by the name of the stack, not by the host.
-+- For another mailbox, delete this stack and create it again. AWS cannot change the mails of a budget.
++- For another mailbox, delete this stack and create it again. AWS cannot change the mails of a budget. The tool stops there and shows the command.
 +
 +### 3.1 Silence the watcher for a planned stop
 +
@@ -7778,15 +8062,15 @@ index f8c1178..a5be737 100644
 +
 +```powershell
 +aws cloudwatch disable-alarm-actions --alarm-names solace-staging-watch-alert-path solace-staging-watch-mail-relay solace-staging-watch-edge --profile <ADMIN_PROFILE> --region us-east-1
- ```
- 
-+**From now on nobody is told when the alert path breaks.** So after the start, look until all three say `OK`, which can take about 15 minutes, and switch the mails on again:
++```
++
++`status` of the tool names alarms whose mails are off, with the command that switches them on. **From now on nobody is told when the alert path breaks.** So after the start, look until all three say `OK`, which can take about 15 minutes, and switch the mails on again:
 +
 +```powershell
 +aws cloudwatch describe-alarms --alarm-name-prefix solace-staging-watch- --query "MetricAlarms[].[AlarmName,StateValue,ActionsEnabled]" --output table --profile <ADMIN_PROFILE> --region us-east-1
 +aws cloudwatch enable-alarm-actions --alarm-names solace-staging-watch-alert-path solace-staging-watch-mail-relay solace-staging-watch-edge --profile <ADMIN_PROFILE> --region us-east-1
-+```
-+
+ ```
+ 
 +Only when all three say `OK`: an alarm that is still in `ALARM` when its mails come back has nothing to change to, and stays silent. Then run the `describe-alarms` line again.
 +It must show `OK` and `True` three times. For a host that stays down for good, such as after the teardown, leave the mails off or delete the stack.
 +
@@ -7806,7 +8090,7 @@ index f8c1178..a5be737 100644
  ```bash
  INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
    --profile "$PROFILE" --region us-east-1 \
-@@ -569,17 +603,23 @@ replacement of the host:
+@@ -569,17 +628,23 @@ replacement of the host:
  aws cloudwatch describe-alarms --alarm-name-prefix solace-staging- --profile "$PROFILE" --region us-east-1 \
    --query "MetricAlarms[].[AlarmName,StateValue]" --output text
  ```
@@ -7822,19 +8106,19 @@ index f8c1178..a5be737 100644
 -or git data.
 +The host gets the exact tree of a commit or a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
 +or git data. With the tool, which makes the checks of this section, unpacks on the host and also brings the settings file of section 6.1:
- 
--On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
++
 +```powershell
 +.venv\Scripts\python.exe -m deploy.aws preflight --for ship
 +.venv\Scripts\python.exe -m deploy.aws ship --rev <commit>
 +.venv\Scripts\python.exe -m deploy.aws ship --rev <commit> --apply
 +```
-+
+ 
+-On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
 +By hand, on the workstation, in the repository root. `TREE` is the id of the commit or of the checkpoint's tree. The tree must hold the encrypted file
  `deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
  the deploy key of `deploy/secrets/.sops.yaml`, to every custodian of `deploy/secrets/escrow-recipients.txt` and to nobody else; **while the owner has not filled that list, it fails and nothing can be
  shipped** ("Escrow" in the same runbook).
-@@ -621,6 +661,17 @@ another name would start an empty database. `/opt/solace.old` is the release bef
+@@ -621,6 +686,17 @@ another name would start an empty database. `/opt/solace.old` is the release bef
  
  ## 6. Bring up the stack
  
@@ -7852,19 +8136,22 @@ index f8c1178..a5be737 100644
  ### 6.1 Settings
  
  `/etc/solace/staging.env` holds the settings that are no secret (`/etc/solace/production.env` on a production host).
-@@ -726,8 +777,9 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -725,9 +801,11 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+   ```
    Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
    `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
-   checks whether the people behind them were helped. On an empty database there is no such table.
+-  checks whether the people behind them were helped. On an empty database there is no such table.
 -- **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
 -  Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
++  checks whether the people behind them were helped. When they may be sent, `solace-host.sh first-start --events-decided` goes on. On an empty
++  database there is no such table.
 +- **Who watches the watcher.** Nothing on this host can tell you that Prometheus, Alertmanager or the mail relay stopped. The stack
 +  `solace-staging-watch` does it from outside the stack (section 3), when its mail is confirmed, the heartbeat of the host runs
 +  (`first-start` installs it) and its three alarms say `OK`. Before real users come, prove it: stop Alertmanager once and wait for the mail.
  
  ### 6.5 Start
  
-@@ -735,10 +787,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -735,10 +813,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
  cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
@@ -7885,7 +8172,7 @@ index f8c1178..a5be737 100644
  [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
  database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
  runs, so go on:
-@@ -747,13 +809,16 @@ runs, so go on:
+@@ -747,13 +835,16 @@ runs, so go on:
  cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
@@ -7906,7 +8193,7 @@ index f8c1178..a5be737 100644
  
  **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
  their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
-@@ -790,7 +855,9 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+@@ -790,7 +881,9 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
  
  ## 8. Teardown (when verification is done)
  
@@ -7917,7 +8204,7 @@ index f8c1178..a5be737 100644
  Without the two exports compose does not know the backup agent and leaves it running, without an error:
  ```bash
  cd /opt/solace
-@@ -810,9 +877,11 @@ aws cloudformation describe-stack-resource --stack-name solace-staging --logical
+@@ -810,9 +903,11 @@ aws cloudformation describe-stack-resource --stack-name solace-staging --logical
    --profile "$PROFILE" --region us-east-1 --query StackResourceDetail.PhysicalResourceId --output text
  aws cloudformation delete-stack --stack-name solace-staging --profile "$PROFILE" --region us-east-1
  aws cloudformation wait stack-delete-complete --stack-name solace-staging --profile "$PROFILE" --region us-east-1
@@ -7931,7 +8218,7 @@ index f8c1178..a5be737 100644
  Deleting the stack terminates the instance with its root disk (and the local copy of the backups on it), and removes the
  `solace-staging-role` / instance profile / security group, the address, the DNS records and the alarms. These stay:
  
-@@ -920,7 +989,7 @@ BUCKET=solace-staging-unexpected
+@@ -920,7 +1015,7 @@ BUCKET=solace-staging-unexpected
  aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
  ```
  
@@ -7940,7 +8227,7 @@ index f8c1178..a5be737 100644
  ```bash
  aws ec2 describe-snapshots --owner-ids self --profile "$ADMIN" --region us-east-1 --output table \
    --query "Snapshots[].[SnapshotId,VolumeId,StartTime]"
-@@ -930,17 +999,27 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
+@@ -930,17 +1025,27 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
    aws kms get-key-policy --key-id "$key" --policy-name default --profile "$ADMIN" --region us-east-1 --output text
  done
  aws cloudwatch describe-alarms --profile "$ADMIN" --region us-east-1 --output table \
@@ -7972,10 +8259,10 @@ index f8c1178..a5be737 100644
  access.
 diff --git a/infrastructure/aws-staging/owner-settings.example.yaml b/infrastructure/aws-staging/owner-settings.example.yaml
 new file mode 100644
-index 0000000..2de148a
+index 0000000..8534ccd
 --- /dev/null
 +++ b/infrastructure/aws-staging/owner-settings.example.yaml
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,74 @@
 +# The settings of the AWS tool, python -m deploy.aws. No password and no key belongs in this file.
 +#
 +# The command `init` copies it to solace-release/owner-settings.yaml in your home folder. Fill in that copy, not this file.
@@ -8033,6 +8320,10 @@ index 0000000..2de148a
 +# The second one is a list: one line for each value, beginning with two spaces and a dash.
 +bedrock_model_id:
 +bedrock_model_arns:
++
++# How much the model thinks before it answers: low, medium, high, xhigh or max. Leave it empty first. Write low when the command
++# `models --try` says that the model is too slow, and leave it empty when it says that the model does not take it.
++bedrock_effort:
 +
 +# false: no text of a user goes to the language model. true only after the legal decision (docs/release/PRR.md).
 +llm_for_real_users: false
@@ -8305,6 +8596,36 @@ index bc524a4..f791a54 100644
      {
        "Sid": "DnsZone",
        "Effect": "Allow",
+diff --git a/infrastructure/aws-staging/solace-staging-deployer-policy.json b/infrastructure/aws-staging/solace-staging-deployer-policy.json
+index 68813e4..c4d68ab 100644
+--- a/infrastructure/aws-staging/solace-staging-deployer-policy.json
++++ b/infrastructure/aws-staging/solace-staging-deployer-policy.json
+@@ -20,7 +20,13 @@
+         "cloudformation:TagResource",
+         "cloudformation:UntagResource"
+       ],
+-      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging*/*"
++      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging/*"
++    },
++    {
++      "Sid": "WatchStackOutputs",
++      "Effect": "Allow",
++      "Action": "cloudformation:DescribeStacks",
++      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging-watch/*"
+     },
+     {
+       "Sid": "UnscopedReads",
+@@ -261,9 +267,7 @@
+       "Effect": "Allow",
+       "Action": [
+         "budgets:ViewBudget",
+-        "budgets:CreateBudget",
+-        "budgets:ModifyBudget",
+-        "budgets:DeleteBudget"
++        "budgets:ModifyBudget"
+       ],
+       "Resource": "arn:aws:budgets::253025918446:budget/solace-staging-*"
+     }
 diff --git a/infrastructure/aws-staging/solace-staging-roles-policy.json b/infrastructure/aws-staging/solace-staging-roles-policy.json
 new file mode 100644
 index 0000000..cc94b9a
@@ -10743,7 +11064,7 @@ index b7ddd56..e52f1d6 100644
  } finally {
      Pop-Location
 diff --git a/scripts/test/release_gate.py b/scripts/test/release_gate.py
-index 56a12e3..9292c19 100644
+index 56a12e3..24261ad 100644
 --- a/scripts/test/release_gate.py
 +++ b/scripts/test/release_gate.py
 @@ -50,6 +50,8 @@ GATE_ACCOUNT: Final = "253025918446"
@@ -10755,7 +11076,43 @@ index 56a12e3..9292c19 100644
  DOCUMENT: Final = "AWS-RunShellScript"
  DEFAULT_OUT: Final = Path.home() / "solace-release"
  POLL_SECONDS: Final = 60
-@@ -233,6 +235,10 @@ def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environme
+@@ -58,6 +60,20 @@ _POLICIES = ("SolaceStagingDeployerForMedCodexLocal, SolaceStagingRolesForMedCod
+              "SolaceStagingHostForMedCodexLocal", "solace-staging-boundary")
+ _UV = "/usr/local/bin/uv"
+ _HOST_DIR = "/opt/solace-release"
++_LOCK = "/run/solace-release-gate.lock"
++#: one strict stack wants about 8 GB, and the tests around it some more
++_FREE_KB = 12 * 1024 * 1024
++#: the gate ends itself so long before AWS does: what AWS ends has no time to clean up
++_SPARE_SECONDS = 1800
++#: what a gate leaves behind on the host: the stacks of tests/e2e, its images, its folder, its archive. Nothing here may reach the project
++#: solace, whose stopped containers and volumes stay. deploy.md, "When a gate was cut off", has the same lines.
++CLEAN_UP: Final = (
++    "docker ps -aq --filter name=solace-e2e- | xargs -r docker rm -f -v >/dev/null",
++    "docker volume ls -q --filter name=solace-e2e- | xargs -r docker volume rm >/dev/null",
++    "docker network ls -q --filter name=solace-e2e- | xargs -r docker network rm >/dev/null",
++    "docker images --filter reference='solace/*:gate-*' --format '{{.Repository}}:{{.Tag}}' | xargs -r docker rmi >/dev/null",
++    f"rm -rf {_HOST_DIR} /tmp/{'?' * 40}.zip",  # noqa: S108 - the archive of a gate, on the host
++)
+ _COUNTED = ("tests", "failures", "errors", "skipped")
+ _WAITING = ("Pending", "InProgress", "Delayed", "Cancelling")
+ 
+@@ -222,41 +238,68 @@ def _results(rev: str, attempt: str) -> str:
+     return f"gate/{_rev(rev)}/results/{_checked(attempt, r'[0-9a-f]{32}', 'the attempt')}/"
+ 
+ 
+-def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environment: str = "production") -> list[str]:
++def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environment: str = "production",
++                  timeout_hours: int = TIMEOUT_HOURS) -> list[str]:
+     """The shell lines the host runs as root. ``set -eu`` first: the first failure ends the command."""
+     _rev(rev)
+     _checked(bucket, r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", "the bucket name")
+     _checked(sha256, r"[0-9a-f]{64}", "the checksum")
+     _checked(environment, "|".join(GATE_ENVIRONMENTS), "the environment")
+     archive, release = f"/tmp/{rev}.zip", f"{_HOST_DIR}/{rev}"
++    results = f"s3://{bucket}/{_results(rev, attempt)}"
++    late = "echo 'STOP: the time of the gate is over. Repeat it with -TimeoutHours 48' >&2"
+     return [
          "set -eu",
          "export HOME=/root",
          "test -f /opt/solace-staging-ready || { echo 'STOP: /opt/solace-staging-ready is missing' >&2; exit 3; }",
@@ -10763,19 +11120,43 @@ index 56a12e3..9292c19 100644
 +        "STACK=$(docker ps -q --filter label=com.docker.compose.project=solace)",
 +        "test -z \"$STACK\" || { echo 'STOP: the stack runs on this host. Stop the services in order "
 +        "(docs/runbooks/deploy.md), then everything with docker compose stop' >&2; exit 3; }",
++        # everything that this shell starts holds the lock too, so it is free only when the whole gate is gone
++        f"exec 9>{_LOCK}",
++        "flock -n 9 || { echo 'STOP: another release gate runs on this host. Wait until it ends' >&2; exit 3; }",
++        f"UNTIL=$(($(date +%s) + {timeout_hours * 3600 - _SPARE_SECONDS}))",
++        f"clean_up() {{ cd /; {'; '.join(CLEAN_UP)}; }}",
++        # an earlier gate that was cut off still has its memory
++        "clean_up",
++        f"awk '/^MemAvailable:/ && $2 >= {_FREE_KB} {{ enough = 1 }} END {{ exit !enough }}' /proc/meminfo || "
++        "{ echo 'STOP: less than 12 GB of memory is free on this host, and the gate starts a whole stack' >&2; exit 3; }",
++        # what a broken gate has so far tells why; `run` uploads by itself when it ends
++        f"finish() {{ code=$?; trap '' INT TERM HUP; set +e; [ $code != 124 ] || {late}; "
++        f"[ $code = 0 ] || [ ! -d {release}/results ] || aws s3 --region {GATE_REGION} cp --recursive {release}/results {results} --only-show-errors; "
++        "clean_up; exit $code; }",
++        "trap finish EXIT",
++        "trap 'exit 1' INT TERM HUP",
++        # /tmp of Amazon Linux is memory, and the runs keep whole backups in their temporary folders
++        f"export TMPDIR={_HOST_DIR}/tmp",
++        f"mkdir -p {_HOST_DIR}/tmp {release}",
          f"aws s3 cp s3://{bucket}/artifacts/{rev}.zip {archive} --region {GATE_REGION}",
          # whoever holds the deployer's keys can write to the bucket: compare before anything is unpacked
          f"echo '{sha256}  {archive}' | sha256sum -c -",
-@@ -242,6 +248,8 @@ def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environme
+-        f"rm -rf {release}",
+-        f"mkdir -p {release}",
+         f"unzip -q {archive} -d {release}",
          f"cd {release}",
          f"{_UV} venv .venv --python python3.12",
          f"{_UV} pip sync --python .venv/bin/python --require-hashes requirements-dev.lock",
 +        # the suites run the images that are built and probed here, and leave the tag of the host's own stack (dev) alone
 +        f"export SOLACE_IMAGE_TAG=gate-{rev[:7]}",
          f".venv/bin/python scripts/ci/build_images.py --all --tag gate-{rev[:7]} --context . --probe",
-         f".venv/bin/python scripts/test/release_gate.py run --environment {environment} --runs {GATE_RUNS} "
-         f"--out results --rev {rev} --archive {archive} --upload-to s3://{bucket}/{_results(rev, attempt)}",
-@@ -249,7 +257,7 @@ def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environme
+-        f".venv/bin/python scripts/test/release_gate.py run --environment {environment} --runs {GATE_RUNS} "
+-        f"--out results --rev {rev} --archive {archive} --upload-to s3://{bucket}/{_results(rev, attempt)}",
++        # `timeout 0` would be no limit
++        f"LEFT=$((UNTIL - $(date +%s))); [ $LEFT -gt 60 ] || {{ {late}; exit 3; }}",
++        f"timeout --kill-after=60 $LEFT .venv/bin/python scripts/test/release_gate.py run --environment {environment} --runs {GATE_RUNS} "
++        f"--out results --rev {rev} --archive {archive} --upload-to {results}",
+     ]
  
  
  def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str, attempt: str,
@@ -10784,7 +11165,42 @@ index 56a12e3..9292c19 100644
      if not 1 <= timeout_hours <= 48:  # the document takes at most 48 hours
          raise ValueError("timeout_hours must be from 1 to 48")
      return {
-@@ -309,7 +317,7 @@ def _green(summary: Any, rev: str, environment: str) -> bool:
+         "DocumentName": DOCUMENT,
+         "InstanceIds": [instance_id],
+         "Parameters": {"commands": host_commands(rev, bucket, sha256=sha256, attempt=attempt,
+-                                                 environment=environment),
++                                                 environment=environment, timeout_hours=timeout_hours),
+                        "executionTimeout": [str(timeout_hours * 3600)]},
+         # the inline output is cut at 24,000 characters
+         "OutputS3BucketName": bucket,
+@@ -264,12 +307,15 @@ def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str
+     }
+ 
+ 
+-def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int, sleep: Callable[[float], None]) -> str:
++def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int, sleep: Callable[[float], None],
++          stops: list[str] | None = None) -> str:
++    """The last status of the command. ``stops`` gets the reasons that the host gave for a stop of its own."""
+     status, errors = "unknown", 0
+     for _ in range(timeout_s // POLL_SECONDS + 1):
+         sleep(POLL_SECONDS)
+         try:
+-            status = clients.ssm.get_command_invocation(CommandId=command, InstanceId=instance)["Status"]
++            answer = clients.ssm.get_command_invocation(CommandId=command, InstanceId=instance)
++            status = answer["Status"]
+         except Exception as error:  # the invocation appears a little after the send; a poll may be throttled
+             errors += 1
+             if errors >= 10:
+@@ -278,6 +324,8 @@ def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int,
+             continue
+         errors = 0
+         if status not in _WAITING:
++            if stops is not None:       # texts of host_commands; every other line of the host could hold anything
++                stops += [line for line in answer.get("StandardErrorContent", "").splitlines() if re.fullmatch(r"STOP: [ -~]{1,300}", line)]
+             return status
+     return status
+ 
+@@ -309,7 +357,7 @@ def _green(summary: Any, rev: str, environment: str) -> bool:
          return False
  
  
@@ -10793,7 +11209,31 @@ index 56a12e3..9292c19 100644
             environment: str = "production", out: Path = DEFAULT_OUT, sleep: Callable[[float], None] = time.sleep) -> int:
      """Ship the commit, run the gate on the host, fetch the results. 0 only for two green runs of equal size."""
      _rev(rev)
-@@ -585,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
+@@ -338,7 +386,8 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
+         ))["Command"]["CommandId"]
+         print(f"command {command} sent; output under gate/{rev}/ssm-output/")
+         # an hour more than the host's own limit, for the delivery and the upload of the output
+-        status = _wait(clients, command, instance, timeout_s=(timeout_hours + 1) * 3600, sleep=sleep)
++        stops: list[str] = []
++        status = _wait(clients, command, instance, timeout_s=(timeout_hours + 1) * 3600, sleep=sleep, stops=stops)
+         target = out / rev / command  # a new folder here too: no summary of an earlier command is ever read
+         _download(clients, bucket, _results(rev, attempt), target)
+         summary_file = target / "summary.json"
+@@ -349,6 +398,13 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
+     passed = status == "Success" and _green(summary, rev, environment)
+     counts = [tuple(r.get(key) for key in _COUNTED) for r in (summary or {}).get("runs", [])]
+     print(f"command status {status}; ({', '.join(_COUNTED)}) per run: {counts}; results in {target}")
++    for line in stops:
++        print(f"the host says: {line}")
++    if status not in ("Success", "Failed"):
++        print(f"The command {command} did not end by itself. It may still run on the host, or have left a whole stack there. Look on the host, as root, "
++              "with docs/runbooks/deploy.md, \"When a gate was cut off\". Only when no gate runs any more:")
++        for line in CLEAN_UP:
++            print(f"  {line}")
+     print("GATE PASSED" if passed else "GATE FAILED")
+     return 0 if passed else FAILED
+ 
+@@ -585,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
          parser.add_argument("--rev", required=True)
          parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
      rem.add_argument("--environment", choices=GATE_ENVIRONMENTS, default="production")
@@ -31944,10 +32384,10 @@ index 0000000..14d6d0a
 +        decide([_policy(_allow("*"))], action, resource)
 diff --git a/tests/deploy/test_aws_side_templates.py b/tests/deploy/test_aws_side_templates.py
 new file mode 100644
-index 0000000..be9473e
+index 0000000..14857d0
 --- /dev/null
 +++ b/tests/deploy/test_aws_side_templates.py
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,705 @@
 +"""WS-03.F8: every AWS object of the owner's way is in a file, and the grants fit what DEPLOY.md tells the owner to do.
 +
 +The policies are checked with the offline evaluator: the table of DEPLOY.md 0.2, every command that uses the deployer's
@@ -32095,6 +32535,17 @@ index 0000000..be9473e
 +    assert len(checks) >= 40 and {c[0] for c in checks} == {"allowed", "implicitDeny", "explicitDeny"}
 +    wrong = [(action, arn, expected) for expected, action, arn, context in checks if _deployer(action, arn, context) != expected]
 +    assert wrong == []
++
++
++def test_check_grant_asks_what_the_table_of_the_runbook_asks():
++    from deploy.aws import stacks
++
++    tool = [(row.expected, action, row.resource, dict(row.context)) for row in stacks.GRANT_TABLE for action in row.actions]
++    documented = _documented_checks()
++    assert [row for row in documented if row not in tool] == [row for row in tool if row not in documented] == []
++    watch = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging-watch/check"
++    assert {(expected, action) for expected, action, arn, _ in tool if arn == watch} == {
++        ("allowed", "cloudformation:DescribeStacks"), ("implicitDeny", "cloudformation:DeleteStack"), ("implicitDeny", "cloudformation:CreateChangeSet")}
 +
 +
 +def test_the_deployer_may_simulate_only_its_own_grant():
@@ -32302,6 +32753,34 @@ index 0000000..be9473e
 +@pytest.mark.parametrize("action,arn,context", HOST_MAY, ids=lambda v: v if isinstance(v, str) and ":" in v and "arn" not in v else "")
 +def test_the_host_may_do_its_work_within_the_boundary(action, arn, context):
 +    assert decide(_host_policies(), action, arn, context | HOST, boundary=_json(BOUNDARY)) == "allowed"
++
++
++def test_every_call_that_our_commands_make_on_the_host_is_within_the_boundary():
++    """The scripts that the tool and the gate send, and those of deploy/host: they run with the role of the instance."""
++    from deploy.aws import ship
++    from scripts.test import release_gate
++
++    rev, sha = "0" * 40, "a" * 64
++    sent = [*ship.host_script(rev, "solace-staging-artifactbucket-abc", sha, sha, "staging"),
++            *release_gate.host_commands(rev, "solace-staging-artifactbucket-abc", sha256=sha, attempt="b" * 32)]
++    files = [(REPO / "deploy/host" / name).read_text(encoding="utf-8") for name in ("solace-host.sh", "heartbeat.py")]
++    text = "\n".join([*sent, *files, (REPO / "scripts/test/release_gate.py").read_text(encoding="utf-8").split("def run(", 1)[1]])
++    text = re.sub(r"--region \S+ ", "", re.sub(r'",\s*"', " ", text))
++    ours, instance = {"aws:ResourceAccount": ACCOUNT}, {"cloudwatch:namespace": "SolaceStaging"}
++    calls = {
++        "s3 cp s3://": [("s3:GetObject", f"{ARTIFACTS}/artifacts/{rev}.zip", ours)],
++        "s3 cp --recursive": [("s3:PutObject", f"{ARTIFACTS}/gate/{rev}/results/{'b' * 32}/run1/x.xml", ours)],
++        "s3 ls": [("s3:ListBucket", BACKUPS, ours)],
++        "s3 sync": [("s3:ListBucket", BACKUPS, ours), ("s3:GetObject", f"{BACKUPS}/postgres/base/1", ours),
++                    ("kms:Decrypt", KEY, {"kms:ViaService": "s3.us-east-1.amazonaws.com"})],
++        "cloudwatch put-metric-data": [("cloudwatch:PutMetricData", "*", instance)],
++    }
++    made = set(re.findall(r"\baws ((?:s3 cp (?:--recursive|s3://))|s3 (?!cp)[a-z]+|(?!s3 )[a-z0-9]+ [a-z]+-[a-z-]+)", text))
++    assert made == set(calls)
++    # and the SSM agent, which puts the output of the gate into the bucket
++    more = [(action, f"{ARTIFACTS}/gate/{rev}/ssm-output/1/stdout", ours) for action in ("s3:PutObject", "s3:PutObjectAcl")]
++    assert [(action, arn) for action, arn, context in (*more, *(w for wants in calls.values() for w in wants))
++            if decide(_host_policies(), action, arn, context | HOST, boundary=_json(BOUNDARY)) != "allowed"] == []
 +
 +
 +@pytest.mark.parametrize("action,arn,context,answer", [
@@ -32665,7 +33144,7 @@ index 4a10601..6b0df2e 100644
 +    assert "temperature" not in call and "--system" in call and "stopReason" in call
 +    assert all(name in section for name in ("BEDROCK_SEND_TEMPERATURE", "BEDROCK_EFFORT", "BEDROCK_REASONING_TOKENS", "end_turn"))
 diff --git a/tests/deploy/test_d25_aws_access.py b/tests/deploy/test_d25_aws_access.py
-index c797c47..630f299 100644
+index c797c47..36b3f3b 100644
 --- a/tests/deploy/test_d25_aws_access.py
 +++ b/tests/deploy/test_d25_aws_access.py
 @@ -17,6 +17,8 @@ TEMPLATE = AWS_DIR / "solace-staging.yaml"
@@ -32712,7 +33191,18 @@ index c797c47..630f299 100644
          assert set(doc) == {"Version", "Statement"} and doc["Version"] == "2012-10-17"
          assert len(json.dumps(doc, separators=(",", ":"))) <= 6144  # IAM managed-policy size limit
      assert "MedCodex-Local" in DEPLOY and "attach-user-policy" in DEPLOY
-@@ -140,6 +142,8 @@ SCOPES = {
+@@ -91,7 +93,9 @@ def _when(equals):
+ # Sid -> (resources, condition) of every statement the deployer gets. A wider ARN, a lost condition or an extra
+ # statement in the grant of a long-lived access key has to be a decision, so it fails here first.
+ SCOPES = {
+-    "Stacks": ([f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging*/*"], None),
++    "Stacks": ([f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging/*"], None),
++    # the watcher is the owner's: the deployer reads its topic, to see whether its mail is confirmed (WS-03.F10)
++    "WatchStackOutputs": ([f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging-watch/*"], None),
+     "UnscopedReads": (["*"], None),
+     "LaunchTagged": ([EC2 + "instance/*", EC2 + "volume/*"], _when({"aws:RequestTag/Project": "solace-staging"})),
+     "LaunchAmazonImage": (["arn:aws:ec2:us-east-1::image/*"], _when({"ec2:Owner": "amazon"})),
+@@ -140,6 +144,8 @@ SCOPES = {
                                      "arn:aws:automate:us-east-1:ec2:recover", "arn:aws:automate:us-east-1:ec2:reboot"]}}),
      "AlarmActionsRole": ([f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/events.amazonaws.com/AWSServiceRoleForCloudWatchEvents"],
                           _when({"iam:AWSServiceName": "events.amazonaws.com"})),
@@ -32721,7 +33211,7 @@ index c797c47..630f299 100644
      "DnsZone": (["arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"], None),
      "DnsAddressRecords": (["arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"], {"ForAllValues:StringEquals": {
          "route53:ChangeResourceRecordSetsRecordTypes": ["A"]}}),
-@@ -164,6 +168,7 @@ def test_deployer_iam_actions_are_exactly_the_reviewed_ones():
+@@ -164,6 +170,7 @@ def test_deployer_iam_actions_are_exactly_the_reviewed_ones():
          "SolaceStagingAttachSsmCoreOnly": {"iam:AttachRolePolicy"},
          "SolaceStagingPassRoleToEc2": {"iam:PassRole"},
          "AlarmActionsRole": {"iam:CreateServiceLinkedRole"},
@@ -32729,7 +33219,7 @@ index c797c47..630f299 100644
          "SolaceStagingInstanceProfile": {
              "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
              "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:DetachRolePolicy", "iam:CreateInstanceProfile",
-@@ -189,7 +194,7 @@ SSM_CORE_ACTIONS = {
+@@ -189,7 +196,7 @@ SSM_CORE_ACTIONS = {
      "ec2messages:GetMessages", "ec2messages:SendReply"}
  
  def test_the_boundary_allows_only_what_the_host_may_ever_hold(cfn_template):
@@ -32738,7 +33228,7 @@ index c797c47..630f299 100644
      assert all(set(s) <= {"Sid", "Effect", "Action", "Resource", "Condition"} for s in everything)
      assert {s["Sid"]: (s["Effect"], set(_acts(s)), _list(s["Resource"]), s.get("Condition")) for s in everything
              if s["Effect"] != "Allow"} == {
-@@ -222,7 +227,7 @@ def _denied_by_the_boundary(action, arn, context):
+@@ -222,7 +229,7 @@ def _denied_by_the_boundary(action, arn, context):
      return any(s["Effect"] == "Deny" and applies(s.get("Condition", {}))
                 and any(fnmatch.fnmatchcase(action, a) for a in _acts(s))
                 and any(fnmatch.fnmatchcase(arn, r) for r in _list(s["Resource"]))
@@ -32747,6 +33237,21 @@ index c797c47..630f299 100644
  
  def test_no_role_of_the_deployer_can_reach_or_remove_a_backup_from_outside():
      # the user may create a bounded role, trust itself and assume it, so the deny on the user alone stops nothing
+@@ -704,12 +711,12 @@ def test_the_revocation_looks_for_everything_the_deployer_can_create():
+                  "sns:Subscribe": "aws sns list-subscriptions",
+                  "route53:ChangeResourceRecordSets": "aws route53 list-resource-record-sets"}
+     harmless = {"cloudformation:CreateStack": "stacks", "cloudformation:CreateChangeSet": "stacks",
+-                "ec2:CreateSecurityGroup": "security groups", "budgets:CreateBudget": "budgets",
++                "ec2:CreateSecurityGroup": "security groups", "budgets:ModifyBudget": "budgets",
+                 "iam:CreateInstanceProfile": "instance profiles", "ses:CreateEmailIdentity": "SES identities",
+                 "ec2:CreateVolume": "empty volumes", "ec2:AllocateAddress": "Elastic IP addresses", "sns:CreateTopic": "alarm topics",
+                 "iam:CreateServiceLinkedRole": "service-linked role"}
+     only_attributes = {"ec2:CreateTags"}
+-    creates = {a for a in _policy_actions() if re.search(r":(Create|Run|Allocate|Subscribe|PutMetricAlarm|ChangeResource)", a)}
++    creates = {a for a in _policy_actions() if re.search(r":(Create|Run|Allocate|Subscribe|PutMetricAlarm|ChangeResource|ModifyBudget)", a)}
+     assert creates == set(looks_for) | set(harmless) | only_attributes
+     revoke = _revocation()
+     for command in looks_for.values():
 diff --git a/tests/deploy/test_env_contract.py b/tests/deploy/test_env_contract.py
 index 7aa89c6..7cf8197 100644
 --- a/tests/deploy/test_env_contract.py
@@ -34802,6 +35307,224 @@ index d7e28fc..3993498 100644
  
  
  @pytest.mark.integration
+diff --git a/tests/deploy/test_ws03_f10_one_text.py b/tests/deploy/test_ws03_f10_one_text.py
+new file mode 100644
+index 0000000..cd22515
+--- /dev/null
++++ b/tests/deploy/test_ws03_f10_one_text.py
+@@ -0,0 +1,212 @@
++"""WS-03.F10: the documents, the owner's tool, the host script and the gate name the same commands, files, sections and order.
++
++A person who is no engineer copies what a page or a screen shows. So every command in the documents is parsed by the real tool, and
++every section that a text points to is looked up in the page that it names."""
++import re
++import shlex
++
++import pytest
++
++from deploy.aws import __main__ as tool
++from deploy.aws import preflight
++from scripts.test import release_gate
++from tests.deploy.conftest import REPO
++
++GUIDE = "infrastructure/aws-staging/DEPLOY.md"
++DOCS = [GUIDE, "docs/STAGING-BRINGUP.md", "docs/release/PRR.md", "docs/mvp/OPEN-ITEMS.md", "docs/KNOWN-LIMITATIONS.md",
++        *sorted(p.relative_to(REPO).as_posix() for p in (REPO / "docs/runbooks").glob("*.md"))]
++PROGRAMS = ["scripts/test/release_gate.py", "scripts/test/release_gate.ps1", "infrastructure/aws-staging/owner-settings.example.yaml",
++            *sorted(p.relative_to(REPO).as_posix() for folder, kinds in (("deploy/aws", "*.py"), ("deploy/host", "*"), ("infrastructure/aws-staging", "*.yaml"))
++                    for p in (REPO / folder).glob(kinds) if p.is_file())]
++VALUES = {"<commit>": "0" * 40, "<change set>": "owner-20261227120000", "<id>": "us.vendor.model-v1:0", "COMMIT": "0" * 40}
++
++
++def _read(name):
++    return (REPO / name).read_text(encoding="utf-8")
++
++
++def _flat(text):
++    return " ".join(text.split())
++
++
++def _parses(arguments):
++    for placeholder, value in VALUES.items():
++        arguments = arguments.replace(placeholder, value.replace(" ", ""))
++    try:
++        tool._parser().parse_args(shlex.split(arguments))
++    except SystemExit:
++        return False
++    return True
++
++
++# --- the commands ---------------------------------------------------------------------------------------------------
++
++
++def _typed(name):
++    """What stands behind ``-m deploy.aws`` in a document, on one line or in a sentence."""
++    return [re.split(r"`|$", found, maxsplit=1)[0].strip() for found in re.findall(r"-m deploy\.aws ([^`\n]+)", _read(name))]
++
++
++def _named():
++    """The commands in the text of the guide, such as `stack grant` or `preflight --for ship`."""
++    words = "|".join(tool._parser()._subparsers._group_actions[0].choices)
++    return [found for found in re.findall(r"`([^`\n]+)`", _read(GUIDE)) if re.match(rf"(?:{words})(?: |$)", found)]
++
++
++def test_every_command_of_the_tool_in_the_documents_parses():
++    typed = [(name, command) for name in DOCS for command in _typed(name) if not command.startswith(("...", "<command>"))]
++    assert len(typed) > 20 and {name for name, _ in typed} >= {GUIDE, "docs/runbooks/secrets.md", "docs/runbooks/deploy.md"}
++    assert [found for found in typed if not _parses(found[1])] == []
++
++
++def test_every_command_that_the_guide_names_in_a_sentence_parses():
++    # `ship` or `models` alone is the name of the command, and what stands behind it is in the block below it
++    whole = [name for name in _named() if " " in name]
++    shown = {"stack <name> --plan", "stack <name> --execute <change set>"}
++    assert len(whole) > 10 and shown <= set(whole)
++    assert [name for name in whole if name not in shown and not _parses(name)] == []
++
++
++def test_every_command_of_the_gate_in_the_documents_and_the_texts_has_parameters_that_exist():
++    declared = set(re.findall(r"^    \[\w+(?:\(\))?\]\$(\w+)", _read("scripts/test/release_gate.ps1"), re.M))
++    assert {"Rev", "Environment", "TimeoutHours", "AwsProfile", "Rehearsal"} <= declared
++    calls = [(name, line) for name in (*DOCS, *PROGRAMS) for line in re.findall(r"release_gate\.ps1( -[^`\n]+)", _read(name))]
++    assert len(calls) > 5
++    assert [found for found in calls if set(re.findall(r" -([A-Z]\w+)", found[1])) - declared] == []
++    # Windows runs no script file until somebody allows it
++    for text in (_read(GUIDE), _read("docs/runbooks/deploy.md")):
++        assert "Set-ExecutionPolicy -Scope Process Bypass" in text
++
++
++def test_every_command_of_the_host_script_in_the_texts_exists():
++    usage = re.search(r"usage: solace-host\.sh ([a-z|-]+)", _read("deploy/host/solace-host.sh"))[1].split("|")
++    named = {(name, word) for name in (*DOCS, *PROGRAMS) for word in re.findall(r"solace-host\.sh ([a-z]+(?:-[a-z]+)*)", _read(name))}
++    assert len(named) > 8 and [found for found in named if found[1] not in usage] == []
++
++
++# --- the sections ---------------------------------------------------------------------------------------------------
++
++NUMBER = r"\d+(?:\.\d+)?"
++LIST = rf"{NUMBER}(?:(?:, (?:and )?| and | to ){NUMBER})*"
++
++
++def _pointers(name):
++    """The numbers of sections of DEPLOY.md that a file points to."""
++    text = _flat(re.sub(r"(?m)^\s*(?:#|//)\s?", "", _read(name)))
++    link = r"DEPLOY\.md\]?(?:\([^)]*\))?`?\)?[,:]?"
++    found = re.findall(rf"{link} (?:sections? )?({LIST})", text)
++    if name == GUIDE:
++        found += re.findall(rf"[Ss]ections? ({LIST})", re.sub(r"STAGING-BRINGUP\.md`, section \d", "", text))
++    return [number for numbers in found for number in re.findall(NUMBER, numbers)]
++
++
++def test_every_section_of_the_guide_that_a_text_points_to_exists():
++    exist = set(re.findall(rf"^#{{2,3}} ({NUMBER})[. ]", _read(GUIDE), re.M))
++    assert {"0.1", "2.1", "3.1", "6.5", "8"} <= exist
++    pointers = [(name, number) for name in (*DOCS, *PROGRAMS) for number in _pointers(name)]
++    assert len(pointers) > 80 and {name for name, _ in pointers} >= {"deploy/aws/stacks.py", "deploy/host/solace-host.sh", "docs/release/PRR.md"}
++    assert [found for found in pointers if found[1] not in exist] == []
++
++
++def _headings(page):
++    return {re.sub(r"[`*]", "", h) for h in re.findall(r"^#+ (.+)$", _read(page), re.M)} | {
++        re.sub(r"[`*,:.]+$", "", h) for h in re.findall(r"^\*\*(.+?)\*\*", _read(page), re.M)}
++
++
++def test_every_part_of_a_runbook_that_a_program_names_exists():
++    """Such as `docs/runbooks/deploy.md, Upgrade` or `docs/runbooks/secrets.md, "On Windows"`."""
++    named = []
++    for name in PROGRAMS:
++        text = _flat(re.sub(r'"\s*\n\s*f?"', "", re.sub(r"(?m)^\s*#\s?", "", _read(name))).replace('\\"', '"'))
++        named += [(name, page, part) for page, part in re.findall(r'(docs/runbooks/[a-z-]+\.md), "([^"]+)"', text)]
++        named += [(name, page, part) for part, page in re.findall(r'"([A-Z][^"]+)" (?:of|in) (docs/runbooks/[a-z-]+\.md)', text)]
++    assert len(named) >= 5
++    assert [found for found in named if found[2] not in _headings(found[1])] == []
++
++
++# --- the order ------------------------------------------------------------------------------------------------------
++
++
++def _order():
++    first = _read(GUIDE).split("\n## ", 2)[1]
++    return first, {int(number): (step, needs) for number, step, needs in re.findall(r"^\| (\d+) \| (.+) \| (.+) \|$", first, re.M)}
++
++
++def test_every_step_that_the_guide_points_to_is_in_its_order():
++    _, order = _order()
++    steps = [int(n) for numbers in re.findall(r"\b[Ss]teps? (\d+(?:(?:, | and | to )\d+)*)", _flat(_order()[0])) for n in re.findall(r"\d+", numbers)]
++    assert len(steps) > 10 and set(steps) <= set(order)
++
++
++def test_the_order_uses_every_check_of_the_tool_before_the_step_that_it_is_for():
++    _, order = _order()
++    where = {stage: [n for n, (step, _) in order.items() if f"`preflight --for {stage}`" in step] for stage in ("gate", "ship", "start", "pilot")}
++    uses = {"gate": "release_gate.ps1", "ship": "`ship --rev", "start": "`session`", "pilot": "readiness review"}
++    for stage, numbers in where.items():
++        assert numbers, stage
++        step = order[numbers[0]][0]
++        assert step.index(f"--for {stage}") < step.index(uses[stage]), stage
++    assert set(where) <= set(preflight.STAGES)
++
++
++def test_the_gate_passes_for_the_commit_that_goes_live():
++    """The encrypted file of production is a new commit, so the gate of step 8 has not seen the commit that step 10 would ship."""
++    _, order = _order()
++    live = order[14][0]
++    places = [live.index(words) for words in ("section 8", "`environment: production`", "step 6", "step 9", "commit the encrypted file", "step 8", "steps 10 to 12")]
++    assert places == sorted(places) and "before anything is started" in live
++
++
++def test_the_hours_of_the_gate_are_the_same_everywhere():
++    hours = release_gate.TIMEOUT_HOURS
++    _, order = _order()
++    assert f"up to {hours} hours; -TimeoutHours allows up to 48" in order[8][1]
++    for name in (*DOCS, *PROGRAMS):
++        assert not re.search(r"(?:up to|for) 8 hours|\(8 hours", _read(name)), name
++
++
++def test_the_gate_never_runs_beside_the_product_or_without_memory():
++    part = _flat(_read(GUIDE).split("### 0.5 ", 1)[1].split("\n## ", 1)[0])
++    assert "must not run on the host" in part and "12 GB" in part and "deploy.md#when-a-gate-was-cut-off" in part and "-AwsProfile" in part
++
++
++# --- the shell for the secrets --------------------------------------------------------------------------------------
++
++
++def _windows():
++    return _read("docs/runbooks/secrets.md").split("#### On Windows", 1)[1].split("\n### ", 1)[0]
++
++
++def test_the_secrets_page_describes_the_shell_that_the_tool_opens():
++    """The tool keeps its copies in /run/solace and names the key by itself; a new key needs `load_keys`, and never /dev/shm."""
++    from deploy.aws import sops_shell
++
++    way = _flat(_windows().split("By hand", 1)[0])
++    assert "secrets-shell" in way and "/run/solace/" in sops_shell.SHELL and "load_keys" in sops_shell.SHELL
++    assert "`SOPS_AGE_KEY_FILE` is set already" in way and "/dev/shm" not in way                    # noqa: S108  the text of a document
++    after, = re.findall(r"load_keys && export SOPS_AGE_KEY_FILE=([^\s`]+)", way)
++    assert after == "/run/solace/staging.agekey" and "every block that makes a key" in way
++    assert "write `/run/solace/`" in way and "`/plain`" in way
++    # the shell and the mail login take the key by the name of the environment, also after a re-key made `staging-2.agekey`
++    assert "then `staging-2.agekey` to `staging.agekey`" in way and "/run/solace/{environment}.agekey" in _read("deploy/aws/sops_shell.py")
++    # what the screen says when the shell opens is the same line
++    assert "load_keys && export SOPS_AGE_KEY_FILE=/run/solace/{environment}.agekey" in _read("deploy/aws/sops_shell.py")
++
++
++def test_the_secrets_page_leaves_the_mail_login_to_the_tool_and_names_the_one_of_the_alert_relay():
++    make = _flat(_read("docs/runbooks/secrets.md").split("### Create the file of an environment", 1)[1].split("#### On Windows", 1)[0])
++    before = make.split("type_secret() {", 1)[0]
++    assert "smtp-credentials --apply" in before and "leave the two lines `EMAIL_SMTP_` out" in before
++    assert "`type_secret ALERTMANAGER_SMTP_PASSWORD`" in make and "`alert_relay_user`" in make
++
++
++def test_old_crisis_events_have_a_way_on():
++    part = _flat(_read(GUIDE).split("### 6.4 ", 1)[1].split("\n### ", 1)[0])
++    assert "somebody checks whether the people behind them were helped. When they may be sent, `solace-host.sh first-start --events-decided` goes on." in part
++
++
++@pytest.mark.parametrize("name,part", [("deploy/host/solace-host.sh", r"^unlock\(\) \{.*?^\}"), ("deploy/host/solace-host.sh", r"^refuse_a_running_stack\(\) \{.*?^\}"),
++                                       ("deploy/aws/stacks.py", r"^def _say_how_to_stop.*?^def ")], ids=["unlock", "first-start", "replace-host"])
++def test_who_is_told_to_stop_a_running_product_hears_of_the_watcher(name, part):
++    text = re.search(part, _read(name), re.M | re.S)[0]
++    assert "top the services in order" in text and "3.1" in text
 diff --git a/tests/deploy/test_ws04_f6_documented_commands.py b/tests/deploy/test_ws04_f6_documented_commands.py
 new file mode 100644
 index 0000000..e2d967f
@@ -35536,10 +36259,10 @@ index 0000000..aa73632
 +    assert f"tries again by itself, at the latest after {RETENTION_RETRY_MAX_SECONDS / 60:.0f} minutes" in part
 +    assert "no restart is needed" in part and "erased account" in part and "owner of the platform" in part
 diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
-index cdda4a7..c11e390 100644
+index cdda4a7..3d9d995 100644
 --- a/tests/e2e/test_release_gate.py
 +++ b/tests/e2e/test_release_gate.py
-@@ -7,6 +7,7 @@ from __future__ import annotations
+@@ -7,12 +7,15 @@ from __future__ import annotations
  
  import ast
  import hashlib
@@ -35547,7 +36270,15 @@ index cdda4a7..c11e390 100644
  import io
  import json
  import os
-@@ -195,6 +196,31 @@ def test_the_host_stops_at_the_first_failure_and_checks_before_it_unpacks():
+ import re
++import signal
+ import subprocess
+ import sys
++import time
+ import zipfile
+ from datetime import datetime, timezone
+ from pathlib import Path
+@@ -195,6 +198,178 @@ def test_the_host_stops_at_the_first_failure_and_checks_before_it_unpacks():
      assert "|| true" not in "\n".join(lines)
  
  
@@ -35576,10 +36307,199 @@ index cdda4a7..c11e390 100644
 +    assert run.returncode == code and said in run.stderr
 +
 +
++GATE_FAKES = {
++    # what docker has: one line per thing of an earlier gate, until it is removed
++    "docker": """#!/bin/sh
++echo "docker $*" >> "$BOX/calls"
++case "$*" in
++  "ps -q --filter label=com.docker.compose.project=solace") cat "$BOX/live" ;;
++  "ps -aq --filter name=solace-e2e-") cat "$BOX/left" ;;
++  *"rm -f -v"*) : > "$BOX/left" ;;
++esac
++""",
++    "aws": """#!/bin/sh
++echo "aws $*" >> "$BOX/calls"
++case "$*" in *artifacts/*) cp "$BOX/zip" "$4" ;; *--recursive*) ls "$6" | sed 's/^/uploaded /' >> "$BOX/calls" ;; esac
++""",
++    "unzip": """#!/bin/sh
++echo "unzip" >> "$BOX/calls"
++""",
++    "uv": """#!/bin/sh
++[ "$1" = venv ] || exit 0
++mkdir -p .venv/bin && cp "$BOX/bin/python" .venv/bin/python
++""",
++    "python": """#!/bin/sh
++echo "python $1 TMPDIR=$TMPDIR" >> "$BOX/calls"
++case "$1" in *release_gate.py) mkdir -p results && echo partial > results/run1.xml && . "$BOX/gate" ;; esac
++""",
++}
++
++
++class _GateHost:
++    """The commands of the gate as the host runs them: the real shell, flock and timeout, with recorders for the rest."""
++
++    def __init__(self, box, *, hours=24):
++        self.box = box
++        for name in ("bin", "opt/solace-release/older/results", "tmp", "run", "proc", "root"):
++            (box / name).mkdir(parents=True)
++        for name, text in GATE_FAKES.items():
++            (box / "bin" / name).write_text(text, encoding="utf-8")
++            (box / "bin" / name).chmod(0o755)
++        for name, text in {"opt/solace-staging-ready": "", "zip": ZIP.decode("latin-1"), "live": "", "left": "", "calls": "", "gate": "exit 0",
++                           "proc/meminfo": "MemTotal: 16000000 kB\nMemAvailable: 15000000 kB\n"}.items():
++            (box / name).write_text(text, encoding="latin-1")
++        lines = release_gate.host_commands(REV, BUCKET, sha256=hashlib.sha256(ZIP).hexdigest(), attempt=ATTEMPT, timeout_hours=hours)
++        self.script = re.sub(r"(?<![\w.}])/(opt|tmp|run|proc|root|usr/local/bin)(?=[/\s;]|$)",
++                             lambda m: f"{box}/{'bin' if m[1].startswith('usr') else m[1]}", "\n".join(lines))
++
++    def start(self):
++        return subprocess.Popen(["sh", "-c", self.script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
++                                env={"PATH": f"{self.box / 'bin'}:{os.environ['PATH']}", "BOX": str(self.box)})
++
++    def run(self):
++        started = self.start()
++        out, err = started.communicate(timeout=60)
++        return started.returncode, out + err
++
++    @property
++    def calls(self):
++        return (self.box / "calls").read_text(encoding="utf-8")
++
++
++@pytest.fixture
++def gate_host(tmp_path):
++    return _GateHost(tmp_path / "host")
++
++
++def test_a_gate_removes_what_it_and_an_earlier_one_made(gate_host):
++    (gate_host.box / "left").write_text("0123456789ab\n", encoding="utf-8")        # an earlier gate that was cut off
++    code, said = gate_host.run()
++    assert code == 0, said
++    calls = gate_host.calls.splitlines()
++    first = calls.index("docker rm -f -v 0123456789ab")
++    assert first < next(i for i, call in enumerate(calls) if "artifacts/" in call)   # its memory and its disk are free before this one begins
++    # the project of the product is stopped, not gone: nothing here may reach it
++    assert not [call for call in calls if re.search(r"prune|name=solace(?!-e2e-)|project=solace\S", call)]
++    looked = {" ".join(call.split()[1:3]) for call in calls[first:] if call.startswith("docker") and "--filter" in call}
++    assert looked >= {"ps -aq", "volume ls", "network ls"} and [call for call in calls if "gate-*" in call]
++    assert not (gate_host.box / "opt/solace-release").exists() and list((gate_host.box / "tmp").iterdir()) == []
++    assert "uploaded" not in gate_host.calls                                          # `run` has uploaded its own
++
++
++def test_the_temporary_files_of_a_gate_are_on_the_disk(gate_host):
++    """The one of Amazon Linux, /tmp, is memory, and a run keeps its backup target there."""
++    assert gate_host.run()[0] == 0
++    assert set(re.findall(r"TMPDIR=(\S*)", gate_host.calls)) == {f"{gate_host.box}/opt/solace-release/tmp"}
++
++
++@pytest.mark.parametrize("available,code", [(12582911, 3), (12582912, 0)])
++def test_a_gate_does_not_begin_without_memory_for_its_stack(gate_host, available, code):
++    (gate_host.box / "proc/meminfo").write_text(f"MemTotal: 16000000 kB\nMemAvailable: {available} kB\n", encoding="utf-8")
++    ended, said = gate_host.run()
++    assert ended == code and ("STOP: less than 12 GB of memory is free" in said) == (code == 3) and ("artifacts/" in gate_host.calls) == (code == 0)
++
++
++def _until(true, seconds=20):
++    end = time.monotonic() + seconds
++    while not true():
++        assert time.monotonic() < end
++        time.sleep(0.05)
++
++
++def test_a_second_gate_leaves_the_first_one_alone(gate_host):
++    """The workstation can lose its network and the operator repeat the command: the first gate still runs then."""
++    (gate_host.box / "gate").write_text('while [ ! -e "$BOX/go" ]; do sleep 0.1; done; exit 0', encoding="utf-8")
++    first = gate_host.start()
++    try:
++        _until(lambda: "python scripts/test/release_gate.py" in gate_host.calls)
++        before = gate_host.calls
++        code, said = gate_host.run()
++        assert code == 3 and "STOP: another release gate runs on this host" in said
++        assert (gate_host.box / "opt/solace-release" / REV / "results/run1.xml").is_file()
++        assert not re.search(r"rm|artifacts/", gate_host.calls.removeprefix(before))
++    finally:
++        (gate_host.box / "go").touch()
++        first.communicate(timeout=60)
++    assert first.returncode == 0
++
++
++def test_a_gate_that_is_broken_off_uploads_what_it_has_and_cleans_up(gate_host):
++    """`pkill` of the run, as the runbook has it."""
++    (gate_host.box / "gate").write_text('echo $$ > "$BOX/pid"; exec sleep 60', encoding="utf-8")
++    started = gate_host.start()
++    _until(lambda: (gate_host.box / "pid").exists() and (gate_host.box / "pid").read_text())
++    os.kill(int((gate_host.box / "pid").read_text()), signal.SIGTERM)
++    started.communicate(timeout=60)
++    assert started.returncode not in (0, None) and "uploaded run1.xml" in gate_host.calls
++    assert f"s3://{BUCKET}/gate/{REV}/results/{ATTEMPT}/" in gate_host.calls
++    assert not (gate_host.box / "opt/solace-release").exists() and gate_host.calls.count("docker ps -aq --filter name=solace-e2e-") == 2
++
++
++def test_a_gate_ends_itself_before_aws_does(gate_host):
++    """What AWS ends has no time to clean up, and leaves a whole second stack on the host."""
++    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT, timeout_hours=8)
++    until, = re.findall(r"^UNTIL=\$\(\(\$\(date \+%s\) \+ (\d+)\)\)$", "\n".join(lines), re.M)
++    assert int(until) == 8 * 3600 - 1800
++    assert _request(timeout_hours=8)["Parameters"]["commands"][lines.index(f"UNTIL=$(($(date +%s) + {until}))")].endswith(f"+ {until}))")
++    (gate_host.box / "gate").write_text("exec sleep 60", encoding="utf-8")
++    gate_host.script = gate_host.script.replace(f"+ {24 * 3600 - 1800}))", "+ 2))").replace("-gt 60", "-gt 0")
++    code, said = gate_host.run()
++    assert code == 124 and "STOP: the time of the gate is over" in said and "uploaded run1.xml" in gate_host.calls
++    assert not (gate_host.box / "opt/solace-release").exists()
++
++
++def test_no_time_left_is_no_time_without_a_limit(gate_host):
++    gate_host.script = gate_host.script.replace(f"+ {24 * 3600 - 1800}))", "+ 0))")   # `timeout 0` would never end
++    code, said = gate_host.run()
++    assert code == 3 and "STOP: the time of the gate is over" in said and "python scripts/test/release_gate.py" not in gate_host.calls
++
++
  @pytest.mark.parametrize("change", [
      {"rev": "main"}, {"rev": REV[:7]}, {"rev": f"{REV}; id"}, {"bucket": "b;id"}, {"bucket": "other bucket"},
      {"sha256": "x"}, {"sha256": ""}, {"attempt": ""}, {"attempt": "a;id"}, {"environment": "test"}, {"environment": "production; id"}])
-@@ -981,6 +1007,21 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
+@@ -447,6 +622,41 @@ def test_remote_fails_when_the_command_fails_even_with_a_green_summary(tmp_path,
+     assert status in capsys.readouterr().out
+ 
+ 
++@pytest.mark.parametrize("status,cut", [("Failed", False), ("Success", False), ("TimedOut", True), ("Cancelled", True)])
++def test_a_gate_that_was_cut_off_says_what_can_be_left_on_the_host(tmp_path, git, status, cut, capsys):
++    with _Stubs() as stubs:
++        _remote(stubs, tmp_path, statuses=(status,))
++    said = capsys.readouterr().out
++    assert ('"When a gate was cut off"' in said) == cut and all((line in said) == cut for line in release_gate.CLEAN_UP) and COMMAND_ID in said
++
++
++def test_the_reason_of_a_stop_on_the_host_reaches_the_operator(tmp_path, git, capsys):
++    """`status Failed` alone sends somebody to look for a red test when only the stack was still running."""
++    with _Stubs() as stubs:
++        stubs.ready()
++        stubs.s3.add_response("put_object", {})
++        stubs.ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
++        stubs.ssm.add_response("get_command_invocation", {"Status": "Failed", "StandardErrorContent":
++                                                          "+ x\nSTOP: the stack runs on this host. Stop it\nassert 'STOP: a value of a test'\n"})
++        stubs.s3.add_response("list_objects_v2", {"IsTruncated": False})
++        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path, sleep=lambda _: None) == 1
++    said = capsys.readouterr().out
++    assert "the host says: STOP: the stack runs on this host. Stop it\n" in said and "a value of a test" not in said
++
++
++def test_the_runbook_has_the_clean_up_of_the_gate():
++    text = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
++    part = text.split("\n### When a gate was cut off\n", 1)[1].split("\n## ", 1)[0]
++    blocks = re.findall(r"^```bash\n(.*?)^```$", part, re.M | re.S)
++    assert "\n".join(release_gate.CLEAN_UP) + "\n" in blocks
++    (end,) = (b for b in blocks if "solace-release-gate.lock" in b and "pkill" in b)
++    pattern = re.search(r"pkill -f '([^']+)'", end)[1]
++    commands = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
++    assert len([line for line in commands if re.search(pattern, line)]) == 2                # the build and the run: whatever takes long
++    gate = " ".join(text.split("\n## Release gate (D-25)\n", 1)[1].split("\n### ", 1)[0].split())
++    assert "never beside a stack with users" in gate and "12 GB" in gate and "Stop the services in order" in gate
++
++
+ def test_remote_prints_the_skipped_tests_too(tmp_path, git, capsys):
+     with _Stubs() as stubs:
+         assert _remote(stubs, tmp_path, summary=_runs({"skipped": 4}, {"skipped": 4}))[0] == 0
+@@ -981,6 +1191,21 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
      assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
  
  
@@ -39344,10 +40264,10 @@ index 0000000..aee2939
 +    assert await store._client.get(key) is None
 diff --git a/tests/scripts/test_aws_preflight.py b/tests/scripts/test_aws_preflight.py
 new file mode 100644
-index 0000000..714a283
+index 0000000..08c17f4
 --- /dev/null
 +++ b/tests/scripts/test_aws_preflight.py
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,534 @@
 +"""``python -m deploy.aws preflight | status | session`` and what it says about missing programs (WS-03.F9).
 +
 +The stubs and the synthetic settings are those of test_aws_setup.py. ``preflight`` only reads: it ticks no box, and a point
@@ -39511,13 +40431,27 @@ index 0000000..714a283
 +
 +def _alarms(world, *states):
 +    world.cloud.on("deployer", "cloudwatch").add_response("describe_alarms", {"MetricAlarms": [
-+        {"AlarmName": name, "StateValue": state} for name, state in states]}, {"AlarmNamePrefix": "solace-staging-"})
++        {"AlarmName": name, "StateValue": state, "ActionsEnabled": all(enabled)} for name, state, *enabled in states]},
++        {"AlarmNamePrefix": "solace-staging-"})
 +
 +
-+def _subscriptions(world, *arns):
++def _subscriptions(world, *arns, topic=TOPIC):
 +    world.cloud.on("deployer", "sns").add_response("list_subscriptions_by_topic", {"Subscriptions": [
-+        {"SubscriptionArn": a, "Protocol": "email", "Endpoint": "host.alarms@example.com", "TopicArn": TOPIC} for a in arns]},
-+        {"TopicArn": TOPIC})
++        {"SubscriptionArn": a, "Protocol": "email", "Endpoint": "host.alarms@example.com", "TopicArn": topic} for a in arns]},
++        {"TopicArn": topic})
++
++
++WATCH_TOPIC = TOPIC.replace("solace-staging-AlarmTopic", "solace-staging-watch-WatchTopic")
++
++
++def _watch(world, *arns):
++    """The stack of the watcher, whose topic is its own."""
++    if not arns:
++        return expect_no_stack(world, "deployer", "solace-staging-watch")
++    world.cloud.on("deployer", "cfn").add_response("describe_stacks", {"Stacks": [{
++        "StackName": "solace-staging-watch", "CreationTime": WHEN, "StackStatus": "CREATE_COMPLETE",
++        "Outputs": [{"OutputKey": "WatchTopicArn", "OutputValue": WATCH_TOPIC}]}]}, {"StackName": "solace-staging-watch"})
++    _subscriptions(world, *arns, topic=WATCH_TOPIC)
 +
 +
 +def _online(world, ping="Online"):
@@ -39526,7 +40460,13 @@ index 0000000..714a283
 +
 +
 +CONFIRMED = f"{TOPIC}:11111111-2222-3333-4444-555555555555"
++WATCH_CONFIRMED = CONFIRMED.replace(TOPIC, WATCH_TOPIC)
 +HOST_OK = [("solace-staging-CpuAlarm-A", "OK"), ("solace-staging-MemoryAlarm-B", "OK")]
++WATCHERS = [f"solace-staging-watch-{name}" for name in ("alert-path", "mail-relay", "edge")]
++
++
++def _watchers(state, enabled=True):
++    return [(name, state, enabled) for name in WATCHERS]
 +
 +
 +def test_status_says_what_is_not_well(world):
@@ -39534,15 +40474,16 @@ index 0000000..714a283
 +    expect_host(world)
 +    _online(world, "ConnectionLost")
 +    _subscriptions(world, "PendingConfirmation")
-+    _alarms(world, HOST_OK[0], ("solace-staging-DataDiskAlarm-B", "INSUFFICIENT_DATA"),
-+            ("solace-staging-watch-EdgeOk-C", "ALARM"))
++    _watch(world, "PendingConfirmation")
++    _alarms(world, HOST_OK[0], ("solace-staging-DataDiskAlarm-B", "INSUFFICIENT_DATA"), ("solace-staging-watch-edge", "ALARM"))
 +    assert world.tool("status") == 1
 +    world.cloud.all_used()
 +    assert "ConnectionLost" in one(world, "missing", INSTANCE)
-+    assert "Confirm subscription" in one(world, "missing", "alarm mail")
-+    host = one(world, "missing", "alarms of the host")
-+    assert "DataDiskAlarm" in host and "EdgeOk" not in host and "CpuAlarm" not in host
-+    assert "EdgeOk" in one(world, "missing", "stack watch")
++    assert "Confirm subscription" in one(world, "missing", "mail of the host alarms")
++    assert "Confirm subscription" in one(world, "missing", "mail of the watcher")
++    host = one(world, "missing", "the alarms of the host:")
++    assert "DataDiskAlarm" in host and "-edge" not in host and "CpuAlarm" not in host
++    assert "solace-staging-watch-edge" in one(world, "missing", "the alarms of the stack watch")
 +    assert "host.alarms@example.com" not in world.text
 +
 +
@@ -39551,18 +40492,49 @@ index 0000000..714a283
 +    expect_host(world)
 +    _online(world)
 +    _subscriptions(world, CONFIRMED)
-+    _alarms(world, *HOST_OK, ("solace-staging-watch-AlertPathOk-1", "OK"), ("solace-staging-watch-MailRelayOk-2", "OK"),
-+            ("solace-staging-watch-EdgeOk-3", "OK"))
++    _watch(world, WATCH_CONFIRMED)
++    _alarms(world, *HOST_OK, *_watchers("OK"))
 +    assert world.tool("status") == 0
 +    assert points(world)["missing"] == points(world)["not checked"] == [] and INSTANCE in world.text
 +
 +
-+@pytest.mark.parametrize(("alarms", "text"), [([], "alarms of the host"), (HOST_OK, "stack watch")])
++@pytest.mark.parametrize("made", [False, True])
++def test_before_the_first_start_the_host_is_well_and_the_watcher_waits(world, made):
++    """Nobody can bring these alarms to OK before the product runs, so the owner must not wait for them (DEPLOY.md, step 6)."""
++    world.cloud.signed_in("deployer")
++    expect_host(world)
++    _online(world)
++    _subscriptions(world, CONFIRMED)
++    _watch(world, *([WATCH_CONFIRMED] if made else []))
++    _alarms(world, *HOST_OK, *(_watchers("ALARM") if made else []))
++    assert world.tool("status") == 1
++    line = one(world, "missing", "the alarms of the stack watch")
++    assert ("Before the first start" in line) == made and ("stack watch --plan" in world.text) != made
++    assert "The host itself is well" in world.text and "from the top" not in world.text
++    world.cloud.all_used()
++
++
++def test_alarms_whose_mails_are_switched_off_are_not_well(world):
++    """After a planned stop somebody forgets them, and from then on nobody hears of a dead alert path (DEPLOY.md 3.1)."""
++    world.cloud.signed_in("deployer")
++    expect_host(world)
++    _online(world)
++    _subscriptions(world, CONFIRMED)
++    _watch(world, WATCH_CONFIRMED)
++    _alarms(world, *HOST_OK, *_watchers("OK", enabled=False))
++    assert world.tool("status") == 1
++    line = one(world, "missing", "switched off")
++    assert f"cloudwatch enable-alarm-actions --alarm-names {' '.join(sorted(WATCHERS))}" in line and '--profile "owner admin"' in line
++    assert "The host itself is well" not in world.text
++
++
++@pytest.mark.parametrize(("alarms", "text"), [([], "the alarms of the host:"), (HOST_OK, "the alarms of the stack watch")])
 +def test_no_alarm_at_all_is_not_a_good_sign(world, alarms, text):
 +    world.cloud.signed_in("deployer")
 +    expect_host(world)
 +    _online(world)
 +    _subscriptions(world, CONFIRMED)
++    _watch(world, WATCH_CONFIRMED)
 +    _alarms(world, *alarms)
 +    assert world.tool("status") == 1
 +    assert one(world, "missing", text)
@@ -39573,14 +40545,16 @@ index 0000000..714a283
 +    expect_host(world)
 +    _online(world)
 +    _subscriptions(world)
++    _watch(world, WATCH_CONFIRMED)
 +    _alarms(world, *HOST_OK)
 +    world.tool("status")
-+    assert one(world, "missing", "alarm mail")
++    assert one(world, "missing", "mail of the host alarms")
 +
 +
 +def test_status_without_a_stack_points_to_the_next_command(world):
 +    world.cloud.signed_in("deployer")
 +    expect_no_stack(world, "deployer", "solace-staging")
++    _watch(world)
 +    _alarms(world)
 +    assert world.tool("status") == 1
 +    assert "stack host --plan" in world.text and "Traceback" not in world.text
@@ -39690,6 +40664,41 @@ index 0000000..714a283
 +    assert "api.app.example.com" not in point.text
 +
 +
++def test_both_mails_are_looked_at_and_the_watch_alarms_only_when_the_product_runs():
++    from deploy.aws import preflight
++
++    for stage in ("gate", "start", "pilot"):
++        assert {preflight.alarm_mail, preflight.watch_mail} <= set(preflight.STAGES[stage]), stage
++    assert [stage for stage, checks in preflight.STAGES.items() if preflight.all_alarms in checks] == ["pilot"]
++
++
++def test_the_gate_point_shows_how_to_start_it_and_how_long(world, monkeypatch):
++    from deploy.aws import preflight
++    from scripts.test import release_gate
++
++    monkeypatch.setattr(release_gate, "_preflight", lambda *_: (INSTANCE, "bucket"))
++    world.settings(deployer_profile="my deployer")
++    world.cloud.signed_in("deployer")
++    (point,) = preflight.gate(world.app())
++    assert point.state == "ready" and f"up to {release_gate.TIMEOUT_HOURS} hours" in point.text
++    assert '.\\scripts\\test\\release_gate.ps1 -Rev COMMIT -Environment production -AwsProfile "my deployer"' in point.text
++    assert "Set-ExecutionPolicy -Scope Process Bypass" in point.text and "does not run" in point.text
++
++
++def test_ship_needs_the_password_of_the_alert_relay(world, monkeypatch):
++    from deploy import render_secrets
++    from deploy.aws import preflight
++
++    monkeypatch.setattr(render_secrets, "main", lambda argv: 0)
++    (world.root / "deploy/secrets").mkdir(parents=True)
++    path = world.root / "deploy/secrets/staging.sops.yaml"
++    path.write_text("OTHER: ENC[x]\n", encoding="utf-8")
++    (point,) = preflight.encrypted_file(world.app())
++    assert point.state == "missing" and "ALERTMANAGER_SMTP_PASSWORD" in point.text
++    path.write_text(setup.ENCRYPTED, encoding="utf-8")
++    assert preflight.encrypted_file(world.app())[0].state == "ready"
++
++
 +def test_every_name_that_caddy_serves_is_checked():
 +    from deploy.aws import preflight
 +
@@ -39795,10 +40804,10 @@ index 0000000..714a283
 +    assert callable(seen[0]) and seen[0] not in (before, signal.SIG_IGN) and signal.getsignal(signal.SIGINT) is before
 diff --git a/tests/scripts/test_aws_setup.py b/tests/scripts/test_aws_setup.py
 new file mode 100644
-index 0000000..021f6d9
+index 0000000..284ebfc
 --- /dev/null
 +++ b/tests/scripts/test_aws_setup.py
-@@ -0,0 +1,2330 @@
+@@ -0,0 +1,2388 @@
 +"""The owner's AWS tool, ``python -m deploy.aws`` (WS-03.F9): settings, the list of calls, stacks, secrets and shipping.
 +
 +No AWS endpoint, no container and no profile is used: every client is stubbed with botocore's own models, and ``docker``,
@@ -39854,7 +40863,7 @@ index 0000000..021f6d9
 +    "bedrock_model_id": "us.anthropic.synthetic-model-v1:0",
 +    "bedrock_model_arns": [f"arn:aws:bedrock:us-east-1:{ACCOUNT}:inference-profile/us.anthropic.synthetic-model-v1:0",
 +                           "arn:aws:bedrock:us-east-1::foundation-model/anthropic.synthetic-model-v1:0"],
-+    "llm_for_real_users": "false", "encryption_key_id": "k1", "web_origins": ["https://app.example.com"],
++    "bedrock_effort": "low", "llm_for_real_users": "false", "encryption_key_id": "k1", "web_origins": ["https://app.example.com"],
 +    "monthly_budget_usd": "200",
 +}
 +MAILBOXES = [value for value in SETTINGS.values() if isinstance(value, str) and "@" in value]
@@ -40026,6 +41035,7 @@ index 0000000..021f6d9
 +    ("web_origins: ['https://localhost']", "https"),
 +    ("web_origins: ['*']", "https"),
 +    ("monthly_budget_usd: lots", "whole number"),
++    ("bedrock_effort: a lot", "low, medium, high"),
 +    ("llm_for_real_users: maybe", "true or false"),
 +    ("favourite_colour: blue", "no such setting"),
 +    ("smtp_password: 'hunter2-hunter2'", "secret"),
@@ -40142,7 +41152,7 @@ index 0000000..021f6d9
 +    from deploy.aws import calls
 +
 +    guide = aws_file("DEPLOY.md").split("**What your admin profile does.**", 1)[1].split("\n#", 1)[0]
-+    rows = {command: set(re.findall(r"`([a-z]+:[A-Z]\w+)`", asks)) for command, asks in re.findall(r"^\| `([^|]+)` \| (.+) \|$", guide, re.M)}
++    rows = {command: set(re.findall(r"`([a-z0-9]+:[A-Z]\w+)`", asks)) for command, asks in re.findall(r"^\| `([^|]+)` \| (.+) \|$", guide, re.M)}
 +    assert set.union(*rows.values()) == {right.action for right in calls.rights() if right.who == "admin"}
 +    assert {name.split("`")[0].split()[0] for name in rows} == {"stack", "models", "smtp-credentials"}
 +
@@ -40742,7 +41752,7 @@ index 0000000..021f6d9
 +def test_a_command_that_makes_no_stack_never_advises_to_delete_one(ship_world, command):
 +    world = ship_world
 +    world.settings(environment="production")
-+    (world.root / "deploy/secrets/production.sops.yaml").write_text("encrypted: yes\n", encoding="utf-8")
++    (world.root / "deploy/secrets/production.sops.yaml").write_text(ENCRYPTED, encoding="utf-8")
 +    world.cloud.signed_in("deployer")
 +    expect_host(world)
 +    assert world.tool(*[REV if part == "REV" else part for part in command]) in (1, 3)
@@ -41516,16 +42526,57 @@ index 0000000..021f6d9
 +    assert "check-grant" in world.text and "offers no" not in world.text
 +
 +
-+def test_one_try_of_a_model_uses_the_admin_profile_and_no_real_text(world):
-+    name = "us.anthropic.synthetic-model-v1:0"
++def _guide_calls():
++    """The four calls of DEPLOY.md 0.4 as the CLI would send them: (the room for the answer, the options of the shell function)."""
++    part = aws_file("DEPLOY.md").split("### 0.4 The model check", 1)[1].split("\n### ", 1)[0]
++    (ask,) = re.findall(r"^ask\(\) \{.*?^\}$", part, re.M | re.S)
++    texts = {name: json.loads(re.search(rf"--{name} '(.+?)'", ask)[1]) for name in ("system", "messages")}
++    return [int(room) for room in re.findall(r"^ask (\d+) ", part, re.M)], texts
++
++
++def _answers(world, *found, effort="low", codes=()):
++    rooms, texts = _guide_calls()
++    for room, (stop, latency) in zip(rooms, found, strict=True):
++        extra = {"additionalModelRequestFields": {"output_config": {"effort": effort}}} if effort else {}
++        world.cloud.on("admin", "runtime").add_response("converse", {
++            "output": {"message": {"role": "assistant", "content": [{"text": "{}"}]}}, "stopReason": stop,
++            "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6}, "metrics": {"latencyMs": latency}},
++            {"modelId": PROFILE_ID, **texts, "inferenceConfig": {"maxTokens": room}, **extra})
++
++
++PROFILE_ID = "us.anthropic.synthetic-model-v1:0"
++
++
++@pytest.mark.parametrize("effort", ["low", ""])
++def test_a_try_of_a_model_makes_the_four_calls_of_the_guide(world, effort):
++    """In the shape of our client: a model that thinks spends the room for the answer on its reasoning."""
++    world.settings(bedrock_effort=effort)
 +    world.cloud.signed_in("admin")
-+    seen = Seen()
-+    world.cloud.on("admin", "runtime").add_response("converse", {
-+        "output": {"message": {"role": "assistant", "content": [{"text": "OK"}]}}, "stopReason": "end_turn",
-+        "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6}, "metrics": {"latencyMs": 10}},
-+        {"modelId": name, "messages": seen, "inferenceConfig": {"maxTokens": 5}})
-+    assert world.tool("models", "--try", name, "--apply") == 0
-+    assert seen.value == [{"role": "user", "content": [{"text": "Reply with the word OK."}]}] and "answers" in world.text
++    _answers(world, *[("end_turn", 900)] * 4, effort=effort)
++    assert _guide_calls()[0] == [2100, 2300, 2500, 3024]
++    assert world.tool("models", "--try", PROFILE_ID, "--apply") == 0
++    world.cloud.all_used()
++    assert "FAILED" not in world.text and world.text.count("end_turn") == 4 and "stack host" in world.text
++
++
++@pytest.mark.parametrize(("found", "said"), [
++    ([("max_tokens", 900), *[("end_turn", 900)] * 3], "max_tokens"),       # no room for an answer
++    ([("end_turn", 900)] * 3 + [("guardrail_intervened", 900)], "guardrail_intervened"),
++    ([("end_turn", 900), ("end_turn", 1600), *[("end_turn", 900)] * 2], "1500"),            # the safety assessor would give up
++])
++def test_a_model_that_does_not_end_its_answer_in_time_has_failed(world, found, said):
++    world.cloud.signed_in("admin")
++    _answers(world, *found)
++    assert world.tool("models", "--try", PROFILE_ID, "--apply") == 1
++    world.cloud.all_used()                                                          # all four are made: the owner sees every reason at once
++    assert "FAILED" in world.text and said in world.text and "bedrock_effort" in world.text and "Next: put it" not in world.text
++
++
++def test_an_effort_that_the_model_does_not_take_is_named(world):
++    world.cloud.signed_in("admin")
++    world.cloud.on("admin", "runtime").add_client_error("converse", "ValidationException", "output_config.effort: Extra inputs are not permitted")
++    assert world.tool("models", "--try", PROFILE_ID, "--apply") == 1
++    assert "FAILED" in world.text and "bedrock_effort" in world.text and "leave it empty" in world.text
 +
 +
 +@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
@@ -41834,7 +42885,9 @@ index 0000000..021f6d9
 +    # an image of that name from the internet would get the keys
 +    assert run[run.index("--pull") + 1] == "never"
 +    assert "-v" not in run and (world.home / "solace-keys").is_dir()
-+    assert run[run.index("--tmpfs") + 1].startswith("/run/solace:mode=0700")
++    memory = [run[i + 1] for i, part in enumerate(run) if part == "--tmpfs"]
++    # the second one is for the recovery from an escrow bundle (docs/runbooks/secrets.md)
++    assert [one.split(",")[0] for one in memory] == ["/run/solace:mode=0700", "/plain:mode=0700"]
 +    assert "SOPS_AGE_KEY_FILE=/run/solace/staging.agekey" in run
 +
 +
@@ -41892,7 +42945,10 @@ index 0000000..021f6d9
 +
 +    text = ship.host_settings(settings.load(world.settings_file), OUTPUTS)
 +    values = dict(line.split("=", 1) for line in text.splitlines() if line and not line.startswith("#"))
-+    assert list(values) == [*_bringup_names(), "BACKUP_S3_URI", "BACKUP_KMS_KEY_ID", "BACKUP_RETENTION_DAYS"]
++    names = _bringup_names()
++    names.insert(names.index("BEDROCK_MODEL_ID") + 1, "BEDROCK_EFFORT")            # DEPLOY.md 0.4; empty is the default of the product
++    assert list(values) == [*names, "BACKUP_S3_URI", "BACKUP_KMS_KEY_ID", "BACKUP_RETENTION_DAYS"]
++    assert values["BEDROCK_EFFORT"] == "low"
 +    path = tmp_path / "staging.env"
 +    path.write_text(text, encoding="utf-8")
 +    assert scan_env_file.main([str(path)]) == 0
@@ -41908,13 +42964,14 @@ index 0000000..021f6d9
 +    from deploy.aws import settings, ship
 +    from deploy.env import scan_env_file
 +
-+    world.settings(bedrock_model_id="", bedrock_model_arns=[])
++    world.settings(bedrock_model_id="", bedrock_model_arns=[], bedrock_effort="")
 +    path = tmp_path / "staging.env"
 +    path.write_text(ship.host_settings(settings.load(world.settings_file), OUTPUTS), encoding="utf-8")
 +    assert "BEDROCK_MODEL_ID=\n" in path.read_text(encoding="utf-8") and scan_env_file.main([str(path)]) == 0
 +
 +
 +BLOB = "b" * 40
++ENCRYPTED = "ALERTMANAGER_SMTP_PASSWORD: ENC[AES256_GCM,data:synthetic]\n"          # SOPS leaves the names readable
 +
 +
 +@pytest.fixture
@@ -41922,7 +42979,7 @@ index 0000000..021f6d9
 +    from deploy import render_secrets
 +
 +    (world.root / "deploy/secrets").mkdir(parents=True)
-+    (world.root / "deploy/secrets/staging.sops.yaml").write_text("encrypted: yes\n", encoding="utf-8")
++    (world.root / "deploy/secrets/staging.sops.yaml").write_text(ENCRYPTED, encoding="utf-8")
 +    world.checked = []
 +
 +    def check(argv):
@@ -42049,6 +43106,16 @@ index 0000000..021f6d9
 +    assert said in ship_world.text and ship_world.cloud.profiles == []
 +
 +
++def test_a_login_of_the_alert_relay_without_its_password_is_not_shipped(ship_world):
++    """The first start would fail on the host, after the build: Alertmanager does not start without it."""
++    (ship_world.root / "deploy/secrets/staging.sops.yaml").write_text("OTHER: ENC[x]\n", encoding="utf-8")
++    assert ship_world.tool("ship", "--rev", REV) == 3
++    assert "ALERTMANAGER_SMTP_PASSWORD" in ship_world.text and "alert_relay_user" in ship_world.text and "Nothing was sent" in ship_world.text
++    assert ship_world.cloud.profiles == []
++    ship_world.settings(alert_relay_user="")
++    assert ship_world.tool("ship", "--rev", REV) == 0
++
++
 +@pytest.mark.parametrize("rev", ["main", REV[:7], f"{REV};id"])
 +def test_ship_takes_a_full_commit_id_only(ship_world, rev):
 +    assert ship_world.tool("ship", "--rev", rev, "--apply") == 3
@@ -42129,6 +43196,362 @@ index 0000000..021f6d9
 +def test_no_name_or_text_for_aws_has_an_em_dash(world):
 +    for path in (REPO / "deploy" / "aws").glob("*.py"):
 +        assert path.read_text(encoding="utf-8").isascii(), path.name
+diff --git a/tests/scripts/test_aws_walk.py b/tests/scripts/test_aws_walk.py
+new file mode 100644
+index 0000000..fcc6994
+--- /dev/null
++++ b/tests/scripts/test_aws_walk.py
+@@ -0,0 +1,350 @@
++"""WS-03.F10: the owner's way through the order of DEPLOY.md, with the real tool and stubbed clients.
++
++First with the settings file as `init` makes it, then with a filled one: every command of the 15 steps in its order, each without its
++flag and then with it. Nothing reaches AWS. The stubs and the synthetic settings are those of test_aws_setup.py.
++"""
++from __future__ import annotations
++
++import importlib.util
++import json
++import re
++import sys
++from pathlib import Path
++
++import pytest
++
++_spec = importlib.util.spec_from_file_location("aws_preflight_world", Path(__file__).with_name("test_aws_preflight.py"))
++checks = importlib.util.module_from_spec(_spec)
++sys.modules["aws_preflight_world"] = checks
++_spec.loader.exec_module(checks)
++setup = checks.setup
++
++CHANGE_SET, REV, WHEN, WATCH, HOST, INSTANCE = setup.CHANGE_SET, setup.REV, setup.WHEN, setup.WATCH, "solace-staging", setup.INSTANCE
++COMMANDS = {     # of the whole tool, as somebody would try them in any order
++    "stack grant", "stack mail", "stack host", "stack watch", "replace-host", "check-grant", "models", "models --try x", "smtp-credentials",
++    f"ship --rev {REV}", "session", "status", "secrets-shell", *(f"preflight --for {s}" for s in ("grant", "mail", "host", "gate", "ship", "start", "pilot")),
++    *(f"{c} --plan" for c in ("stack grant", "stack mail", "stack host", "stack watch", "replace-host")), "smtp-credentials --apply"}
++
++
++class Walk:
++    """Types commands and keeps what the screen shows."""
++
++    def __init__(self, world) -> None:
++        self.world, self.shown = world, []
++
++    def type(self, command: str, code: int = 0) -> str:
++        ended = self.world.tool(*command.split())
++        self.shown.append((command, self.world.text))
++        assert ended == code, f"{command}: {self.world.text}"
++        self.world.cloud.all_used()
++        return self.world.text
++
++
++def _filled_world(tmp_path, monkeypatch):
++    from deploy import render_secrets
++    from scripts.test import release_gate
++
++    world = setup.World(tmp_path)
++    (world.root / "deploy/secrets").mkdir(parents=True)
++    (world.root / "deploy/secrets/escrow-recipients.txt").write_text("\n".join(checks.AGE) + "\n", encoding="utf-8")
++    monkeypatch.setattr(render_secrets, "main", lambda argv: 0)              # the real check has its own tests, and the file here is a stand-in
++    monkeypatch.setattr(release_gate, "_preflight", lambda *_: (INSTANCE, setup.BUCKET))
++
++    def archive(argv, _options):
++        Path(argv[argv.index("-o") + 1]).write_bytes(b"zip of the commit")
++        return setup.done()
++
++    world.answers += [(lambda argv: argv[1:] == ["--version"], setup.done(out=b"aws-cli/2.31.0 Python/3.13 Windows/11")),
++                      (lambda argv: "cat-file" in argv, setup.done(out=b"commit\n")),
++                      (lambda argv: "rev-parse" in argv or "hash-object" in argv, setup.done(out=b"b" * 40 + b"\n")),
++                      (lambda argv: "archive" in argv, archive)]
++    names = ("", "api.", "auth.", "grafana.", "jaeger.")
++    world.names = {f"{part}app.example.com": ["192.0.2.10"] for part in names}
++    return world
++
++
++def _stack(world, who, name, key, changes, *, live=None, outputs=()):
++    """The answers of AWS for ``--plan`` and then ``--execute`` of one stack."""
++    cfn = world.cloud.on(who, "cfn")
++    done = setup._stack_answer("CREATE_COMPLETE" if live is None else "UPDATE_COMPLETE", name)
++    done["Stacks"][0].update(Outputs=[{"OutputKey": k, "OutputValue": v} for k, v in outputs], LastUpdatedTime=WHEN)
++
++    def plan():
++        world.cloud.signed_in(who)
++        if live:
++            live()
++        else:
++            setup.expect_no_stack(world, who, name)
++        if key == "grant":
++            setup.expect_grant_checks(world)
++        setup.expect_change_set(world, who, name, changes, kind="UPDATE" if live else "CREATE")
++
++    def run(before_the_start=lambda: None):
++        world.cloud.signed_in(who)
++        if live:
++            live()
++        else:
++            setup.expect_no_stack(world, who, name, listed=True)
++        if key == "grant":
++            world.cloud.on("admin", "iam").add_response("list_roles", {"Roles": [], "IsTruncated": False})
++        setup.expect_change_set(world, who, name, changes, created=False)
++        before_the_start()
++        cfn.add_response("execute_change_set", {})
++        cfn.add_response("describe_stacks", done)
++    return plan, run
++
++
++def _status(world, *, watch="OK", made=True):
++    world.cloud.signed_in("deployer")
++    setup.expect_host(world)
++    checks._online(world)
++    checks._subscriptions(world, checks.CONFIRMED)
++    checks._watch(world, *([checks.WATCH_CONFIRMED] if made else []))
++    checks._alarms(world, *checks.HOST_OK, *(checks._watchers(watch) if made else []))
++
++
++def _session(world):
++    world.cloud.signed_in("deployer")
++    setup.expect_host(world)
++    world.cloud.on("deployer", "ssm").add_client_error("get_document", "InvalidDocument", "none")
++
++
++def _mail_service(world):
++    ses = world.cloud.on("deployer", "ses")
++    ses.add_response("get_email_identity", {"IdentityType": "DOMAIN", "VerifiedForSendingStatus": True, "DkimAttributes": {
++        "SigningEnabled": True, "Status": "SUCCESS"}})
++    ses.add_response("get_account", {"ProductionAccessEnabled": True, "SendingEnabled": True})
++
++
++def walk(world) -> Walk:
++    """Steps 2 to 15. Between them the owner reads mails, types on the host, and waits."""
++    owner = Walk(world)
++    change = setup.change
++    # step 2
++    owner.type("init")
++    world.settings(deployer_profile="medcodex-local", bedrock_model_id="", bedrock_model_arns=[], bedrock_effort="")
++    # step 3
++    plan, run = _stack(world, "admin", "solace-grant", "grant", [change(n, "Add", kind="AWS::IAM::ManagedPolicy") for n in (
++        "Boundary", "RolesPolicy", "DeployerPolicy", "HostPolicy")])
++    owner.type("stack grant")
++    plan()
++    owner.type("stack grant --plan")
++    run()
++    owner.type(f"stack grant --execute {CHANGE_SET}")
++    world.cloud.signed_in("deployer")
++    setup.expect_simulation(world)
++    owner.type("check-grant")
++    # step 4
++    plan, run = _stack(world, "admin", "solace-mail", "mail", [change("MailIdentity", "Add", kind="AWS::SES::EmailIdentity"),
++                                                               change("MailSender", "Add", kind="AWS::IAM::User")],
++                       outputs=[*((f"DkimRecord{n}", f"example{n}._domainkey.app.example.com CNAME example{n}.dkim.amazonses.com") for n in (1, 2, 3)),
++                                ("MailSenderUser", "solace-staging-mail-sender"), ("SmtpHost", "email-smtp.us-east-1.amazonaws.com")])
++    owner.type("stack mail")
++    plan()
++    owner.type("stack mail --plan")
++    run()
++    owner.type(f"stack mail --execute {CHANGE_SET}")
++    # step 5
++    model = setup.PROFILE_ID
++    world.cloud.signed_in("deployer")
++    setup._expect_models(world)
++    owner.type("models")
++    world.cloud.signed_in("deployer")
++    setup._expect_foundation_models(world).add_response("get_inference_profile", setup._profile(model))
++    owner.type(f"models --profile-id {model}")
++    arns = [setup._profile(model)["inferenceProfileArn"], *(row["modelArn"] for row in setup._profile(model)["models"])]
++    world.settings(deployer_profile="medcodex-local", bedrock_model_id=model, bedrock_model_arns=arns, bedrock_effort="")
++    owner.type(f"models --try {model}")
++    world.cloud.signed_in("admin")
++    setup._answers(world, ("end_turn", 900), ("end_turn", 2100), ("end_turn", 2600), ("end_turn", 2900), effort="")
++    owner.type(f"models --try {model} --apply", 1)              # it thinks too long for the safety assessor
++    world.settings(deployer_profile="medcodex-local", bedrock_model_id=model, bedrock_model_arns=arns)
++    world.cloud.signed_in("admin")
++    setup._answers(world, ("end_turn", 600), ("end_turn", 900), ("end_turn", 1100), ("end_turn", 1300))
++    owner.type(f"models --try {model} --apply")
++    # step 6
++    plan, run = _stack(world, "deployer", HOST, "host", [change("Instance", "Add", kind="AWS::EC2::Instance"), change("DataVolume", "Add", kind="AWS::EC2::Volume")],
++                       outputs=setup.OUTPUTS.items())
++    owner.type("stack host")
++    plan()
++    owner.type("stack host --plan")
++    run()
++    owner.type(f"stack host --execute {CHANGE_SET}")
++    _status(world, made=False)
++    owner.type("status", 1)                                     # the host is well, and the watcher comes next
++    # step 7
++    plan, run = _stack(world, "admin", WATCH, "watch", [change("AlertPathAlarm", "Add", kind="AWS::CloudWatch::Alarm"), change("MonthlyBudget", "Add", kind="AWS::Budgets::Budget")],
++                       outputs=[("WatchTopicArn", checks.WATCH_TOPIC), ("BudgetName", f"{WATCH}-monthly")])
++    owner.type("stack watch")
++    plan()
++    owner.type("stack watch --plan")
++    run()
++    owner.type(f"stack watch --execute {CHANGE_SET}")
++    # step 8
++    _status(world, watch="ALARM")
++    owner.type("preflight --for gate")
++    # step 9
++    owner.type("secrets-shell")
++    (world.root / "deploy/secrets/staging.sops.yaml").write_text(setup.ENCRYPTED, encoding="utf-8")
++    (world.home / "solace-keys/staging.agekey").write_text("synthetic\n", encoding="utf-8")
++    owner.type("smtp-credentials")
++    world.cloud.signed_in("admin")
++    setup._expect_keys(world)
++    setup._expect_new_key(world)
++    owner.type("smtp-credentials --apply")
++    # step 10
++    world.cloud.signed_in("deployer")
++    setup.expect_host(world)
++    checks._online(world)
++    owner.type("preflight --for ship")
++    owner.type(f"ship --rev {REV}")
++    setup._expect_shipping(world, output="The code is in /opt/solace.")
++    owner.type(f"ship --rev {REV} --apply")
++    # step 11
++    _session(world)
++    checks._online(world)
++    checks._subscriptions(world, checks.CONFIRMED)
++    checks._watch(world, checks.WATCH_CONFIRMED)
++    _mail_service(world)
++    owner.type("preflight --for start")
++    _session(world)
++    owner.type("session")
++    # step 12
++    _status(world)
++    owner.type("status")
++    # step 13
++    replaced = [change("Instance", replacement="True", kind="AWS::EC2::Instance"),
++                change("DataVolume", replacement="Conditional", because=setup.ZONE_ONLY, kind="AWS::EC2::Volume")]
++    plan, run = _stack(world, "deployer", HOST, "replace-host", replaced, live=lambda: setup.expect_host(world), outputs=setup.OUTPUTS.items())
++    owner.type("replace-host")
++    plan()
++    owner.type("replace-host --plan")
++
++    def stopped():
++        setup.expect_instance(world, "stopped")
++        setup._expect_volume(world, setup._volume("in-use", INSTANCE))
++        ec2 = world.cloud.on("deployer", "ec2")
++        ec2.add_response("detach_volume", {"State": "detaching"})
++        ec2.add_response("describe_volumes", setup._volume("available"))
++    run(stopped)
++    owner.type(f"replace-host --execute {CHANGE_SET}")
++    # step 15, with the result of the gate for the commit that goes live
++    summary = world.home / "solace-release" / REV / "command" / "summary.json"
++    summary.parent.mkdir(parents=True)
++    summary.write_text(json.dumps(checks._summary()), encoding="utf-8")
++    world.cloud.signed_in("deployer")
++    setup.expect_host(world)
++    checks._alarms(world, *checks.HOST_OK, *checks._watchers("OK"))
++    checks._subscriptions(world, checks.CONFIRMED)
++    checks._watch(world, checks.WATCH_CONFIRMED)
++    _mail_service(world)
++    setup._expect_models(world)
++    owner.type("preflight --for pilot", 1)                      # what only people can say stays open
++    return owner
++
++
++@pytest.fixture
++def filled(tmp_path, monkeypatch):
++    return _filled_world(tmp_path, monkeypatch)
++
++
++def test_with_the_file_that_init_makes_every_command_says_what_is_missing(tmp_path):
++    world = setup.World(tmp_path)
++
++    def no_profile(who, profile):
++        from deploy.aws import calls
++
++        assert (who, profile) == ("deployer", "medcodex-local")               # the one profile whose name the file has
++        raise calls.AwsError("ProfileNotFound", "", "the sign-in", who, profile)
++
++    world.cloud.connect = no_profile
++    assert world.tool("init") == 0
++    for command in sorted(COMMANDS):
++        code = world.tool(*command.split())
++        assert code in (1, 3) or command == "secrets-shell", command          # `secrets-shell` needs only the environment, which is filled in
++        assert "Traceback" not in world.text and "unexpected" not in world.text, command
++        assert command == "secrets-shell" or re.search(r"line \d+:? \w+", world.text) or re.search(r"Make it first|aws configure", world.text), f"{command}: {world.text}"
++
++
++def test_the_owner_gets_through_the_order_and_every_next_command_was_shown_before(filled):
++    owner = walk(filled)
++    assert len(owner.shown) > 33
++    order = (setup.REPO / setup.AWS / "DEPLOY.md").read_text(encoding="utf-8").split("\n## ", 2)[1]
++    known = " ".join(re.findall(r"`([^`]+)`", "\n".join(line for line in order.splitlines() if line.startswith("|"))))
++
++    def plain(text):
++        return re.sub(r"<commit>|COMMIT\b", REV, re.sub(r"<id>|\bID\b", setup.PROFILE_ID, text))
++    guessed, before = [], known
++    for command, text in owner.shown:
++        if not re.search(rf"(?<![\w-]){re.escape(command)}(?![\w-])", plain(before)):
++            guessed.append(command)
++        before += "\n" + text
++    assert guessed == []
++
++
++def test_no_screen_of_the_way_shows_a_secret_or_a_mailbox(filled):
++    screens = "\n".join(text for _, text in walk(filled).shown)
++    assert "STOP" not in screens and "Traceback" not in screens and screens.isascii()
++    assert not [mail for mail in setup.MAILBOXES if mail in screens]
++    setup._nothing_leaked(filled)
++    # each step that uses the admin profile says so
++    assert screens.count("This step uses your admin profile") >= 9
++
++
++def test_no_screen_is_too_long_to_read_at_once(filled):
++    """The rows of a plan and the outputs of a stack aside: a person reads the end of it and types the next command."""
++    long = {command: len(text.splitlines()) for command, text in walk(filled).shown if len(text.splitlines()) > 30}
++    assert long == {}
++
++
++# --------------------------------------------------------------------------- what the walk stumbled over
++
++
++def test_one_missing_profile_is_explained_once(tmp_path):
++    """The first preflight of a new computer: ten points wait for the same sign-in, and the reason fills the screen."""
++    world = setup.World(tmp_path)
++
++    def no_profile(who, profile):
++        from deploy.aws import calls
++
++        raise calls.AwsError("ProfileNotFound", "", "the sign-in", who, profile)
++
++    world.cloud.connect = no_profile
++    assert world.tool("init") == 0
++    assert world.tool("preflight") == 1
++    assert world.text.count("aws configure sso --profile") == 1
++    assert world.text.count('for the same reason as "deployer sign in" above') > 5
++    assert not [line for line in world.text.splitlines() if "only people can say it" in line and "same reason" in line]
++
++
++def test_the_way_from_the_encrypted_file_to_a_commit_is_shown(filled):
++    """The creation rule and the list of the custodians belong to the file: without them the next change of a secret fails."""
++    shown = dict(walk(filled).shown)
++    for command in ("secrets-shell", "smtp-credentials --apply"):
++        text = shown[command]
++        steps = [text.index(part) for part in ("git add deploy/secrets", 'git commit -m "Secrets of staging"', "git log -1", "preflight --for ship")]
++        assert steps == sorted(steps), command
++
++
++def test_a_new_host_is_sent_the_commit_that_the_old_one_had(filled):
++    shown = dict(walk(filled).shown)
++    assert f"ship --rev {REV} --apply" in shown[f"replace-host --execute {CHANGE_SET}"]
++
++
++def test_the_session_shows_the_three_commands_for_a_start(filled):
++    text = dict(walk(filled).shown)["session"]
++    steps = [text.index(part) for part in ("sudo -i", "bash /opt/solace/deploy/host/solace-host.sh unlock", "first-start", "check")]
++    assert steps == sorted(steps)
++
++
++def test_the_commands_for_the_host_name_what_they_need_there(filled):
++    """Without the exports of 6.5 compose knows neither the settings nor the backup."""
++    assert "DEPLOY.md, section 6.5" in dict(walk(filled).shown)["replace-host --plan"]
++
++
++def test_a_model_that_is_too_slow_with_low_already_is_not_told_to_use_low(filled):
++    filled.settings(bedrock_effort="low")
++    filled.cloud.signed_in("admin")
++    setup._answers(filled, *[("end_turn", 20000)] * 4)
++    assert filled.tool("models", "--try", setup.PROFILE_ID, "--apply") == 1
++    assert "Write low" not in filled.text and "bedrock_effort is low already" in filled.text
 diff --git a/tests/solace_events/test_mvp_268_poller_backoff.py b/tests/solace_events/test_mvp_268_poller_backoff.py
 index e618991..b717e5a 100644
 --- a/tests/solace_events/test_mvp_268_poller_backoff.py

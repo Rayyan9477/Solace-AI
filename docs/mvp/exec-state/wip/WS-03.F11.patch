@@ -1,0 +1,1269 @@
+diff --git a/deploy/host/solace-host.sh b/deploy/host/solace-host.sh
+index 1859168..21827ca 100644
+--- a/deploy/host/solace-host.sh
++++ b/deploy/host/solace-host.sh
+@@ -172,6 +172,12 @@ Find the reason in the messages above. When the services work, repeat this comma
+     fi
+ }
+ 
++make_reserve() { # room to act on a full disk: docs/runbooks/alerting.md, "After a full disk", deletes it first
++    [ ! -s /var/lib/docker/solace-reserve ] && [ "$(free_kb /var/lib/docker)" -gt 10485760 ] || return 0
++    fallocate -l 2G /var/lib/docker/solace-reserve ||
++        { rm -f /var/lib/docker/solace-reserve; say "the reserve of the data volume could not be made (docs/runbooks/alerting.md, HostDiskUsage)"; }
++}
++
+ refuse_a_running_stack() {
+     local running heartbeat="Its heartbeat is installed. "
+     # not the others: after a reboot some of them run already
+@@ -205,6 +211,7 @@ first_start() { # [--events-decided]
+     [ -s "/run/secrets/$NAME/key-ids.json" ] && [ -s "/run/secrets/$NAME/server.key" ] || die "the secrets are not rendered: run unlock first"
+     [ "$(setting ENVIRONMENT)" = "$NAME" ] || die "ENVIRONMENT in /etc/solace/$NAME.env is not $NAME"
+     refuse_a_running_stack
++    make_reserve
+     target=$(setting BACKUP_TARGET_DIR)
+     if [ "$target" = /mnt/solace-backup/postgres ]; then
+         install -d -m 0700 /mnt/solace-backup/postgres || die "the directory of the backups cannot be made"
+@@ -272,6 +279,7 @@ check() {
+     point "the timer of the audit check runs" systemctl is-active --quiet solace-audit-verify.timer
+     point "the timer of the heartbeat runs (first-start installs it, also when the stack runs)" systemctl is-active --quiet solace-heartbeat.timer
+     point "the alerts, the mail relays and the edge work" python3 deploy/host/heartbeat.py --dry-run
++    point "the reserve for a full disk is there (docs/runbooks/alerting.md, After a full disk)" test -s /var/lib/docker/solace-reserve
+     point "no age key is on this host (/run/solace-age)" test ! -e /run/solace-age
+     echo "It cannot see the alarms: those of solace-staging-watch must say OK, with their mails switched on (DEPLOY.md 3.1 and 4)."
+     [ -z "$BAD" ]
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index bcf66de..04ca91e 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -207,7 +207,11 @@ services:
+   # reaches Loki reads every line, user ids included, and can stop it with one request.
+   loki:
+     image: grafana/loki:3.1.1@sha256:e689cc634841c937de4d7ea6157f17e29cf257d6a320f1c293ab18d46cfea986
++    # it starts Loki, and deletes the oldest lines early when the volume would become too large (WS-03.F11)
++    entrypoint: ["/bin/sh", "/etc/loki/keep-size.sh"]
+     command: ["-config.file=/etc/loki/loki-config.yml"]
++    environment:
++      LOKI_KEEP_MB: "6000"
+     user: "10001:10001"
+     <<: *hardening
+     read_only: true
+@@ -219,6 +223,7 @@ services:
+           pids: 256
+     volumes:
+       - ./infrastructure/grafana/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
++      - ./infrastructure/grafana/loki/keep-size.sh:/etc/loki/keep-size.sh:ro
+       # "fake" is the name of the only tenant when there is no login
+       - ./infrastructure/grafana/loki/rules:/etc/loki/rules/fake:ro
+       - loki_data:/loki
+@@ -324,7 +329,7 @@ volumes:
+   alertmanager_data:
+   # the socket of docker-socket-proxy for autoheal
+   docker_proxy_sock:
+-  # 31 days of logs, and how far alloy has read
++  # 31 days of logs, fewer when they are more than LOKI_KEEP_MB, and how far alloy has read
+   loki_data:
+   alloy_data:
+   # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)
+diff --git a/docker-compose.yml b/docker-compose.yml
+index b469448..926d340 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -314,6 +314,9 @@ services:
+     environment:
+       ZOOKEEPER_CLIENT_PORT: 2181
+       ZOOKEEPER_TICK_TIME: 2000
++      # WS-03.F11: it deletes no old snapshot and no old log unless told: once a day, all but the last three
++      ZOOKEEPER_AUTOPURGE_PURGE_INTERVAL: 24
++      ZOOKEEPER_AUTOPURGE_SNAP_RETAIN_COUNT: 3
+       # MVP-045: an explicit heap inside the strict 512m limit (the image default is larger).
+       KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+     ports:
+@@ -438,6 +441,9 @@ services:
+     command:
+       - '--config.file=/etc/prometheus/prometheus.yml'
+       - '--storage.tsdb.path=/prometheus'
++      # WS-03.F11: it is on the disk of the database, and is blind when that is full. With a size alone the 15 days are gone
++      - '--storage.tsdb.retention.time=15d'
++      - '--storage.tsdb.retention.size=4GB'
+       - '--web.enable-lifecycle'
+     ports:
+       - "127.0.0.1:9090:9090"
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 82a58ae..3b518da 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -426,7 +426,7 @@ the logs.
+ ### 4.2 Logs: Loki on the same host
+ 
+ With `docker-compose.observability.yml`, Alloy sends the logs of the services
+-to Loki, which keeps them 31 days and alerts on some log lines
++to Loki, which keeps them 31 days, fewer when they need more than 6 GB, and alerts on some log lines
+ ([alerting](runbooks/alerting.md#finding-logs)). Loki runs on the same host as
+ the services: when the host is lost, the logs are lost with it. Whoever
+ reaches Loki reads every line, user ids included.
+@@ -456,6 +456,17 @@ For a small pilot there is room enough. **To do before the service grows beyond
+ pilot:** an exporter with an alert on the memory, and a limit for each person. Until
+ then look once a month: `docker stats --no-stream`, the line of redis.
+ 
++### 4.6 Everything of the host is on one disk
++
++Postgres, Kafka, Loki, Prometheus, the images and the logs of the containers
++share the data volume. Every store beside Postgres has a cap, and the caps
++fit the volume, but Postgres and its WAL have none. When the disk is full, no
++crisis is stored, Prometheus is blind although it runs, and Docker does not
++start again by itself what ended. CloudWatch mails at 80, 90 and 95 percent,
++and [After a full disk](runbooks/alerting.md#after-a-full-disk) has the way
++back. More than 6 GB of log lines within one day pass the cap of Loki, which
++keeps 24 hours at least.
++
+ ---
+ 
+ ## 5. Test coverage gaps
+diff --git a/docs/mvp/exec-state/reports/WS-03.F11-report.md b/docs/mvp/exec-state/reports/WS-03.F11-report.md
+new file mode 100644
+index 0000000..d1f1cab
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.F11-report.md
+@@ -0,0 +1,22 @@
++# WS-03.F11: a full disk on the one host
++
++## What was wrong, and what is there now
++
++| Ruling | Now |
++|---|---|
++| 1 Prevent | Prometheus 15 days and 4 GB; Loki 31 days and 6 GB (`keep-size.sh`); a cap on 9 of 12 Kafka topics (128 MB a partition); ZooKeeper deletes old snapshots; the host's Docker caps build cache (8 GB) and container logs; the upgrade removes images older than the release before. `tests/deploy/test_ws03_f11_full_disk.py` adds all caps from the files: 44 GB, plus 20 GB of room for Postgres = 64 GB of the 80 GB below the first alarm. `DataVolumeSizeGb` takes no less than 100 now |
++| 2 Room to act | `solace-host.sh first-start` makes `/var/lib/docker/solace-reserve` (2 GB, only with 10 GB free, never stops a start); `check` says when it is gone; the runbook deletes it first and makes it again |
++| 3 Tell | The data volume has alarms at 80, 90 and 95 percent, all three `breaching` without data. The runbook says that `RESOLVED` and an empty answer are worth nothing on a full disk |
++| 4 Way back | `docs/runbooks/alerting.md`, "After a full disk": one block, run by a test on a volume of 16 MB that is filled on purpose. "Does it really run" replaces `docker compose ps` in 9 checks of the runbook and in the gate of `deploy.md`, "Stop the services in order" |
++| 5 deploy/host | Only the reserve. The rest is a hand-off |
++
++## Files
++
++- `docker-compose.yml`, `docker-compose.observability.yml`, `infrastructure/grafana/loki/keep-size.sh` (new)
++- `src/solace_events/config.py`, `src/solace_events/topics.py`
++- `infrastructure/aws-staging/solace-staging.yaml`, `deploy/host/solace-host.sh`
++- `docs/runbooks/alerting.md`, `docs/runbooks/deploy.md`, `docs/runbooks/backup-restore.md`, `docs/KNOWN-LIMITATIONS.md`
++- New tests: `tests/deploy/test_ws03_f11_full_disk.py`, `tests/deploy/test_ws03_f11_loki_size.py`, `tests/solace_events/test_ws03_f11_topic_size.py`, `tests/realinfra/event-plane/test_ws03_f11_topic_size_kafka.py`
++- Changed tests: `tests/deploy/test_host_scripts.py` (`fallocate` is a recorder and the host has a reserve; new cases), `tests/deploy/test_mvp_043_cfn_template.py` (the exact list of thresholds has the two new alarms)
++
++RESULTS_PLACEHOLDER
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index 56cff1f..8f43aec 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -65,6 +65,16 @@ docker compose exec prometheus promtool query instant http://localhost:9090 'sol
+ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence add alertname=ServiceNotReady service=analytics-service --duration=30m --author="<your name>" --comment="planned deploy"
+ ```
+ 
++### Does it really run
++
++`docker compose ps` shows what Docker wrote down last. After a full disk that can be wrong for good: it says `Up (healthy)` for a database or a broker that has ended, and `docker compose up -d` then says `Running` and starts nothing. So ask for the state itself, before you trust the list, and before you stop a service that may hold a crisis in memory:
++
++```bash
++for S in postgres redis zookeeper kafka loki; do echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $(docker compose ps -a -q "$S"))"; done
++```
++
++Each line must say `running`, and `healthy` if it has a health check. `exited healthy` means that it is dead: the second word is old. Was the disk full? Then go on with [After a full disk](#after-a-full-disk). Otherwise read its log, and start it with `docker compose restart <service>`, never with `up -d`.
++
+ ### Is it still happening
+ 
+ An alert that counts failures stays `FIRING` for 1 hour after the last failure, so that a mail outage cannot hide it. A second part of the same alert, labelled `failing="now"`, ends 5 minutes after the last failure:
+@@ -74,7 +84,7 @@ docker compose exec prometheus promtool query instant http://localhost:9090 'ALE
+ ```
+ 
+ - **An answer** names the channel or the services that failed in the last 5 minutes.
+-- **An empty answer** means no failure for 5 minutes. It does not prove a recovery: a service that is down, or that nobody uses, counts no failures. Check `ServiceNotReady` and the cause as well.
++- **An empty answer** means no failure for 5 minutes. It does not prove a recovery: a service that is down, or that nobody uses, counts no failures. Check `ServiceNotReady` and the cause as well. **On a full disk it means nothing:** Prometheus then stores no new value ([HostDiskUsage](#hostdiskusage)).
+ - In a mail, `failing = now` under `Firing` means the same. Under `Resolved` it means that the failures paused.
+ - A new failure sends another `FIRING` mail, within about 2 minutes, only if `failing="now"` had ended and Alertmanager, which looks once a minute, had mailed that. **A failure less than 7 minutes after the last one may send no mail of its own**, and neither may a failure during a mail outage. No second mail does not mean that nothing else failed: read the counter.
+ 
+@@ -83,6 +93,7 @@ To see when it failed, ask for the same expression over time: `docker compose ex
+ ## What alerting cannot see
+ 
+ - **Alerting itself.** Nothing on this host reports that Prometheus, Alertmanager or a mail relay is down. The stack `solace-staging-watch` does it from outside, through SNS and not through the relays: the host sends a heartbeat every 5 minutes, and three alarms read it ([alert path](#solace-staging-watch-alert-path), [mail relay](#solace-staging-watch-mail-relay), [edge](#solace-staging-watch-edge)). Until that stack is deployed, its mail is confirmed and its three alarms say `OK`, nobody is told. The heartbeat logs in to the relays and sends no mail, so it does not see a relay that takes the login and then drops the mail: after every deploy and at every shift change, send the test alert.
++- **Anything that begins on a full disk.** Prometheus is on the same disk as the database. When that is full it stores no value any more, but goes on running and answers `/-/healthy` and `/-/ready` with yes. A failure that begins then raises no alert, and one from before ends a few minutes later with a `RESOLVED` that is not true. So an empty answer and a `RESOLVED` are worth nothing until there is space again: work with [HostDiskUsage](#hostdiskusage).
+ - **Whether autoheal works.** Nothing reports that `autoheal` or `docker-socket-proxy` is down; then a service that hangs stays hung, and [ServiceNotReady](#servicenotready) is the only mail. `docker compose ps autoheal docker-socket-proxy` must show both `healthy`.
+ - **What no rule watches in the logs.** Only the events of the [alerts on log lines](#finding-logs) are watched, and only while the pipeline works ([LogPipelineDown](#logpipelinedown)).
+ - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
+@@ -215,7 +226,7 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ 
+ **First checks**
+ 
+-1. `docker compose ps kafka` and the Kafka log: is the broker healthy, and is its disk full?
++1. Kafka and its log: [does it really run](#does-it-really-run)? Is its disk full ([HostDiskUsage](#hostdiskusage))?
+ 2. The log of the service in the mail: look for publish errors.
+ 3. Kafka is healthy, but the log shows `TimeoutError` as the publish error, or `event_metrics_sample_failed` with `error_type=TopicNotFound`? Then the topic is probably missing, and no service creates it again until one restarts: go to [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 4. Do all services have a backlog (broker problem), or only one (that service)?
+@@ -255,7 +266,7 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
+ **First checks**
+ 
+ 1. `docker compose logs --since 10m notification-service`: is one message retried again and again?
+-2. Are Kafka and Postgres healthy?
++2. Kafka and Postgres: [does it really run](#does-it-really-run)?
+ 3. Who is waiting? The events are in Kafka, so no alert is open and there is no dead letter. This lists them with the user ids, as `PUBLISHED`:
+ 
+    ```bash
+@@ -334,10 +345,10 @@ An empty answer or `NaN` for `solace_on_call_primaries` means that user-service
+ **First checks**
+ 
+ 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="CrisisEventPublishFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
+-2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
++2. Kafka and its log: [does it really run](#does-it-really-run)? If it does, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
+ 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
+-5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
++5. The database: [does it really run](#does-it-really-run)? `docker compose ps` alone can call a dead one healthy. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
+ 6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
+    - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
+    - `safety_assessment_publish_failed` in safety-service: the event of a check could not be stored. For a check at ELEVATED it is tried again until it is stored, and nobody is missed unless `safety_assessment_publish_retry_abandoned` (the service stopped first) or `safety_assessment_publish_retry_full` follows. Such a line is no lost page: the monitoring summary for the clinicians leaves a person out. Give the user id and the time to the clinical lead by phone the same day.
+@@ -387,7 +398,7 @@ An empty answer or `NaN` for `solace_on_call_primaries` means that user-service
+ 
+ **First checks**
+ 
+-1. `docker compose ps <service>` and its log.
++1. `docker compose ps <service>` and its log. After a full disk the list can be wrong: [does it really run](#does-it-really-run)?
+ 2. If it is up, query `solace_readiness_check_ok{service="<service>"} == 0`. It names the failing check, for example Postgres, Redis or Kafka.
+ 3. Do several services fail together? Then look at the shared dependency.
+ 4. Is notification-service down? Then nobody is paged, and the crises that the other services find wait in Kafka. Find out who waits: with `crisis_lookup` while its container runs ([The event was never sent](crisis-escalation.md#the-event-was-never-sent)), else [with psql](crisis-escalation.md#when-no-notification-container-runs).
+@@ -433,7 +444,7 @@ Do the same when you give a stop more time than usual (`stop -t`). Afterwards lo
+ **First checks**
+ 
+ 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="RateLimitBackendErrors",failing="now"}`: an empty answer means no failure in the last 5 minutes.
+-2. `docker compose ps redis` and its log: memory, disk, a refused password.
++2. Redis and its log ([does it really run](#does-it-really-run)?): memory, disk, a refused password.
+ 3. If only one service is affected, check its `REDIS_URL` (by name; never print the value).
+ 4. Watch the request rate for abuse: `sum by (service) (rate(solace_http_requests_total[5m]))`.
+ 
+@@ -522,7 +533,7 @@ Do the same when you give a stop more time than usual (`stop -t`). Afterwards lo
+ 
+ ## Finding logs
+ 
+-Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to Loki, which keeps them for 31 days, also after a container is replaced. The 6-year audit trail is not in these logs: it is the table `audit_events` in Postgres. The lines of postgres, kafka, redis, caddy and the monitoring containers are **not** copied (they can hold statement text or a one-time token); read those with `docker compose logs <service>`, which loses them when the container is replaced, and keeps only the last 30 MB of each service.
++Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to Loki, which keeps them for 31 days, also after a container is replaced. When they need more than 6 GB (`LOKI_KEEP_MB`), the oldest go earlier, and the log of Loki says so (`keep-size`). The 6-year audit trail is not in these logs: it is the table `audit_events` in Postgres. The lines of postgres, kafka, redis, caddy and the monitoring containers are **not** copied (they can hold statement text or a one-time token); read those with `docker compose logs <service>`, which loses them when the container is replaced, and keeps only the last 30 MB of each service.
+ 
+ Each line has two labels, `service` and `container`. Search for an id or an event name inside the line. Ask in Grafana (Explore, data source Loki), or on the host, after [Set up](#set-up):
+ 
+@@ -577,7 +588,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+ 
+ **First checks**
+ 
+-1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
++1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out; after a full disk ask whether it [really runs](#does-it-really-run)), then `docker compose logs --tail 50 alloy loki`.
+ 2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
+ 3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable|erasure_not_confirmed|erasure_repeat_"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes, and have Loki write to its disk before each search (`/flush`, in the same section). **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
+ 4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
+@@ -818,21 +829,23 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+ **First checks**
+ 
+ 1. Find the lines: `{service="user-service"} |~ "erasure_repeat_(failed|pass_failed)"` ([Finding logs](#finding-logs)). The line holds `error_type`, and for one request its `request_id`. It names no user, on purpose. Nothing leads from it to a person, and nobody has to be phoned.
+-2. Is the database up, and Kafka? `docker compose ps postgres kafka`. The repeats go on by themselves when both are back.
++2. The database and Kafka: [does it really run](#does-it-really-run)? The repeats go on by themselves when both are back.
+ 3. The same request at every pass, while others work: the store that fails is in the log of user-service just before the line.
+ 
+ **Escalate** to the privacy owner if it lasts longer than a day: then [ErasureNotConfirmed](#erasurenotconfirmed) can follow.
+ 
+ ## HostDiskUsage
+ 
+-**Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops, and no crisis can be recorded. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
++**Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops or refuses every new row, and no crisis can be recorded. The crises that the services find then wait in their memory only. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
++
++**A `RESOLVED` mail does not mean that there is space again.** While the disk is full, a `RESOLVED` mail of any alert is worth nothing, and so is an empty answer of Prometheus: it stores no new value then, and every alert ends by itself, this one too, at 100% ([What alerting cannot see](#what-alerting-cannot-see)). This alert also ends about 5 minutes after node-exporter stopped or could no longer measure the disk ([NodeExporterDown](#nodeexporterdown)). Look at `df -h`.
+ 
+-**A `RESOLVED` mail does not mean that there is space again.** When node-exporter stops, or can no longer measure the disk, the alert ends about 5 minutes later. Look at `df -h`, and at [NodeExporterDown](#nodeexporterdown).
++On the AWS host CloudWatch watches the data volume (`/var/lib/docker`) from outside, and mails at 80, 90 and 95 percent. Each of these alarms mails once.
+ 
+ **First checks**
+ 
+-1. On the host: `df -h`. How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
+-2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees old images safely.
++1. On the host: `df -h`. **More than 98% full, or a service that cannot write? Go to [After a full disk](#after-a-full-disk) at once.** How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
++2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees images without a tag. Those of older releases have one: remove them as in the last step of [Upgrade](deploy.md#upgrade). Prometheus, Loki, Kafka, the logs of the containers and the build cache have a cap, so what grows beside them is Postgres or its WAL.
+ 3. The volume `pg_wal_spool` grows after a crash of the backup agent, and while its target is full: all WAL waits there until it is shipped. See [WalArchiveStale](#walarchivestale).
+ 4. The disk of `BACKUP_TARGET_DIR`: old backups go by themselves after `BACKUP_RETENTION_DAYS`. Make the volume larger instead of deleting files by hand.
+ 
+@@ -840,6 +853,41 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+ 
+ **Escalate** to the platform owner, at once if less than 10% is left or the root disk will be full within a day.
+ 
++### After a full disk
++
++**Tell the on-call clinical lead first:** while the disk is full no crisis is stored, and nobody is paged. **Do not stop, restart or redeploy safety-service, orchestrator-service, therapy-service or diagnosis-service:** what they could not store is in their memory only.
++
++A database or a broker that ended on the full disk does not come back when there is space again. Its restart needed the disk too, and Docker gave up. This makes room (the reserve is a file of 2 GB that is there to be deleted), stops autoheal, which could restart one of these four, and then starts what really does not run, the stores first. It leaves alone what runs:
++
++```bash
++cd /opt/solace
++rm -f /var/lib/docker/solace-reserve
++df -h /var/lib/docker
++docker compose stop autoheal
++state() { docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $(docker compose ps -a -q "$1"); }
++for S in postgres redis zookeeper kafka loki alloy user-service notification-service $(docker compose config --services); do
++  case "$S $(state "$S")" in "migrate "* | *" running "*) continue ;; esac
++  echo "$S does not run: starting it"
++  docker compose restart "$S"
++  for TRY in $(seq 60); do
++    case "$(state "$S")" in "running starting" | "exited "* | "restarting "*) sleep 5 ;; *) break ;; esac
++  done
++done
++for S in $(docker compose config --services); do echo "$S $(state "$S")"; done
++```
++
++1. Is there no reserve, and `df` still shows no space? Remove the images of older releases ([Upgrade](deploy.md#upgrade), last step), or make the volume larger, and run the block again.
++2. In the list at the end every service must say `running`, and `healthy` if it has a health check; `migrate` says `exited`. For any other one: `docker compose logs --tail 50 <service>`, repair it, and run the block again. Do not use `docker compose up -d`: it believes that the dead one runs.
++3. Did the block start one of the four services above? Then it had ended, and what it held is lost. For all four, whether they ran or not, do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures) for the time since the disk was full. Prometheus knows nothing of that time, so read the containers:
++
++   ```bash
++   docker compose logs --since <UTC time at which the disk was full> safety-service orchestrator-service therapy-service diagnosis-service | grep -E "safety_crisis_record_failed|orchestrator_crisis_event_publish_failed|therapy_crisis_event_publish_failed|diagnosis_crisis_event_publish_failed|_lost|_abandoned|retry_full"
++   ```
++
++   Docker writes these lines to the same disk, so some can be missing: no line is no proof. Ask the clinical lead to look at the crisis alerts of that time. The lines of Loki: [LogPipelineDown](#logpipelinedown).
++4. Find what filled the disk (steps 2 and 3 above), and repair that.
++5. When `df -h /var/lib/docker` shows less than 80%, make the reserve again: `fallocate -l 2G /var/lib/docker/solace-reserve`.
++
+ ## NodeExporterDown
+ 
+ **Meaning.** For 5 minutes Prometheus has not reached node-exporter, so nothing watches the disks, the age of the backups or the result of the nightly audit check. `WalArchiveStale` follows about 25 minutes after node-exporter stopped, and `BackupStale` after about 35 (earlier if the next base backup was due anyway), also when the backups are fine. Metric: `up{job="node"}`.
+@@ -903,7 +951,7 @@ On the first start of a new environment the alert can fire until the first backu
+ **First checks**
+ 
+ 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="AuditWriteFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
+-2. `docker compose ps postgres` and its log: the rows go to the table `audit_events`.
++2. Postgres and its log ([does it really run](#does-it-really-run)?): the rows go to the table `audit_events`.
+ 3. The log of the service: `audit_write_failed` has the kind of event and of error. Note the times and the number of rows for the security owner.
+ 4. `unconfigured`: search all service logs for `audit_unconfigured`, and check the last deploy.
+ 
+diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
+index dde3793..8a796d9 100644
+--- a/docs/runbooks/backup-restore.md
++++ b/docs/runbooks/backup-restore.md
+@@ -603,7 +603,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
+ | `is not shipped: the archived ... differs, or needs another key` | Look first which of the three it is. **Two databases wrote to one target:** stop one, and give the other a target of its own. **The file on the target is older than the last key rotation:** it is good, and only it fits the base backups from before the rotation. Leave it in `wal/`; the copy that `pg-backup` still holds, in the volume `pg_wal_restore` under `kept`, is not needed and the line in the log does no harm. **Its own key cannot open it** (the key that was in use when it was written): it is damaged. Move it out of `wal/` and keep it until a restore is proved; `pg-backup` then ships the good copy that it has. |
+ | `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool` or `pg_wal_restore`. Move that file away. |
+ | `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
+-| `Postgres does not answer` | Look at `docker compose ps postgres`. |
++| `Postgres does not answer` | [Does it really run](alerting.md#does-it-really-run)? After a full disk `docker compose ps` can say so wrongly. |
+ | `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
+ | `the target time is later than the last archived change` | Choose an earlier time, or none. But when your time is after an earlier restore was made, and you gave its older `--timeline`, take neither: the message then says `Only --timeline <n> holds the target time`. Take that number, or leave `--timeline` out ([which timeline](#a-second-restore-in-the-same-incident)); after more than one restore, a wrong one included, always give the number. |
+ | `timeline ... does not hold the target time` | An earlier restore left that time behind, and this timeline would give its database again. Take the number that the message names. When it names none, see [a second restore](#a-second-restore-in-the-same-incident). |
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index 2af046c..549bcf7 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -55,10 +55,11 @@ stop, and switch it on again afterwards.
+ 
+    ```bash
+    cd /opt/solace
+-   docker compose ps postgres kafka loki alloy
++   for S in postgres kafka loki alloy; do echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $(docker compose ps -a -q "$S"))"; done
+    ```
+ 
+-   Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
++   Postgres and Kafka must be `running healthy`, Loki and Alloy `running`. Do not use `docker compose ps` for this: after a full disk it
++   can call a dead database healthy ([alerting](alerting.md#does-it-really-run)). `exited healthy` is dead. With anything else go no further: repair that first
+    ([alerting](alerting.md#crisiseventpublishfailures), step 5). **Unless the repair needs this stop** (a rollback, a restore, a
+    corrected release, secret or setting): then leave out this step, do steps 2 and 3 all the same, and then
+    [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures), because a service that cannot store or send holds
+@@ -193,6 +194,21 @@ read by compose only. While the services are recreated nobody is paged, so tell
+    test ! -e /opt/solace.old && mv /opt/solace /opt/solace.old && mv /opt/solace.failed /opt/solace
+    ```
+ 
++4. When every service is `healthy` and you do not go back any more, remove the images of all releases but this one and the one before.
++   Nothing else removes them, and they are on the disk of the database:
++
++   ```bash
++   cd /opt/solace
++   ( NEW="<NEW_TAG>"; BEFORE="<PREVIOUS_TAG>"; : "${NEW:?}" "${BEFORE:?}"
++     docker image ls --format '{{.Repository}}:{{.Tag}}' 'solace/*' \
++       | grep -v -e '^solace/sops-tools:' -e ":$NEW\$" -e ":$BEFORE\$" -e '<none>' \
++       | while read -r IMAGE; do docker rmi "$IMAGE" </dev/null; done
++     docker image prune -f )
++   ```
++
++   `<PREVIOUS_TAG>` is the one that you wrote down in step 1: a rollback needs its images. The disk was full, or an alarm came? Then
++   do this at once, also before an upgrade: the tag that runs now is then the new one.
++
+ Set the same `SOLACE_IMAGE_TAG` in every later shell, also after a reboot: without it compose takes the tag `dev`. A start with
+ `--no-build` then runs whatever was once built under that name, often the first release, and nothing says so. `docker compose images`
+ shows the tag, also of containers that have stopped.
+diff --git a/infrastructure/aws-staging/solace-staging.yaml b/infrastructure/aws-staging/solace-staging.yaml
+index 7bc39ba..e118158 100644
+--- a/infrastructure/aws-staging/solace-staging.yaml
++++ b/infrastructure/aws-staging/solace-staging.yaml
+@@ -57,11 +57,11 @@ Parameters:
+   DataVolumeSizeGb:
+     Type: Number
+     Default: 100
+-    MinValue: 50
++    MinValue: 100
+     MaxValue: 1000
+     Description: >
+       Size in GB of the data volume, mounted at /var/lib/docker (database, images, build cache).
+-      It can grow later, never shrink.
++      It can grow later, never shrink. The caps of all stores need 100 (tests/deploy/test_ws03_f11_full_disk.py).
+ 
+   LatestAmiId:
+     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+@@ -520,6 +520,15 @@ Resources:
+             install -m 0755 "$DL/uv-x86_64-unknown-linux-gnu/uv" /usr/local/bin/uv
+             rm -rf "$DL"
+ 
++            # The build cache and the container logs are on the disk of the database: without a cap they fill it.
++            mkdir -p /etc/docker
++            cat >/etc/docker/daemon.json <<'JSON'
++            {
++              "builder": {"gc": {"enabled": true, "policy": [{"keepStorage": "8GB", "all": true}]}},
++              "log-driver": "json-file",
++              "log-opts": {"max-size": "10m", "max-file": "3"}
++            }
++            JSON
+             systemctl enable --now docker
+             usermod -aG docker ec2-user || true
+             docker --version
+@@ -815,7 +824,7 @@ Resources:
+     Properties:
+       AlarmDescription: >
+         Data volume of the host (database, images) above 80 percent, or no measurement at all. A full
+-        volume stops the database.
++        volume stops the database. Steps in docs/runbooks/alerting.md, HostDiskUsage.
+       Namespace: SolaceStaging
+       MetricName: disk_used_percent
+       Dimensions:
+@@ -829,6 +838,46 @@ Resources:
+       TreatMissingData: breaching
+       AlarmActions: [!Ref AlarmTopic]
+ 
++  # An alarm mails only when it changes its state, so the one above mails once on the way to a full disk. These mail again.
++  # They need nothing of the stack: Prometheus is on that disk, and is blind when it is full.
++  DataDiskHighAlarm:
++    Type: AWS::CloudWatch::Alarm
++    Properties:
++      AlarmDescription: >
++        Data volume of the host above 90 percent, or no measurement at all. Free space now, before the
++        database stops. Steps in docs/runbooks/alerting.md, HostDiskUsage.
++      Namespace: SolaceStaging
++      MetricName: disk_used_percent
++      Dimensions:
++        - { Name: InstanceId, Value: !Ref Instance }
++        - { Name: path, Value: /var/lib/docker }
++      Statistic: Average
++      Period: 300
++      EvaluationPeriods: 2
++      Threshold: 90
++      ComparisonOperator: GreaterThanThreshold
++      TreatMissingData: breaching
++      AlarmActions: [!Ref AlarmTopic]
++
++  DataDiskFullAlarm:
++    Type: AWS::CloudWatch::Alarm
++    Properties:
++      AlarmDescription: >
++        Data volume of the host above 95 percent, or no measurement at all. When it is full, no crisis is
++        stored, and the alerts of the stack are blind. Steps in docs/runbooks/alerting.md, After a full disk.
++      Namespace: SolaceStaging
++      MetricName: disk_used_percent
++      Dimensions:
++        - { Name: InstanceId, Value: !Ref Instance }
++        - { Name: path, Value: /var/lib/docker }
++      Statistic: Maximum
++      Period: 300
++      EvaluationPeriods: 1
++      Threshold: 95
++      ComparisonOperator: GreaterThanThreshold
++      TreatMissingData: breaching
++      AlarmActions: [!Ref AlarmTopic]
++
+ Outputs:
+   InstanceId:
+     Description: EC2 instance id of the staging host.
+diff --git a/infrastructure/grafana/loki/keep-size.sh b/infrastructure/grafana/loki/keep-size.sh
+new file mode 100644
+index 0000000..e6c15cc
+--- /dev/null
++++ b/infrastructure/grafana/loki/keep-size.sh
+@@ -0,0 +1,38 @@
++#!/bin/sh
++# Starts Loki, and keeps its volume below LOKI_KEEP_MB (WS-03.F11; docker-compose.observability.yml, service loki).
++#
++# Loki deletes lines by their age only (retention_period of loki-config.yml, 31 days). Its volume is on the disk of the
++# database, and a full disk stops Postgres, so a loud month must not fill it. Every 10 minutes this looks at the files, and
++# writes the number of days that fits into a file that Loki reads again by itself. The oldest lines go then. A new line is
++# never refused: an alert may need it. Loki keeps at least 24 hours, and deletes a file two hours after it was due.
++# tests/deploy/test_ws03_f11_loki_size.py
++set -u
++
++DATA=${LOKI_DATA:-/loki}
++LIMITS=${LOKI_LIMITS:-/tmp/limits.yml}
++MOST=31     # the retention_period of loki-config.yml, in days
++: "${LOKI_KEEP_MB:?}"
++
++# How many whole days fit. A file of lines was last written at the end of its lines. Everything else (what Loki has not
++# handed over yet, its positions) counts too, but does not go by age. In blocks, because many files are smaller than one.
++days() {
++  find "$DATA" -type f -exec stat -c '%Y %b %n' {} + 2>/dev/null |
++    awk -v now="$(date +%s)" -v keep="$LOKI_KEEP_MB" -v most="$MOST" '
++      $3 ~ /\/chunks\// { day = int((now - $1) / 86400); size[day < 0 ? 0 : day >= most ? most - 1 : day] += $2; next }
++      { used += $2 }
++      END { for (day = 0; day < most; day++) { used += size[day]; if (used > keep * 2048) break }
++            print day < 1 ? 1 : day }'
++}
++
++limits() {
++  fit=$(days)
++  case $fit in '' | *[!0-9]*) return ;; esac      # nobody knows: Loki goes on with what it has
++  printf 'overrides:\n  fake:\n    retention_period: %dh\n' "$((fit * 24))" >"$LIMITS.new" && mv "$LIMITS.new" "$LIMITS"
++  [ "$fit" = "$said" ] || echo "keep-size: of the 31 days, $fit days fit into $LOKI_KEEP_MB MB, and Loki keeps these"
++  said=$fit
++}
++
++said=$MOST
++limits
++while sleep "${LOKI_LOOK_EVERY:-600}"; do limits; done &
++exec loki -runtime-config.file="$LIMITS" "$@"
+diff --git a/src/solace_events/config.py b/src/solace_events/config.py
+index 9bc0eb5..f47fafd 100644
+--- a/src/solace_events/config.py
++++ b/src/solace_events/config.py
+@@ -51,6 +51,10 @@ class TopicConfig(BaseModel):
+     replication_factor: int = Field(default=3, ge=1, le=5)
+     retention_ms: int = Field(default=USER_EVENT_RETENTION_MS, ge=-1)  # -1 for infinite
+     segment_ms: int = Field(default=21600000, ge=1)  # 6 hours
++    # A cap for each partition, beside the time: the broker is on the disk of the database (WS-03.F11). It deletes the oldest
++    # events, also when nobody has read them, so None (no cap) is for whatever must not be lost.
++    retention_bytes: int | None = Field(default=None, ge=1)
++    segment_bytes: int = Field(default=33554432, ge=1048576)  # 32 MB; asked for only with a cap
+     cleanup_policy: str = Field(default="delete")
+     min_insync_replicas: int = Field(default=2, ge=1)
+ 
+@@ -96,18 +100,20 @@ class SolaceTopic(str, Enum):
+ 
+ # The one registry of topics: ``ensure_topics`` creates what is missing. Of a topic that exists it changes only a longer
+ # retention. Every topic with events of users keeps them for ``USER_EVENT_RETENTION_MS`` at most (WS-06.F10). Nothing is
+-# published to ``solace.audit``.
++# published to ``solace.audit``. A new topic gets its cap when it is created; an existing one keeps its size.
++# The crises and the erasures (``solace.safety``, ``solace.users``) have none, and keep all of their 7 days.
++_CAP = 134217728  # 128 MB a partition
+ TOPIC_CONFIGS: dict[SolaceTopic, TopicConfig] = {
+-    SolaceTopic.SESSIONS: TopicConfig(name="solace.sessions", partitions=4),
+-    SolaceTopic.ASSESSMENTS: TopicConfig(name="solace.assessments", partitions=4),
+-    SolaceTopic.THERAPY: TopicConfig(name="solace.therapy", partitions=2),
++    SolaceTopic.SESSIONS: TopicConfig(name="solace.sessions", partitions=4, retention_bytes=_CAP),
++    SolaceTopic.ASSESSMENTS: TopicConfig(name="solace.assessments", partitions=4, retention_bytes=_CAP),
++    SolaceTopic.THERAPY: TopicConfig(name="solace.therapy", partitions=2, retention_bytes=_CAP),
+     SolaceTopic.SAFETY: TopicConfig(name="solace.safety", partitions=4),
+-    SolaceTopic.MEMORY: TopicConfig(name="solace.memory", partitions=4),
+-    SolaceTopic.ANALYTICS: TopicConfig(name="solace.analytics", partitions=2),
+-    SolaceTopic.PERSONALITY: TopicConfig(name="solace.personality", partitions=2),
+-    SolaceTopic.MESSAGES: TopicConfig(name="solace.messages", partitions=4),
+-    SolaceTopic.SYSTEM: TopicConfig(name="solace.system", partitions=2),
+-    SolaceTopic.NOTIFICATIONS: TopicConfig(name="solace.notifications", partitions=2),
++    SolaceTopic.MEMORY: TopicConfig(name="solace.memory", partitions=4, retention_bytes=_CAP),
++    SolaceTopic.ANALYTICS: TopicConfig(name="solace.analytics", partitions=2, retention_bytes=_CAP),
++    SolaceTopic.PERSONALITY: TopicConfig(name="solace.personality", partitions=2, retention_bytes=_CAP),
++    SolaceTopic.MESSAGES: TopicConfig(name="solace.messages", partitions=4, retention_bytes=_CAP),
++    SolaceTopic.SYSTEM: TopicConfig(name="solace.system", partitions=2, retention_bytes=_CAP),
++    SolaceTopic.NOTIFICATIONS: TopicConfig(name="solace.notifications", partitions=2, retention_bytes=_CAP),
+     SolaceTopic.AUDIT: TopicConfig(
+         name="solace.audit", partitions=4, retention_ms=-1, cleanup_policy="compact",
+     ),
+diff --git a/src/solace_events/topics.py b/src/solace_events/topics.py
+index b19a541..4ae75da 100644
+--- a/src/solace_events/topics.py
++++ b/src/solace_events/topics.py
+@@ -52,7 +52,9 @@ def plan_topics(configs: Iterable[TopicConfig], *, broker_count: int) -> list[To
+     specs = []
+     for config in configs:
+         replication = min(config.replication_factor, broker_count)
+-        specs.append(TopicSpec(config.name, config.partitions, replication, {
++        size = {} if config.retention_bytes is None else {
++            "retention.bytes": str(config.retention_bytes), "segment.bytes": str(config.segment_bytes)}
++        specs.append(TopicSpec(config.name, config.partitions, replication, size | {
+             _RETENTION: str(config.retention_ms),
+             _SEGMENT: str(config.segment_ms),
+             "cleanup.policy": config.cleanup_policy,
+diff --git a/tests/deploy/test_host_scripts.py b/tests/deploy/test_host_scripts.py
+index a22b071..affde85 100644
+--- a/tests/deploy/test_host_scripts.py
++++ b/tests/deploy/test_host_scripts.py
+@@ -78,7 +78,7 @@ for number, (pattern, output, code, seconds) in enumerate(json.load(open(here +
+         sys.stdout.write(output)
+         sys.exit(code)
+ '''
+-FAKES = ("docker", "aws", "systemctl", "mountpoint", "id", "sleep", "df")
++FAKES = ("docker", "aws", "systemctl", "mountpoint", "id", "sleep", "df", "fallocate")
+ PLENTY = "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 99999999 1 99999998 1% /\n"
+ #: every service of the stack as `docker compose ps -a` shows a good start
+ SERVICES = ("postgres", "migrate", "redis", "kafka", "pg-backup", "alertmanager", "prometheus", "caddy", *APP_SERVICES)
+@@ -111,6 +111,7 @@ class Host:
+         self.put("proc/meminfo", "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n")
+         for place in ("run/secrets", "mnt", "var/tmp", "var/lib/docker", "var/lib/solace-heartbeat"):
+             (self.root / place).mkdir(parents=True)
++        self.put("var/lib/docker/solace-reserve", "synthetic")
+         self.environment = environment
+         (self.bin / "recorder").write_text(RECORDER, encoding="utf-8")
+         (self.bin / "recorder").chmod(0o755)
+@@ -1500,3 +1501,31 @@ test ! -e /run/solace-age
+         assert KEY not in done.stdout + done.stderr
+     finally:
+         beat.close()
++
++
++# --- the reserve for a full disk (WS-03.F11) ----------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("state,made", [("none", True), ("there", False), ("no-room", False)])
++def test_the_first_start_makes_the_reserve_once_and_only_when_there_is_room(host, state, made):
++    if state != "there":
++        (host.root / "var/lib/docker/solace-reserve").unlink()
++    if state == "no-room":
++        host.answer("^df .*var/lib/docker", PLENTY.replace("99999998", "9000000"))
++    done = host.rendered().run("first-start")
++    assert done.returncode == 0, done.stderr
++    assert host.calls("fallocate") == (["fallocate -l 2G /var/lib/docker/solace-reserve"] if made else [])
++
++
++def test_a_reserve_that_cannot_be_made_stops_no_start_and_leaves_no_half(host):
++    reserve = host.root / "var/lib/docker/solace-reserve"
++    reserve.write_text("")                           # what a broken off one can leave
++    done = host.answer("^fallocate", code=1).rendered().run("first-start")
++    assert done.returncode == 0 and "the reserve of the data volume could not be made" in done.stderr and not reserve.exists()
++
++
++def test_the_check_says_when_the_reserve_is_gone(host):
++    assert re.search(r"^ok +the reserve", host.rendered().run("check").stdout, re.M)
++    (host.root / "var/lib/docker/solace-reserve").unlink()
++    done = host.run("check")
++    assert done.returncode == 1 and re.search(r"^NOT OK +the reserve", done.stdout, re.M), done.stdout
+diff --git a/tests/deploy/test_mvp_043_cfn_template.py b/tests/deploy/test_mvp_043_cfn_template.py
+index 52a67a9..b16e53d 100644
+--- a/tests/deploy/test_mvp_043_cfn_template.py
++++ b/tests/deploy/test_mvp_043_cfn_template.py
+@@ -263,6 +263,9 @@ def test_the_thresholds_are_the_planned_ones(cfn_template):
+     assert limits == [("CPUUtilization", "", 90, "GreaterThanThreshold"),
+                       ("disk_used_percent", "/", 80, "GreaterThanThreshold"),
+                       ("disk_used_percent", "/var/lib/docker", 80, "GreaterThanThreshold"),
++                      # an alarm mails once, so a disk that goes on filling needs more than one (WS-03.F11)
++                      ("disk_used_percent", "/var/lib/docker", 90, "GreaterThanThreshold"),
++                      ("disk_used_percent", "/var/lib/docker", 95, "GreaterThanThreshold"),
+                       ("mem_used_percent", "", 90, "GreaterThanThreshold")]
+     (cpu,) = (a for a in _alarms(cfn_template) if a["MetricName"] == "CPUUtilization")
+     assert cpu["Period"] * cpu["EvaluationPeriods"] == 15 * 60
+@@ -309,7 +312,7 @@ def test_the_runbook_waits_until_the_agent_alarms_are_ok(cfn_template):
+     prefix = re.search(r"--alarm-name-prefix (\S+)", command)[1]
+     names = [n for n, r in cfn_template["Resources"].items() if r["Type"] == "AWS::CloudWatch::Alarm"]
+     silent = [n for n in names if cfn_template["Resources"][n]["Properties"].get("TreatMissingData") == "breaching"]
+-    assert len(silent) == 3 and "AlarmName" not in json.dumps(cfn_template["Resources"][silent[0]]["Properties"])
++    assert len(silent) == 5 and "AlarmName" not in json.dumps(cfn_template["Resources"][silent[0]]["Properties"])
+     listed = [{"AlarmName": f"solace-staging-{n}-SYNTHETIC", "StateValue": "OK"} for n in names]     # CloudFormation names them
+     assert all(a["AlarmName"].startswith(prefix) for a in listed)
+     shown = jmespath.search(re.search(r'--query "([^"]+)"', command)[1], {"MetricAlarms": listed})
+diff --git a/tests/deploy/test_ws03_f11_full_disk.py b/tests/deploy/test_ws03_f11_full_disk.py
+new file mode 100644
+index 0000000..31257fd
+--- /dev/null
++++ b/tests/deploy/test_ws03_f11_full_disk.py
+@@ -0,0 +1,364 @@
++"""WS-03.F11: a full data volume on the one host. Prevent it (every store beside Postgres has a cap, and the caps fit), keep
++room to act (a reserve file), tell somebody (alarms that do not live on that disk), and find the way back (one block of the
++runbook, run here on a small volume that is filled on purpose)."""
++import json
++import os
++import re
++import secrets
++import subprocess
++import textwrap
++import time
++
++import pytest
++import yaml
++
++from deploy.env.registry import APP_SERVICES
++from solace_events.config import TOPIC_CONFIGS, SolaceTopic
++from tests.deploy.conftest import REPO, _scrubbed_env
++from tests.deploy.test_mvp_043_cfn_template import _alarms, _dimensions, _user_data, _written_file
++from tests.deploy.test_mvp_352_deploy_runbook import DUMMY_IMAGE
++
++ALERTING = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++DEPLOY_RUNBOOK = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
++HOST_SCRIPT = (REPO / "deploy/host/solace-host.sh").read_text(encoding="utf-8")
++FRAGMENTS = ("docker-compose.observability.yml", "docker-compose.backup.yml")
++RESERVE = "/var/lib/docker/solace-reserve"
++MB, GB = 2**20, 2**30
++
++
++def _bytes(text):
++    number, unit = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMG]?)i?B?", str(text), re.I).groups()
++    return int(float(number) * {"": 1, "K": 2**10, "M": MB, "G": GB}[unit.upper()])
++
++
++def _section(text, heading):
++    level = heading.split(" ", 1)[0]
++    return re.split(rf"\n#{{2,{len(level)}}} ", text.split(f"\n{heading}\n", 1)[1], maxsplit=1)[0]
++
++
++def _blocks(text):
++    return [textwrap.dedent(b) for b in re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.M | re.S)]
++
++
++@pytest.fixture
++def strict(render):
++    return render("strict", fragments=FRAGMENTS)
++
++
++# --- prevent: every store beside Postgres has a cap, and together they fit -------------------------------------------------
++
++
++def _prometheus(strict):
++    flags = dict(flag.lstrip("-").split("=", 1) for flag in strict.services["prometheus"]["command"] if "=" in flag)
++    # with a size alone Prometheus forgets its 15 days and keeps everything up to the size
++    assert flags["storage.tsdb.retention.time"] == "15d"
++    # it counts the write-ahead log, and deletes whole blocks only when it makes a new one: every two hours
++    return _bytes(flags["storage.tsdb.retention.size"]) + GB // 2
++
++
++def _loki(strict):
++    # what is written in the two hours until a chunk that is due is deleted (test_ws03_f11_loki_size.py)
++    return int(strict.services["loki"]["environment"]["LOKI_KEEP_MB"]) * MB + GB // 2
++
++
++def _kafka(_strict):
++    capped = [c for c in TOPIC_CONFIGS.values() if c.retention_bytes is not None]
++    # those of the crises, the erasures and the empty audit topic keep all of their seven days: small events, few of them
++    return sum(c.partitions * (c.retention_bytes + c.segment_bytes) for c in capped) + GB
++
++
++def _redis(strict):
++    # the append-only file is written anew when it has doubled, beside the old one
++    return 3 * int(strict.services["redis"]["deploy"]["resources"]["limits"]["memory"])
++
++
++def _zookeeper(strict):
++    environment = strict.services["zookeeper"]["environment"]
++    # without this it keeps every snapshot and every log for ever
++    assert int(environment["ZOOKEEPER_AUTOPURGE_PURGE_INTERVAL"]) == 24
++    assert int(environment["ZOOKEEPER_AUTOPURGE_SNAP_RETAIN_COUNT"]) == 3
++    return GB // 2
++
++
++#: what each named volume can hold at most. A new volume needs a cap and a line here
++STORES = {
++    "prometheus_data": _prometheus, "loki_data": _loki, "kafka_data": _kafka, "redis_data": _redis,
++    "zookeeper_data": _zookeeper, "zookeeper_logs": _zookeeper,
++    # settings, certificates, positions, silences and text files
++    **dict.fromkeys(("grafana_data", "caddy_data", "caddy_config", "alertmanager_data", "alloy_data", "docker_proxy_sock",
++                     "solace_textfile_metrics"), lambda _: 100 * MB)}
++#: the database, its log on the way to the backup, and what a backup or a restore unpacks
++OF_POSTGRES = {"postgres_data", "pg_wal_spool", "pg_backup_work", "pg_wal_restore"}
++ROOM_OF_POSTGRES = 20 * GB
++#: measured in December 2026 with `docker system df -v`: 1.4 GB for the eleven images of a release, 4.3 GB for the others
++RELEASE, OTHER_IMAGES = 3 * GB, 6 * GB
++#: Kafka and ZooKeeper write 10 files of 100 MB each about their garbage collection into their containers
++GC_LOGS = 2 * GB
++
++
++def _container_logs(strict):
++    total = 0
++    for name, service in strict.services.items():
++        logs = service.get("logging") or {}
++        assert logs.get("driver") == "json-file" and {"max-size", "max-file"} <= set(logs.get("options") or {}), name
++        total += _bytes(logs["options"]["max-size"]) * int(logs["options"]["max-file"])
++    return total
++
++
++def _build_cache(cfn_template):
++    [rule] = json.loads(_written_file(cfn_template, "/etc/docker/daemon.json"))["builder"]["gc"]["policy"]
++    assert rule["all"] is True
++    return _bytes(rule["keepStorage"])
++
++
++def _reserve():
++    size, = re.findall(rf"fallocate -l (\S+) {RESERVE}", HOST_SCRIPT)
++    return _bytes(size)
++
++
++def test_the_caps_of_all_stores_fit_the_data_volume_with_room_for_postgres(strict, cfn_template):
++    volumes = {m["source"] for s in strict.services.values() for m in s.get("volumes") or [] if m["type"] == "volume"}
++    named = {name for name in volumes if name in strict.config["volumes"]}
++    assert volumes == named, "a volume without a name is a store that nobody sees"
++    assert named - OF_POSTGRES == set(STORES), "a new store needs a cap"
++    caps = {name: cap(strict) for name, cap in STORES.items()} | {
++        "container logs": _container_logs(strict), "images": 2 * RELEASE + OTHER_IMAGES, "gc logs": GC_LOGS,
++        "build cache": _build_cache(cfn_template), "reserve": _reserve()}
++    size = cfn_template["Parameters"]["DataVolumeSizeGb"]
++    # at the smallest size that the template takes, and below the first alarm
++    total = sum(caps.values()) + ROOM_OF_POSTGRES
++    assert total <= 0.8 * min(size["MinValue"], size["Default"]) * GB, {k: round(v / GB, 1) for k, v in caps.items()}
++
++
++def test_the_crises_and_the_erasures_have_no_cap_on_their_size():
++    """A cap deletes what is oldest, also when nobody has read it yet."""
++    without = {topic for topic, config in TOPIC_CONFIGS.items() if config.retention_bytes is None}
++    assert without == {SolaceTopic.SAFETY, SolaceTopic.USERS, SolaceTopic.AUDIT}
++
++
++def test_the_docker_of_the_host_has_its_caps_before_it_starts(cfn_template):
++    settings = json.loads(_written_file(cfn_template, "/etc/docker/daemon.json"))
++    assert settings["log-driver"] == "json-file" and settings["log-opts"] == {"max-size": "10m", "max-file": "3"}
++    script = _user_data(cfn_template)
++    assert script.index("/etc/docker/daemon.json") < script.index("systemctl enable --now docker")
++
++
++OLD_IMAGES = """solace/user-service:r3
++solace/user-service:r2
++solace/user-service:r1
++solace/pg-backup:r1
++solace/pg-backup:dev
++solace/safety-service:<none>
++solace/sops-tools:latest
++"""
++
++
++def _image_block():
++    block, = (b for b in _blocks(_section(DEPLOY_RUNBOOK, "## Upgrade")) if "docker rmi" in b)
++    return block
++
++
++def test_an_upgrade_removes_the_images_of_all_releases_but_two():
++    """`docker image prune` alone never removes an image that has a tag, and every release has its own."""
++    block = _image_block().replace("<NEW_TAG>", "r3").replace("<PREVIOUS_TAG>", "r2")
++    fake = f"""cd() {{ :; }}
++docker() {{ case "$1 $2" in "image ls") printf '%s' '{OLD_IMAGES}' ;; *) echo "docker $*" ;; esac; }}
++"""
++    out = subprocess.run(["bash", "-c", fake + block], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
++    assert out.returncode == 0, out.stderr
++    assert out.stdout.splitlines() == ["docker rmi solace/user-service:r1", "docker rmi solace/pg-backup:r1",
++                                       "docker rmi solace/pg-backup:dev", "docker image prune -f"]
++    # with a tag that somebody forgot to fill in it removes nothing
++    for text in (block.replace("r2", "", 1), block.replace("r3", "", 1)):
++        out = subprocess.run(["bash", "-c", fake + text], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
++        assert out.returncode != 0 and "docker rmi" not in out.stdout, text
++
++
++# --- tell: from outside the stack, and more than once -----------------------------------------------------------------------
++
++
++def test_the_data_volume_mails_again_at_90_and_at_95_percent(cfn_template):
++    """An alarm mails when it changes its state, so one alarm at 80 percent mails once and is then silent up to the end."""
++    alarms = {a["Threshold"]: a for a in _alarms(cfn_template) if _dimensions(a).get("path") == "/var/lib/docker"}
++    assert sorted(alarms) == [80, 90, 95]
++    for threshold, alarm in alarms.items():
++        assert alarm["ComparisonOperator"] == "GreaterThanThreshold" and alarm["AlarmActions"] == [{"Ref": "AlarmTopic"}]
++        assert alarm["TreatMissingData"] == "breaching", threshold     # not blind when the agent dies
++        assert "alerting.md" in alarm["AlarmDescription"] and f"{threshold} percent" in alarm["AlarmDescription"]
++    assert alarms[95]["Period"] * alarms[95]["EvaluationPeriods"] <= 300
++
++
++def test_the_runbook_says_that_prometheus_is_blind_on_a_full_disk():
++    blind, = (line for line in _section(ALERTING, "## What alerting cannot see").splitlines() if "full disk" in line)
++    for needle in ("`/-/healthy`", "`RESOLVED`", "empty answer", "(#hostdiskusage)"):
++        assert needle in blind, needle
++    host = _section(ALERTING, "## HostDiskUsage")
++    assert re.search(r"RESOLVED`? mail[^.]*worth nothing", host) and "CloudWatch" in host and "90" in host and "95" in host
++    empty, = (line for line in _section(ALERTING, "### Is it still happening").splitlines() if line.startswith("- **An empty answer**"))
++    assert "full" in empty and "(#hostdiskusage)" in empty
++    # what to read in place of the metrics, straight from the containers
++    for event in ("safety_crisis_record_failed", "orchestrator_crisis_event_publish_failed", "therapy_crisis_event_publish_failed",
++                  "diagnosis_crisis_event_publish_failed"):
++        assert event in host, event
++    assert "docker compose logs" in host
++
++
++# --- what runs: the list of Docker can be wrong after a full disk ------------------------------------------------------------
++
++
++def test_no_check_of_a_store_relies_on_the_list_of_docker():
++    """After a full disk `docker compose ps` calls a container healthy that has ended, and `up -d` does not start it."""
++    asks = _section(ALERTING, "### Does it really run")
++    assert "docker inspect" in _blocks(asks)[0] and "`up -d`" in asks and "Up (healthy)" in asks
++    lines = [line for line in ALERTING.splitlines()
++             if re.search(r"`docker compose ps [^`]*(postgres|kafka|redis|loki|<service>)", line)]
++    assert lines and [line[:90] for line in lines if "(#does-it-really-run)" not in line] == []
++    for alert, checks in {"CrisisOutboxBacklog": 1, "CrisisConsumerStalled": 1, "CrisisEventPublishFailures": 2, "ServiceNotReady": 1,
++                          "RateLimitBackendErrors": 1, "LogPipelineDown": 1, "ErasureRepeatFailing": 1, "AuditWriteFailures": 1}.items():
++        assert _section(ALERTING, f"## {alert}").count("(#does-it-really-run)") == checks, alert
++    assert "(alerting.md#does-it-really-run)" in (REPO / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
++
++
++GATE = "docker inspect"
++
++
++def test_the_stop_in_order_looks_at_what_really_runs():
++    """A dead database that reads `healthy` lets the services go that hold unsent crises, and they lose them."""
++    first = _blocks(_section(DEPLOY_RUNBOOK, "## Stop the services in order"))[0]
++    assert GATE in first and "docker compose ps postgres kafka loki alloy" not in first
++    fake = """cd() { :; }
++docker() { case "$*" in
++    "compose ps -a -q "*) echo "id-${!#}" ;;
++    "inspect "*id-postgres) echo "exited healthy" ;;
++    "inspect "*id-loki | "inspect "*id-alloy) echo "running " ;;
++    "inspect "*) echo "running healthy" ;;
++esac; }
++"""
++    out = subprocess.run(["bash", "-c", fake + first], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
++    assert [line.split() for line in out.stdout.splitlines()] == [
++        ["postgres", "exited", "healthy"], ["kafka", "running", "healthy"], ["loki", "running"], ["alloy", "running"]], out.stderr
++
++
++# --- the way back -------------------------------------------------------------------------------------------------------------
++
++
++def _way_back():
++    block, = (b for b in _blocks(_section(ALERTING, "### After a full disk")) if "docker compose restart" in b)
++    return block
++
++
++def test_the_way_back_deletes_the_reserve_first_and_never_uses_up():
++    lines = [line for line in _way_back().splitlines() if line.strip()]
++    assert lines[:2] == ["cd /opt/solace", f"rm -f {RESERVE}"]
++    assert " up " not in _way_back()
++    section = _section(ALERTING, "### After a full disk")
++    assert section.index("docker compose restart") < section.index("fallocate -l")       # and it is made again at the end
++    assert f"fallocate -l 2G {RESERVE}" in section and "(#crisiseventpublishfailures)" in section
++    for name in ("safety-service", "orchestrator-service", "therapy-service", "diagnosis-service"):
++        assert name in section, name
++
++
++# Each writes to the one volume, as the stores of the stack do, and ends when that is full
++WRITES = "trap 'exit 0' TERM; while true; do echo line >>/vol/$$HOSTNAME && dd if=/dev/zero of=/vol/$$HOSTNAME.new bs=16k count=1 2>/dev/null && mv /vol/$$HOSTNAME.new /vol/$$HOSTNAME || exit 1; sleep 0.3; done"
++HOLDS = "trap 'exit 0' TERM; while true; do sleep 0.2; done"
++STORES_THAT_STOP = ("postgres", "redis", "zookeeper", "kafka")
++
++
++class _SmallVolume:
++    """The services of the stack by name, on one volume of 16 MB in memory."""
++
++    def __init__(self, strict, tmp_path):
++        self.name, self.dir = f"ws03f11-{secrets.token_hex(4)}", tmp_path
++        self.names = [name for name in strict.services]
++        services = {}
++        for name in self.names:
++            stops = name in STORES_THAT_STOP
++            services[name] = {
++                "image": DUMMY_IMAGE, "network_mode": "none", "stop_grace_period": "5s", "volumes": ["vol:/vol"], "hostname": name,
++                "entrypoint": ["/bin/sh", "-c", "exit 0" if name == "migrate" else WRITES if stops else HOLDS],
++                # as the restart policy that gave up: the shared Docker of this machine still has room to start them
++                "restart": "no", "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "start_period": "0s"}}
++        (tmp_path / "small.json").write_text(json.dumps({"name": self.name, "services": services, "volumes": {
++            "vol": {"driver": "local", "driver_opts": {"type": "tmpfs", "device": "tmpfs", "o": "size=16m,mode=1777"}}}}), encoding="utf-8")
++        self.env = _scrubbed_env() | {"COMPOSE_FILE": str(tmp_path / "small.json"), "COMPOSE_PROJECT_NAME": self.name}
++
++    def bash(self, script, check=True):
++        out = subprocess.run(["bash", "-c", script], env=self.env, cwd=self.dir, stdin=subprocess.DEVNULL,  # noqa: S603, S607
++                             capture_output=True, text=True, timeout=600, check=False)
++        assert not check or out.returncode == 0, out.stderr[-2000:]
++        return out.stdout
++
++    def states(self):
++        """``{service: (what Docker really knows, when it started)}``"""
++        ids = self.bash("docker compose ps -a -q").split()
++        shown = self.bash("docker inspect --format '{{index .Config.Labels \"com.docker.compose.service\"}} {{.State.Status}} "
++                          "{{.State.StartedAt}}' " + " ".join(ids))
++        return {name: (state, at) for name, state, at in (line.split() for line in shown.splitlines())}
++
++
++@pytest.fixture
++def small(strict, tmp_path):
++    stack = _SmallVolume(strict, tmp_path)
++    try:
++        stack.bash("docker compose up -d")
++        yield stack
++    finally:
++        stack.bash("docker compose down -v --timeout 1", check=False)
++        assert stack.bash(f"docker ps -aq --filter label=com.docker.compose.project={stack.name}") == ""
++
++
++# What Docker showed on a full disk (the probes of the finding): the list and `up` still believe what was written down last.
++STALE = """
++docker() { case "$*" in
++    "compose ps" | "compose ps -a" | "compose ps "[a-z]*) echo "NAME STATUS"; echo "all Up 3 minutes (healthy)" ;;
++    "compose up "*) echo "Container Running" ;;
++    *) command docker "$@" ;;
++esac; }
++cd() { :; }
++sleep() { command sleep 0.5; }
++"""
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_way_back_starts_what_a_full_volume_has_stopped_and_nothing_else(small):
++    small.bash("docker compose exec -T loki dd if=/dev/zero of=/vol/solace-reserve bs=1M count=4 2>/dev/null")
++    small.bash("docker compose exec -T loki dd if=/dev/zero of=/vol/eaten bs=64k", check=False)      # until it is full
++    end = time.monotonic() + 60
++    while {small.states()[name][0] for name in STORES_THAT_STOP} != {"exited"}:
++        assert time.monotonic() < end, small.states()
++        time.sleep(0.5)
++    before = small.states()
++    # one of the services was on its way down as well, and autoheal is stopped while this goes on
++    small.bash("docker compose kill analytics-service")
++    block = _way_back().replace(f"rm -f {RESERVE}", "docker compose exec -T loki rm -f /vol/solace-reserve")
++    block = block.replace("df -h /var/lib/docker", "docker compose exec -T loki df -h /vol")
++    shown = small.bash(STALE + block)
++    after = small.states()
++    assert {name: state for name, (state, _) in after.items() if state != "running"} == {"migrate": "exited"}, shown
++    started = {name for name in after if after[name][1] != before[name][1]}
++    assert started == {*STORES_THAT_STOP, "analytics-service", "autoheal"}, shown
++    # the database and the broker before everything that needs them, and nothing that holds a crisis in memory was touched
++    order = sorted(started, key=lambda name: after[name][1])
++    assert order[:4] == list(STORES_THAT_STOP) and "safety-service" not in started
++    said = re.findall(r"^(\S+) does not run", shown, re.M)
++    assert said == order, shown
++    assert set(APP_SERVICES) <= {line.split()[0] for line in shown.splitlines() if line.strip()}      # the list at the end
++
++
++def test_the_way_back_names_what_does_not_come_back():
++    fake = """cd() { :; }
++rm() { :; }
++df() { :; }
++sleep() { :; }
++docker() { case "$*" in
++    "compose config --services") printf 'migrate\\npostgres\\nsafety-service\\n' ;;
++    "compose ps -a -q "*) echo "id-${!#}" ;;
++    "inspect "*id-postgres | "inspect "*id-migrate) echo "exited healthy" ;;
++    "inspect "*) echo "running healthy" ;;
++    "compose restart "*) echo "restarted ${!#}" ;;
++esac; }
++"""
++    out = subprocess.run(["bash", "-c", fake + _way_back()], capture_output=True, text=True, timeout=60, check=False)  # noqa: S603, S607
++    assert set(re.findall(r"^restarted (\S+)", out.stdout, re.M)) == {"postgres"}, out.stdout
++    assert out.stdout.splitlines()[-3:] == ["migrate exited healthy", "postgres exited healthy", "safety-service running healthy"]
+diff --git a/tests/deploy/test_ws03_f11_loki_size.py b/tests/deploy/test_ws03_f11_loki_size.py
+new file mode 100644
+index 0000000..ead8ed4
+--- /dev/null
++++ b/tests/deploy/test_ws03_f11_loki_size.py
+@@ -0,0 +1,168 @@
++"""WS-03.F11: Loki deletes by age only, so a loud month could fill the disk of the database. ``keep-size.sh`` starts it and
++shortens that age while the volume is too large: the oldest lines go, and the newest, which an alert may need, are never refused."""
++import base64
++import json
++import os
++import re
++import secrets
++import signal
++import subprocess
++import time
++
++import pytest
++import yaml
++
++from solace_testing.realinfra import load_compose_yaml
++from tests.deploy.conftest import REPO, _scrubbed_env
++
++SCRIPT = REPO / "infrastructure/grafana/loki/keep-size.sh"
++CONFIG = REPO / "infrastructure/grafana/loki/loki-config.yml"
++SERVICE = load_compose_yaml((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))["services"]["loki"]
++MB, DAY = 2**20, 86400
++
++
++def _hours(limits):
++    [(tenant, values)] = yaml.safe_load(limits)["overrides"].items()
++    assert tenant == "fake" and set(values) == {"retention_period"}      # the only tenant, and nothing else is changed
++    return int(re.fullmatch(r"(\d+)h", values["retention_period"])[1])
++
++
++def _run(tmp_path, chunks, keep_mb, *, other_mb=0):
++    """What the script gives Loki for ``chunks``, a list of (age in days, MB)."""
++    data, limits = tmp_path / "loki", tmp_path / "limits.yml"
++    folder = data / "chunks/fake/abc"
++    folder.mkdir(parents=True)
++    for number, (age, size) in enumerate(chunks):
++        file = folder / f"{number}"
++        file.write_bytes(os.urandom(size * MB))
++        os.utime(file, (time.time() - age * DAY,) * 2)
++    if other_mb:
++        (data / "wal").mkdir()
++        (data / "wal/000").write_bytes(os.urandom(other_mb * MB))
++    stub = tmp_path / "bin"
++    stub.mkdir()
++    (stub / "loki").write_text(f'#!/bin/sh\necho "loki $*"; cat "{limits}"\n', encoding="utf-8")
++    (stub / "loki").chmod(0o755)
++    # its loop is a child that outlives this short Loki, so the group is ended below
++    process = subprocess.Popen(["sh", str(SCRIPT), "-config.file=x"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,  # noqa: S603, S607
++                               start_new_session=True, env=_scrubbed_env() | {
++                                   "PATH": f"{stub}:{os.environ['PATH']}", "LOKI_DATA": str(data), "LOKI_LIMITS": str(limits),
++                                   "LOKI_KEEP_MB": str(keep_mb)})
++    try:
++        process.wait(timeout=30)
++    finally:
++        os.killpg(process.pid, signal.SIGKILL)
++    out, _ = process.communicate(timeout=30)
++    called, _, text = out.partition(f"loki -runtime-config.file={limits} -config.file=x\n")
++    assert text, out
++    return _hours(text), called
++
++
++def test_a_small_volume_keeps_its_31_days(tmp_path):
++    hours, said = _run(tmp_path, [(0.1, 1), (20, 1), (30.5, 1)], 10)
++    assert f"{hours}h" == yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["limits_config"]["retention_period"] == "744h"
++    assert said == ""
++
++
++def test_a_volume_without_a_line_starts_too(tmp_path):
++    assert _run(tmp_path, [], 10)[0] == 744
++
++
++@pytest.mark.parametrize("keep,days", [(10, 31), (8, 25), (5, 10), (3, 3), (1, 1)])
++def test_the_oldest_days_go_until_the_rest_fits(tmp_path, keep, days):
++    # 1 MB of today, and 2 MB that are 1, 3, 10 and 25 days old
++    hours, said = _run(tmp_path, [(0.1, 1), (1.1, 2), (3.1, 2), (10.1, 2), (25.1, 2)], keep)
++    assert hours == days * 24
++    assert (f"{days} days" in said) == (days < 31), said
++
++
++def test_what_is_no_line_counts_too(tmp_path):
++    """The log of Loki itself and its index cannot be deleted by age, so they leave less room for lines."""
++    assert _run(tmp_path, [(0.1, 1), (5.1, 2)], 5, other_mb=3)[0] == 5 * 24
++
++
++def test_loki_runs_through_the_script_in_every_profile():
++    assert SERVICE["entrypoint"] == ["/bin/sh", "/etc/loki/keep-size.sh"] and SERVICE["command"] == ["-config.file=/etc/loki/loki-config.yml"]
++    assert "./infrastructure/grafana/loki/keep-size.sh:/etc/loki/keep-size.sh:ro" in SERVICE["volumes"]
++    assert int(SERVICE["environment"]["LOKI_KEEP_MB"]) >= 1000
++    assert "744h" in CONFIG.read_text(encoding="utf-8")
++
++
++def _docker(*args, check=True, **more):
++    out = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120, check=False, **more)  # noqa: S603, S607
++    assert not check or out.returncode == 0, out.stderr[-1500:]
++    return out.stdout
++
++
++def _logs(name):
++    return subprocess.run(["docker", "logs", "--tail", "20", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,  # noqa: S603, S607
++                          text=True, timeout=60, check=False).stdout
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_real_loki_deletes_its_oldest_lines_when_the_volume_is_too_large():
++    name = f"ws03f11-loki-{secrets.token_hex(4)}"
++    marks = {"old": time.time() - 5 * DAY, "new": time.time() - 60}
++
++    def start(keep_mb):
++        _docker("run", "-d", "--name", name, "--user", SERVICE["user"], "--read-only", "--cap-drop", "ALL", "--network", "none",
++                "--tmpfs", "/tmp", "-v", f"{name}:/loki",  # noqa: S108
++                "--mount", f"type=bind,src={SCRIPT},dst=/etc/loki/keep-size.sh,readonly",
++                "--mount", f"type=bind,src={CONFIG},dst=/etc/loki/loki-config.yml,readonly",
++                "--mount", f"type=bind,src={CONFIG.parent / 'rules'},dst=/etc/loki/rules/fake,readonly",
++                "-e", f"LOKI_KEEP_MB={keep_mb}", "-e", "LOKI_LOOK_EVERY=2", "--entrypoint", "/bin/sh", SERVICE["image"],
++                "/etc/loki/keep-size.sh", *SERVICE["command"], "-compactor.compaction-interval=5s",
++                "-compactor.retention-delete-delay=1s", "-runtime-config.reload-period=1s")
++        wait("ready", lambda: "ready" in get("/ready"))
++
++    def get(path):
++        return _docker("exec", name, "wget", "-q", "-O", "-", f"http://127.0.0.1:3100{path}", check=False)
++
++    def wait(what, probe, timeout=240):
++        end = time.monotonic() + timeout
++        while not probe():
++            assert time.monotonic() < end, f"{what}: {_logs(name)}"
++            time.sleep(1)
++
++    def found(mark):
++        at = int(marks[mark])
++        answer = get(f"/loki/api/v1/query_range?query=%7Bservice%3D%22{mark}%22%7D&limit=5000&start={at - 3600}&end={at + 3600}")
++        return sum(len(s["values"]) for s in json.loads(answer)["data"]["result"]) if answer else None
++
++    def chunks():
++        """The files of lines, each with the time of its first line, which is in its name."""
++        files = _docker("exec", name, "find", "/loki/chunks/fake", "-type", "f").split()
++        return {f: int(base64.b64decode(f.rsplit("/", 1)[1]).split(b":")[0], 16) / 1000 for f in files}
++
++    try:
++        start(100)
++        for mark, at in marks.items():
++            for batch in range(10):         # 2.5 MB that cannot be compressed
++                values = [[str(int((at + batch + i / 1000) * 1e9)), secrets.token_urlsafe(48_000)] for i in range(4)]
++                body = json.dumps({"streams": [{"stream": {"service": mark, "container": "synthetic"}, "values": values}]})
++                _docker("exec", "-i", name, "sh", "-c", "cat >/tmp/body && wget -q -O - --header 'Content-Type: application/json' "
++                        "--post-file /tmp/body http://127.0.0.1:3100/loki/api/v1/push", input=body)
++        _docker("exec", name, "wget", "-q", "-O", "-", "--post-data", "", "http://127.0.0.1:3100/flush")
++        # Loki hands its index over every 15 minutes and when it starts; only then can a line be found and be deleted
++        _docker("restart", name)
++        wait("both can be found", lambda: (found("old"), found("new")) == (40, 40))
++        time.sleep(15)                      # three rounds of the retention: with room enough everything stays
++        assert (found("old"), found("new")) == (40, 40) and _hours(_docker("exec", name, "cat", "/tmp/limits.yml")) == 744
++        # a file of lines is as old as the time at which it was written: these were written now, so the old ones are set back
++        old = [file for file, at in chunks().items() if at < time.time() - DAY]
++        assert old and len(old) < len(chunks())
++        _docker("exec", name, "touch", "-t", time.strftime("%Y%m%d%H%M", time.gmtime(marks["old"])), *old)
++
++        _docker("rm", "-f", name)
++        start(3)
++        wait("the old files go", lambda: not {*old} & {*chunks()})
++        # a query can still have the old index in its cache, and then fails
++        assert not found("old") and found("new") == 40
++        # its own write-ahead log is as large as the lines here, so it leaves room for one day
++        assert _hours(_docker("exec", name, "cat", "/tmp/limits.yml")) == 24
++        # only the age was changed: nobody may delete lines by request
++        assert "deletion_mode: disabled" in get("/config")
++    finally:
++        _docker("rm", "-f", "-v", name, check=False)
++        _docker("volume", "rm", "-f", name, check=False)
+diff --git a/tests/realinfra/event-plane/test_ws03_f11_topic_size_kafka.py b/tests/realinfra/event-plane/test_ws03_f11_topic_size_kafka.py
+new file mode 100644
+index 0000000..b9a0264
+--- /dev/null
++++ b/tests/realinfra/event-plane/test_ws03_f11_topic_size_kafka.py
+@@ -0,0 +1,27 @@
++"""WS-03.F11 on real Kafka: a new topic gets its cap, and the crisis topic none."""
++from __future__ import annotations
++
++import pytest
++from aiokafka.admin import AIOKafkaAdminClient
++from aiokafka.admin.config_resource import ConfigResource, ConfigResourceType
++
++from solace_events.config import TOPIC_CONFIGS, KafkaSettings, SolaceTopic
++from solace_events.topics import ensure_topics
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++async def test_the_broker_takes_the_caps_and_gives_the_crisis_topic_none(kafka_bootstrap):
++    bootstrap = kafka_bootstrap.bootstrap
++    await ensure_topics(KafkaSettings(bootstrap_servers=bootstrap))
++    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
++    await admin.start()
++    try:
++        answers = await admin.describe_configs([ConfigResource(ConfigResourceType.TOPIC, topic.value) for topic in TOPIC_CONFIGS])
++    finally:
++        await admin.close()
++    sizes = {name: {entry[0]: entry[1] for entry in entries}["retention.bytes"]
++             for answer in answers for _, _, _, name, entries in answer.resources}
++    # -1: no limit. The time of its seven days is all that ends an event about a crisis or an erasure
++    assert sizes == {topic.value: str(config.retention_bytes or -1) for topic, config in TOPIC_CONFIGS.items()}
++    assert sizes[SolaceTopic.SAFETY.value] == sizes[SolaceTopic.USERS.value] == "-1"
+diff --git a/tests/solace_events/test_ws03_f11_topic_size.py b/tests/solace_events/test_ws03_f11_topic_size.py
+new file mode 100644
+index 0000000..1492dcb
+--- /dev/null
++++ b/tests/solace_events/test_ws03_f11_topic_size.py
+@@ -0,0 +1,28 @@
++"""WS-03.F11: a topic of the registry can have a cap on its size, and the crisis topic keeps all of its seven days."""
++from __future__ import annotations
++
++from solace_events.config import TOPIC_CONFIGS, SolaceTopic, TopicConfig
++from solace_events.topics import plan_topics
++
++SIZES = ("retention.bytes", "segment.bytes")
++
++
++def _configs(config: TopicConfig) -> dict[str, str]:
++    [spec] = plan_topics([config], broker_count=1)
++    return {key: spec.configs[key] for key in SIZES if key in spec.configs}
++
++
++def test_a_topic_with_a_cap_is_asked_for_with_it_and_with_segments_that_can_go():
++    """Kafka deletes whole segments only. With its default of 1 GB for one, a cap of 128 MB would delete nothing."""
++    config = TOPIC_CONFIGS[SolaceTopic.MESSAGES]
++    assert _configs(config) == {"retention.bytes": str(config.retention_bytes), "segment.bytes": str(config.segment_bytes)}
++    assert 0 < config.segment_bytes <= config.retention_bytes / 4
++
++
++def test_the_crisis_topic_is_asked_for_as_before():
++    """A cap deletes the oldest events, also when nobody has read them: a page that waits in Kafka would be gone."""
++    assert _configs(TOPIC_CONFIGS[SolaceTopic.SAFETY]) == {}
++
++
++def test_a_new_topic_has_no_cap_until_somebody_gives_it_one():
++    assert _configs(TopicConfig(name="solace.next")) == {}

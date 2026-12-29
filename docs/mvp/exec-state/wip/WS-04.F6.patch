@@ -631,7 +631,7 @@ index 0000000..f0cf4f3
 +
 +**Not verified in this round:** the block on a real host. In the test, `docker compose exec -T grafana curl` is replaced by the same curl beside a real Loki.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index 021f4f4..530e201 100644
+index 021f4f4..a1579de 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
@@ -680,7 +680,7 @@ index 021f4f4..530e201 100644
  ## CrisisResourcesLocaleFallback
  
  **Meaning.** Within about the last hour, the service in the mail showed somebody on the crisis path the generic crisis resources (the local emergency number and an international directory), because their locale has no resources that a clinician verified. Only `en-US` has them today (D-29). It is a warning: the person was answered, and clinicians are paged as usual. The locale itself is not in the metric or the mail. Metric: `solace_crisis_resources_fallback_total`.
-@@ -481,11 +493,15 @@ Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to
+@@ -481,11 +493,23 @@ Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to
  Each line has two labels, `service` and `container`. Search for an id or an event name inside the line. Ask in Grafana (Explore, data source Loki), or on the host, after [Set up](#set-up):
  
  ```bash
@@ -691,23 +691,31 @@ index 021f4f4..530e201 100644
 +docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} |= "<request id>"' --data-urlencode since=24h --data-urlencode limit=1000
  ```
  
-+**An answer holds at most `limit` lines, and does not say when others are missing.** So count them. When there are as many as `limit`, a shorter `since` shows the same newest lines again, and the oldest line that you see is no place to go on from: newer ones can be missing too. Ask for the time in parts: in the place of `since` give `start=` and `end=`, in UTC as `2026-12-25T09:30:00Z`, and make each part shorter until fewer than `limit` lines come. In Grafana set the time range in the same way. The block in point 3 of [Before the services start again](backup-restore.md#before-the-services-start-again) does this by itself: put your own query and start into it.
++**An answer holds at most `limit` lines, and does not say when others are missing.** So count them. When there are as many as `limit`, a shorter `since` shows the same newest lines again, and the oldest line that you see is no place to go on from: newer ones can be missing too. Ask for the time in parts: in the place of `since` give `start=` and `end=`, in UTC as `2026-12-25T09:30:00Z`, and make each part shorter until fewer than `limit` lines come. Only an answer that begins with `{"status":"success"` is one: an error or an empty answer does not mean that there are no lines. It often means that they were too much for one answer, more than 4 MB or more than a minute of reading: make the part shorter then too, and do not raise `limit`. In Grafana set the time range in the same way. The block in point 3 of [Before the services start again](backup-restore.md#before-the-services-start-again) does this by itself: put your own query and start into it.
 +
-+**Lines from more than about 2 and a half hours ago can be missing while Loki holds them only in memory**, for up to half an hour after they came: after a long stop of the stack, or when Alloy catches up after an outage. Have Loki write them to its disk before you search, and wait 10 seconds: `docker compose exec -T grafana curl -sX POST http://loki:3100/flush`. It is safe to repeat.
++**Lines from more than about 2 and a half hours ago can be missing while Loki holds them only in memory**, for up to half an hour after they came: after a long stop of the stack, or when Alloy catches up after an outage. Loki also finds nothing old while it still starts. So wait for it, and have it write them to its disk before you search:
++
++```bash
++until docker compose exec -T grafana curl -fsS http://loki:3100/ready < /dev/null; do sleep 5; done
++docker compose exec -T grafana curl -fsS -X POST http://loki:3100/flush < /dev/null && sleep 10 &&
++  docker compose exec -T grafana curl -fsS http://loki:3100/metrics < /dev/null | grep -cE '^loki_ingester_(chunks_flush_failures_total|flush_queue_length) 0$' | grep -x 2 && echo "flush=done"
++```
++
++It is safe to repeat. Search only after `flush=done`. Without it Loki could not write some of the lines, since it started or just now, although `/flush` itself gives no error: `docker compose logs --tail 20 loki` says why. Make room on the disk when it is full, and only then `docker compose restart loki`, and repeat the block.
 +
  A line holds user and session ids. Do not copy it into a mail, a ticket or a chat that is not meant for patient data.
  
  Loki has no login and publishes no port. It is on the network `logs`, with Alloy, Grafana, Prometheus and Alertmanager only: whoever reaches it can read every line and stop it, so put nothing else on that network. Limits of the copy:
-@@ -529,7 +545,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+@@ -529,7 +553,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
  
  1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
  2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
 -3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
-+3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable|erasure_not_confirmed|erasure_repeat_"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes, and have Loki write to its disk before each search (`/flush`, in the same section). **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
++3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable|erasure_not_confirmed|erasure_repeat_"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes, and have Loki write to its disk before each search (the block that ends with `flush=done`, in the same section). **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
  4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
  
     ```bash
-@@ -742,6 +758,35 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -742,6 +766,35 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  **Escalate** to the platform owner at once: people in need cannot chat.
  
@@ -743,7 +751,7 @@ index 021f4f4..530e201 100644
  ## HostDiskUsage
  
  **Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops, and no crisis can be recorded. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
-@@ -767,7 +812,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -767,7 +820,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  1. `docker compose ps node-exporter` and its log.
  2. `docker compose up -d node-exporter`. If it does not start, the error names the cause.
@@ -752,7 +760,7 @@ index 021f4f4..530e201 100644
  
  **Escalate** to the platform owner if it is not back within an hour.
  
-@@ -780,10 +825,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -780,10 +833,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  **First checks**
  
  1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown, and the backup may be fine. Work on that first.
@@ -765,7 +773,7 @@ index 021f4f4..530e201 100644
  
  On the first start of a new environment the alert can fire until the first backup is finished.
  
-@@ -795,12 +840,26 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -795,12 +848,26 @@ On the first start of a new environment the alert can fire until the first backu
  
  **First checks**
  
@@ -793,7 +801,7 @@ index 021f4f4..530e201 100644
  ## AuditWriteFailures
  
  **Meaning.** Within about the last hour, the service in the mail could not write at least one row of the audit trail. What the user did was carried out, so the trail (D-10) now has a gap that nothing fills later. Metric: `solace_audit_write_failures_total`. The service name `unconfigured` means that a service writes no rows at all, because its audit trail was not set up at the start.
-@@ -830,7 +889,7 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -830,7 +897,7 @@ On the first start of a new environment the alert can fire until the first backu
     ```
  
     Exit code 0 and `"ok": true` mean that the rows that are there fit together. The last line on stderr has the reason and `tip_seq`.
@@ -803,7 +811,7 @@ index 021f4f4..530e201 100644
  
  **Escalate** to the security owner at once if anything says broken. Treat it as tampering until it is explained. Change and delete nothing in `audit_events`, and keep the backups of the last days: they show what was there.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index b85a0ed..4e2d6f2 100644
+index b85a0ed..57c4171 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -46,13 +46,18 @@ export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "d
@@ -962,7 +970,7 @@ index b85a0ed..4e2d6f2 100644
  - `<TARGET_TIME>` is the `--target-time` of the restore. **Look first that `recovered_to`, in the last line of the restore, is close to
    it.** The command only knows the time that you type. When `recovered_to` is much earlier although people used the app until
    `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again. That is more than one restore, so give
-@@ -328,6 +357,36 @@ decides about each one:
+@@ -328,6 +357,56 @@ decides about each one:
    that nobody was told about:** give the user id to the clinician on call by phone.
  - *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback
    mailbox in the first minute. Tell them before point 8, and let a clinician acknowledge those that are over.
@@ -971,24 +979,44 @@ index b85a0ed..4e2d6f2 100644
 +  with `docker compose up -d loki grafana`, and then:
 +
 +  ```bash
-+  docker compose exec -T grafana curl -sX POST http://loki:3100/flush < /dev/null; sleep 10
++  loki() { docker compose exec -T grafana curl -sS "$@" < /dev/null; }
++  flush() {
++    tries=0
++    until loki -f http://loki:3100/ready > /dev/null; do tries=$((tries + 1)); [ $tries -lt 120 ] || return 1; sleep 5; done
++    loki -f -X POST http://loki:3100/flush && sleep 10 &&
++      [ "$(loki -f http://loki:3100/metrics | grep -cE '^loki_ingester_(chunks_flush_failures_total|flush_queue_length) 0$')" = 2 ]
++  }
 +  search() {
-+    page=$(docker compose exec -T grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|retry_error|left_at_stop|not_paged|not_screened|screen_failed|not_published|not_kept|not_reported)|.*crisis.*_failed|safety_manual_escalation_failed|risk_alert_undeliverable|user_pii_unreadable|care_team_patient_unreadable" | event!~"crisis_(page_sweep|repage_sweep|unacknowledged_count)_failed"' --data-urlencode "start=$1" --data-urlencode "end=$2" --data-urlencode limit=5000 < /dev/null)
-+    if [ "$(printf '%s\n' "$page" | grep -oE '\["[0-9]{19}"' | wc -l)" -ge 5000 ]; then
-+      search "$1" $(( ($1 + $2) / 2 )) && search $(( ($1 + $2) / 2 )) "$2"
-+    else
++    page=$(loki -G http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|retry_error|left_at_stop|not_paged|not_screened|screen_failed|not_published|not_kept|not_reported)|.*crisis.*_failed|safety_manual_escalation_failed|risk_alert_undeliverable|user_pii_unreadable|care_team_patient_unreadable" | event!~"crisis_(page_sweep|repage_sweep|unacknowledged_count)_failed"' --data-urlencode "start=$1" --data-urlencode "end=$2" --data-urlencode limit=1000)
++    case $?$page in '0{"status":"success"'*) good=yes;; *) good=no;; esac
++    if [ $good = yes ] && [ "$(printf '%s\n' "$page" | grep -oE '\["[0-9]{19}"' | wc -l)" -lt 1000 ]; then
 +      printf '%s\n' "$page"
-+      case $page in '{"status":"success"'*) ;; *) return 1;; esac
++    elif [ $good = yes ] || [ $(($2 - $1)) -gt 60000000000 ]; then
++      search "$1" $((($1 + $2) / 2)) && search $((($1 + $2) / 2)) "$2"
++    else
++      printf 'no good answer: %s\n' "$page"; return 1
 +    fi
 +  }
-+  search "$(date -u -d <START_OF_THE_OUTAGE> +%s)000000000" "$(date -u +%s)000000000" && echo "search=complete" || echo "search=FAILED"
++  if ! from=$(date -u -d <START_OF_THE_OUTAGE> +%s); then echo "search=FAILED"
++  elif ! flush; then echo "flush=FAILED"; echo "search=FAILED"
++  elif search "${from}000000000" "$(date -u +%s)000000000"; then echo "search=complete"
++  else echo "search=FAILED"; fi
 +  ```
 +
 +  `<START_OF_THE_OUTAGE>` is in UTC, as `2026-12-25T09:30:00Z`, at most 30 days ago. **Go on only when the block ends with
-+  `search=complete`.** With `search=FAILED` the last answer says why, or Loki is not up yet: repeat the block. It first has Loki write to its
-+  disk what it still holds in memory: older lines are not found there. Loki gives at most 5000 lines at a time and does not say when
-+  it left some out, so the block then asks for each half of the time by itself. It leaves out three events of notification-service that
-+  come every few seconds while the database is away and name nobody.
++  `search=complete`.** It does three things:
++
++  - It waits until Loki is ready, for ten minutes at most. Until then `curl` may say `503` every few seconds: Loki is still reading what it
++    had in memory before it stopped.
++  - It has Loki write to its disk what it holds in memory: older lines are not found there. `flush=FAILED` means that Loki was not
++    ready in time, or could not write. `docker compose logs --tail 20 loki` says why. Make room on the disk when it is full, **and only
++    then** `docker compose restart loki`, and repeat the block.
++  - It searches. Loki gives at most 1000 lines here and does not say when it left some out, and it gives no answer at all when that would be too
++    large or takes too long. The block then asks for each half of the time by itself. `no good answer:` before
++    `search=FAILED` means that even a minute got none, and shows what came instead. When that is empty, look at the log of Loki as above; then
++    repeat the block. The lines above it are real ones, but not all: use them, and do not take them for the whole.
++
++  It leaves out three events of notification-service that come every few seconds while the database is away and name nobody.
 +
 +  Each line with a `user_id` that has no row in the tables is a crisis that perhaps nobody was told about: phone as above
 +  ([Finding logs](alerting.md#finding-logs), [from a user id to help](alerting.md#from-a-user-id-to-help)). For a line without a `user_id`,
@@ -999,7 +1027,7 @@ index b85a0ed..4e2d6f2 100644
  - `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
  - `state=closed_again`: when the list was written, this alert was open, and nobody had acknowledged it since the last page. The
    restored one is closed, so **nothing pages it any more.** Give the user id to the clinician on call by phone, now.
-@@ -337,24 +396,25 @@ decides about each one:
+@@ -337,24 +416,25 @@ decides about each one:
  **4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so replace the key that
  signs the user tokens (`AUTH_PRIVATE_KEY_PEM`). Do it as after a compromise of the user key, never with `new_jwt_key`, which keeps the
  old tokens valid: [Rotate a secret](secrets.md#rotate-a-secret), up to and including the render. **Leave out its last step,
@@ -1030,7 +1058,7 @@ index b85a0ed..4e2d6f2 100644
  ```
  
  These accounts then open only with a new link of "Forgot password". The command also removes their links to Google accounts, one that
-@@ -387,8 +447,8 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
+@@ -387,8 +467,8 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
  as_admin "$V1/users/on-call-clinicians"
  ```
  
@@ -1041,7 +1069,7 @@ index b85a0ed..4e2d6f2 100644
    page: compare it with the clinic's records and [change it](clinician-onboarding.md#a-clinician-with-a-new-phone-number).
  - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
    ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
-@@ -425,10 +485,11 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
+@@ -425,10 +505,11 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
  one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
  
  ```bash
@@ -1057,7 +1085,7 @@ index b85a0ed..4e2d6f2 100644
  ```
  
  **Repeat the last command until it exits 0**, without a list as `scripts.restore_list --no-list`. Then every service has confirmed
-@@ -440,7 +501,7 @@ within about an hour. An account that the restored database does not know shows
+@@ -440,7 +521,7 @@ within about an hour. An account that the restored database does not know shows
  
  ```bash
  as_admin "$V1/users/on-call-clinicians"
@@ -1066,7 +1094,7 @@ index b85a0ed..4e2d6f2 100644
  ```
  
  Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
-@@ -448,8 +509,9 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
+@@ -448,8 +529,9 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
  **10. Start Caddy,** and look whether the database is backed up again:
  
  ```bash
@@ -1078,7 +1106,7 @@ index b85a0ed..4e2d6f2 100644
  ```
  
  The agent takes a new base backup at once, because the database is on a new timeline. `status` fails until that is done, so
-@@ -501,8 +563,8 @@ too: then no report appears, and it proves nothing. When it was killed, the next
+@@ -501,8 +583,8 @@ too: then no report appears, and it proves nothing. When it was killed, the next
  **On any other host**, or to try the local copy:
  
  ```bash
@@ -2834,10 +2862,10 @@ index dbbe176..f172c36 100644
          assert found and "docs/runbooks/" + STOP_LINK in head, name
 diff --git a/tests/deploy/test_ws04_f6_documented_commands.py b/tests/deploy/test_ws04_f6_documented_commands.py
 new file mode 100644
-index 0000000..e2d967f
+index 0000000..7ba47e6
 --- /dev/null
 +++ b/tests/deploy/test_ws04_f6_documented_commands.py
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,741 @@
 +"""WS-04.F6: what the documented compose commands really do, with the compose files and the compose of this repository."""
 +from __future__ import annotations
 +
@@ -2849,6 +2877,7 @@ index 0000000..e2d967f
 +import subprocess
 +import sys
 +import time
++import uuid
 +
 +import pytest
 +import yaml
@@ -3178,11 +3207,17 @@ index 0000000..e2d967f
 +    return block
 +
 +
-+def _asks(block, start, docker, sleep="command sleep $1"):
++def _flush():
++    """The block of "Finding logs" that has Loki write its lines down before a search by hand."""
++    block, = (found for found in re.findall(r"^```bash\n(.*?)^```$", _part("docs/runbooks/alerting.md", "## Finding logs"), re.M | re.S) if "/flush" in found)
++    return block
++
++
++def _asks(block, start, docker, sleep="command sleep $1", timeout=120):
 +    script = block.replace("<START_OF_THE_OUTAGE>", start)
 +    assert not re.search(r"<[A-Z_]+>", script)
 +    return subprocess.run(["bash", "-c", f"docker() {{\n{docker}\n}}\nsleep() {{ {sleep}; }}\n{script}"], stdin=subprocess.DEVNULL,  # noqa: S603, S607
-+                          capture_output=True, text=True, timeout=120, check=False)
++                          capture_output=True, text=True, timeout=timeout, check=False)
 +
 +
 +def _utc(seconds):
@@ -3199,6 +3234,57 @@ index 0000000..e2d967f
 +        assert re.findall(rf'"{event}"(.*)', code) == [", error_type=type(exc).__name__)"], event
 +
 +
++class _Loki:
++    """The Loki of the compose files: its image, its config and its limits, with a volume that survives a crash."""
++
++    def __init__(self, tmp_path):
++        loki = yaml.load(_read("docker-compose.observability.yml"), Loader=_Compose)["services"]["loki"]  # noqa: S506
++        limits = loki["deploy"]["resources"]["limits"]
++        self.name, self.dir = f"ws04f6-loki-{secrets.token_hex(4)}", tmp_path
++        self.curl = f"command docker run --rm -i --network container:{self.name} -v {tmp_path}:/in:ro buildpack-deps:trixie-curl"
++        self.begin = (f"docker run -d --name {self.name} --add-host loki:127.0.0.1 --cpus {limits['cpus']} --memory {limits['memory']} -v /loki "
++                      f"-v {REPO}/infrastructure/grafana/loki/loki-config.yml:/etc/loki/local-config.yaml:ro {loki['image']} "
++                      "-config.file=/etc/loki/local-config.yaml")
++
++    def shell(self, command):
++        done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=180, check=False)  # noqa: S603, S607
++        assert done.returncode == 0, (command, done.stderr[-1500:])
++
++    def __enter__(self):
++        try:
++            self.shell(self.begin)
++            self.shell(f"for n in $(seq 90); do {self.curl} curl -fsS http://loki:3100/ready && exit; sleep 1; done; exit 1")
++        except BaseException:
++            self.__exit__()
++            raise
++        return self
++
++    def __exit__(self, *_):
++        subprocess.run(["docker", "rm", "-f", "-v", self.name], capture_output=True, timeout=60, check=False)  # noqa: S603, S607
++
++    def push(self, service, lines):
++        """In parts that Loki takes: it refuses more than about 4 MB a second, and curl then waits and repeats."""
++        for old in self.dir.glob("push-*.json"):
++            old.unlink()
++        for n in range(0, len(lines), 2500):
++            values = [[str(at), json.dumps(line)] for at, line in lines[n:n + 2500]]
++            body = {"streams": [{"stream": {"service": service, "container": service}, "values": values}]}
++            (self.dir / f"push-{n:06}.json").write_text(json.dumps(body), encoding="utf-8")
++        self.shell(f"{self.curl} sh -ec 'for f in /in/push-*.json; do curl -fsS --retry 20 --retry-delay 1 -H \"Content-Type: application/json\" "
++                   "--data-binary @$f http://loki:3100/loki/api/v1/push; done'")
++
++    def asks(self, start, block=None):
++        """The documented block: `docker compose exec -T grafana curl ...` becomes the same curl beside this Loki."""
++        return _asks(block or _search(), start, f'shift 4; {self.curl} "$@"', timeout=600)
++
++
++def _line(event, user_id, **more):
++    """A log line with the fields, and so the size, of one that a retrier of crisis events writes."""
++    return {"event_id": str(uuid.uuid4()), "correlation_id": str(uuid.uuid4()), "user_id": user_id, "session_id": str(uuid.uuid4()),
++            "error_type": "ConnectionRefusedError", "event": event, "service": "safety-service", "environment": "production",
++            "logger": "solace_events.publish_retry", "level": "error", "timestamp": "2026-12-29T10:00:00.123456Z", **more}
++
++
 +@pytest.mark.integration
 +@pytest.mark.realinfra
 +def test_the_search_goes_back_to_the_start_of_the_outage(tmp_path):
@@ -3207,62 +3293,128 @@ index 0000000..e2d967f
 +    A shorter time from now shows the same ones again. The oldest one shown is no place to go on from: where an answer goes over a
 +    full hour, Loki puts older lines of a quiet service into it and leaves out newer ones of a loud one. And a line that is older
 +    than about 2 hours and 40 minutes, but still in the memory of Loki, is not found at all, as after a longer stop of the stack.
++    An answer of about 4000 lines of the real size is over the 4 MB of one message inside Loki, and then no answer comes at all.
++    The block is pasted at once after a crash, when Loki still reads its write-ahead log.
 +    """
-+    image = yaml.load(_read("docker-compose.observability.yml"), Loader=_Compose)["services"]["loki"]["image"]  # noqa: S506
-+    name, now = f"ws04f6-loki-{secrets.token_hex(4)}", int(time.time())
-+    began = now - 4 * 3600
-+
-+    def stream(service, lines):
-+        return {"stream": {"service": service, "container": service}, "values": [[str(at), json.dumps(line)] for at, line in lines]}
-+
++    began = int(time.time()) - 4 * 3600
 +    # an event that must stay in the search although it comes each second and names nobody, and the sweeps
-+    noise = [((began + n) * 10**9, {"event": "therapy_crisis_publish_retry_error", "error_type": "KeyError"}) for n in range(0, 14300, 2)]
++    noise = [((began + n) * 10**9, _line("therapy_crisis_publish_retry_error", "synthetic-many")) for n in range(0, 14300, 2)]
++    # two hours, so that at least one full hour of the clock has more than 5000 lines
++    noise += [((began + 3600) * 10**9 + n * 8 * 10**8 + 11, _line("safety_crisis_publish_retry_failed", "synthetic-many")) for n in range(9000)]
++    assert min(len(json.dumps(line)) for _, line in noise) > 370
 +    sweeps = [((began + n) * 10**9 + k, {"event": event, "error_type": "ConnectionError"}) for n in range(0, 14300, 15)
 +              for k, event in enumerate(("crisis_page_sweep_failed", "crisis_repage_sweep_failed", "crisis_unacknowledged_count_failed"))]
-+    crises = [((began + 60 * n) * 10**9 + 7, {"event": "safety_manual_escalation_failed", "user_id": f"synthetic-{n}"}) for n in range(1, 5)]
-+    (tmp_path / "push.json").write_text(json.dumps({"streams": [
-+        stream("therapy-service", noise), stream("notification-service", sweeps), stream("safety-service", crises)]}), encoding="utf-8")
-+    curl = f"command docker run --rm -i --network container:{name} -v {tmp_path}:/in:ro buildpack-deps:trixie-curl"
-+
-+    def shell(command):
-+        return subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=120, check=False)  # noqa: S603, S607
-+
-+    try:
-+        begun = shell(f"docker run -d --name {name} --add-host loki:127.0.0.1 --tmpfs /loki:uid=10001 "
-+                      f"-v {REPO}/infrastructure/grafana/loki/loki-config.yml:/etc/loki/local-config.yaml:ro {image} "
-+                      "-config.file=/etc/loki/local-config.yaml")
-+        assert begun.returncode == 0, begun.stderr[-1500:]
-+        limit = time.monotonic() + 90
-+        while shell(f"{curl} curl -fsS http://loki:3100/ready").returncode != 0:
-+            assert time.monotonic() < limit, shell(f"docker logs --tail 20 {name}").stderr
-+            time.sleep(2)
-+        pushed = shell(f"{curl} curl -fsS -H 'Content-Type: application/json' --data-binary @/in/push.json http://loki:3100/loki/api/v1/push")
-+        assert pushed.returncode == 0, pushed.stderr
-+        # `docker compose exec -T grafana curl ...` becomes the same curl beside this Loki
-+        done = _asks(_search(), _utc(began - 60), f'shift 4; {curl} "$@"')
-+    finally:
-+        shell(f"docker rm -f -v {name}")
++    crises = [((began + 60 * n) * 10**9 + 7, _line("safety_manual_escalation_failed", f"synthetic-{n}")) for n in range(1, 5)]
++    with _Loki(tmp_path) as loki:
++        loki.push("therapy-service", sorted(noise, key=lambda line: line[0]))  # Loki takes no line that is an hour older than the last
++        loki.push("notification-service", sweeps)
++        loki.push("safety-service", crises)
++        loki.shell(f"docker kill {loki.name} && docker start {loki.name}")
++        done = loki.asks(_utc(began - 60))
 +    assert {f"synthetic-{n}" for n in range(1, 5)} <= set(re.findall(r"synthetic-\d", done.stdout)), (done.stderr[-1500:], done.stdout[:300])
 +    assert len(set(re.findall(r'\["(\d{19})"', done.stdout))) == len(noise) + len(crises)
 +    assert "_sweep_failed" not in done.stdout and done.stdout.rstrip().endswith("search=complete")
 +
 +
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_loki_that_cannot_write_its_lines_down_is_not_taken_for_a_searched_one(tmp_path):
++    """`/flush` answers 204 also when the disk takes nothing, and the old lines are then not found, with a good answer."""
++    began = int(time.time()) - 4 * 3600
++    with _Loki(tmp_path) as loki:
++        loki.push("safety-service", [((began + 60) * 10**9, _line("safety_manual_escalation_failed", "synthetic-1"))])
++        loki.shell(f"docker exec -u 0 {loki.name} chmod a-w /loki/chunks")
++        refused = loki.asks(_utc(began))
++        assert "search=complete" not in refused.stdout and refused.stdout.rstrip().endswith("search=FAILED"), refused.stdout[-500:]
++        assert "flush=FAILED" in refused.stdout
++        assert "flush=done" not in loki.asks("", _flush()).stdout
++        # what the text says to do: make room, restart Loki, repeat the block
++        loki.shell(f"docker exec -u 0 {loki.name} chmod u+w /loki/chunks && docker restart {loki.name}")
++        assert loki.asks("", _flush()).stdout.rstrip().endswith("flush=done")
++        done = loki.asks(_utc(began))
++    assert "synthetic-1" in done.stdout and done.stdout.rstrip().endswith("search=complete"), (done.stderr[-1500:], done.stdout[-500:])
++
++
++FOUND = """echo '{"status":"success","data":{"resultType":"streams","result":[]}}'"""
++FLUSHED = r"printf 'loki_ingester_chunks_flush_failures_total 0\nloki_ingester_flush_queue_length 0\n'"
++
++
++def _loki_says(query, ready=":", flush=":", metrics=FLUSHED):
++    """`docker` of the operator, with one shell command for each thing that the block can ask of Loki. It writes down what was asked."""
++    return (f'case "$*" in */ready*) echo ready >&2; {ready};; */flush*) echo flush >&2; {flush};; */metrics*) echo metrics >&2; {metrics};; '
++            f'*query_range*) echo query >&2; {query};; *) echo "unknown: $*" >&2; return 99;; esac')
++
++
++def _asked(done):
++    return [word for word in done.stderr.split("\n") if word in ("ready", "flush", "metrics", "query")]
++
++
 +@pytest.mark.parametrize("answer", ["", "Ingester not ready: waiting for 15s after being ready", "parse error at line 1, col 9: syntax error"])
 +def test_a_search_that_got_no_answer_is_not_taken_for_an_empty_one(answer):
-+    done = _asks(_search(), "2026-12-25T09:30:00Z", f"echo '{answer}'", sleep=":")
++    done = _asks(_search(), "2026-12-25T09:30:00Z", _loki_says(f"echo '{answer}'"), sleep=":")
 +    assert done.stdout.rstrip().endswith("search=FAILED") and "search=complete" not in done.stdout
-+    empty = _asks(_search(), "2026-12-25T09:30:00Z", """echo '{"status":"success","data":{"resultType":"streams","result":[]}}'""", sleep=":")
++    assert answer in done.stdout and len(_asked(done)) < 40  # it says why, and does not ask for each minute of a Loki that is down
++    empty = _asks(_search(), "2026-12-25T09:30:00Z", _loki_says(FOUND), sleep=":")
 +    assert empty.stdout.rstrip().endswith("search=complete")
++
++
++def test_an_answer_that_was_cut_off_on_its_way_is_no_answer():
++    done = _asks(_search(), "2026-12-25T09:30:00Z", _loki_says("""echo '{"status":"success","data":{"resu'; return 18"""), sleep=":")
++    assert done.stdout.rstrip().endswith("search=FAILED") and "search=complete" not in done.stdout
++
++
++def test_a_time_with_too_much_for_one_answer_is_asked_in_parts():
++    """More than 4 MB, or more than Loki reads in a minute: it gives an empty answer, however often the same question is put."""
++    big = r"""for a in "$@"; do case $a in start=*) s=${a#start=};; end=*) e=${a#end=};; esac; done
++        if [ $((e - s)) -gt 1800000000000 ]; then echo; else echo "{\"status\":\"success\", \"from\": $s, \"to\": $e}"; fi"""
++    done = _asks(_search(), _utc(time.time() - 4 * 3600), _loki_says(big), sleep=":")
++    assert done.stdout.rstrip().endswith("search=complete"), done.stdout[-500:]
++    parts = [(int(a), int(b)) for a, b in re.findall(r'"from": (\d+), "to": (\d+)', done.stdout)]
++    assert len(parts) >= 8 and all(before[1] == after[0] for before, after in zip(parts, parts[1:], strict=False))  # no gap between two parts
++    assert parts[-1][1] - parts[0][0] > 4 * 3600 * 10**9 - 10**10
++
++
++def test_the_search_waits_until_loki_has_read_its_write_ahead_log(tmp_path):
++    late = f"echo x >> {tmp_path}/tries; [ $(wc -l < {tmp_path}/tries) -gt 40 ] || return 22"
++    done = _asks(_search(), "2026-12-25T09:30:00Z", _loki_says(FOUND, ready=late), sleep=":")
++    assert _asked(done) == ["ready"] * 41 + ["flush", "metrics", "query"] and done.stdout.rstrip().endswith("search=complete")
++
++
++@pytest.mark.parametrize("says", [
++    {"ready": "return 22"}, {"flush": "return 22"}, {"metrics": "return 7"}, {"metrics": ":"},
++    {"metrics": FLUSHED.replace("total 0", "total 3")}, {"metrics": FLUSHED.replace("length 0", "length 12")}])
++def test_a_flush_that_was_not_made_is_not_followed_by_a_search(says):
++    done = _asks(_search(), "2026-12-25T09:30:00Z", _loki_says(FOUND, **says), sleep=":")
++    assert done.stdout.rstrip().endswith("search=FAILED") and "flush=FAILED" in done.stdout and "query" not in _asked(done)
++
++
++@pytest.mark.parametrize("says", [{"flush": "return 22"}, {"metrics": "return 7"}, {"metrics": FLUSHED.replace("total 0", "total 3")}])
++def test_the_flush_before_a_search_by_hand_says_only_what_was_done(says):
++    assert "flush=done" not in _asks(_flush(), "", _loki_says(FOUND, **says), sleep=":").stdout
++    assert _asks(_flush(), "", _loki_says(FOUND), sleep=":").stdout.rstrip().endswith("flush=done")
++
++
++@pytest.mark.parametrize("block", [_search, _flush])
++def test_no_command_of_a_pasted_block_reads_the_lines_that_follow_it(block):
++    """`exec -T` passes its input on: without this it takes the rest of what the operator pasted, and the shell never sees it."""
++    commands = [line for line in block().splitlines() if "docker compose exec" in line]
++    assert commands and [line for line in commands if "< /dev/null" not in line] == []
++
++
++def test_a_start_that_is_no_time_is_not_searched_for():
++    done = _asks(_search(), "yesterdayy", _loki_says(FOUND), sleep=":")
++    assert done.stdout.rstrip().endswith("search=FAILED") and "search=complete" not in done.stdout and "query" not in _asked(done)
 +
 +
 +def test_no_runbook_takes_the_newest_lines_for_all_lines():
 +    for name in DOCS:
 +        for command in re.findall(r"loki/api/v1/query_range(?:[^\n]|(?<=\\)\n)*", _read(name)):
-+            assert re.search("limit=[15]000", command), (name, command)
++            assert "limit=1000" in command, (name, command)
 +        assert not re.search(r"ask again for a shorter time", " ".join(_read(name).split())), name
 +    assert "http://loki:3100/flush" in _search()
++    assert not re.search(r"5000", _part("docs/runbooks/backup-restore.md", "### Before the services start again"))
 +    said = " ".join(_part("docs/runbooks/alerting.md", "## Finding logs").split())
-+    for needle in ("does not say", "in parts", "fewer than", "http://loki:3100/flush", "`start=`", "`end=`", "(backup-restore.md#before-the-services-start-again)"):
++    for needle in ("does not say", "in parts", "fewer than", "http://loki:3100/ready", "http://loki:3100/flush", "flush=done", "an empty answer", "`start=`", "`end=`", "(backup-restore.md#before-the-services-start-again)"):
 +        assert needle in said, needle
 +
 +

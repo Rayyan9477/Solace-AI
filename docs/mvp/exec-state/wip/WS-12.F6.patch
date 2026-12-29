@@ -88,10 +88,10 @@ index 222f7c3..420c79d 100644
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
 diff --git a/docs/mvp/exec-state/reports/WS-12.F6-report.md b/docs/mvp/exec-state/reports/WS-12.F6-report.md
 new file mode 100644
-index 0000000..a81231f
+index 0000000..bf63cf9
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F6-report.md
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,247 @@
 +# WS-12.F6: the shared crisis screen reads dashes, brackets, new emoji and an announced overdose
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `419a35cef37c05c674a3d15749b4d38abb8b661c`; head tree: see the hand-back.
@@ -302,9 +302,20 @@ index 0000000..a81231f
 +
 +### Regression
 +
-+One pytest process at a time, on the final tree:
++One pytest process at a time, on the final tree but for one mark in 11.8:
 +
-+@@REG@@
++| Suite | Result |
++| --- | --- |
++| tests/clinical without `test_screen_text_properties.py` | 5,334 passed, 1 failed: `test_every_known_limit_example_screens_at_its_marked_level`. One of my new examples in 11.8 had no level of its own. Marked; no code changed |
++| after that: the files of tests/clinical that read the record | 3,571 passed |
++| `test_screen_text_properties.py`, all of it | 6,446 passed |
++| services/safety_service/tests | 2,301 passed, 1 skipped |
++| diagnosis, `-k screen` | 2,052 passed |
++| orchestrator, `-k "screen or crisis"` | 1,173 passed |
++| therapy, `-k "lexicon or screen"` | 53 passed |
++| tests/build, `-k "lexicon or lint"` | 60 passed, 12 skipped |
++
++The checksums of the sources and the tests were the same before and after.
 +
 +### Rulings (proposed)
 +
