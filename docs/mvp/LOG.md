@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-29 (19:15 UTC): 22 fix lanes; 16 joined in `w4fix` (HEAD `d6ba703`); six running; none waiting
+- HEAD `00e4870`. Joined in `w4fix`, not landed: 16 of 22 fix lanes. New since 15:00: WS-01.F6 (image security, `3d1084e`, `1ddd075`), WS-11.F7 (session events, `5f6994e`), WS-12.F6 (word list 1.2, `5e42f67`; its merge tests are running). Merge tests of all others green.
+- Early live run of the joined tree `5f6994e`: strict 147 passed, 1 failed (an outdated list in a test, corrected in `3090baf`, still to be shown live); dev 60 passed.
+- Running (6): WS-04.F6 (`ws04f6`, `wf_65ce0da8-2c1`); WS-13.F12 (`ws13f12`, `wf_a5d82b1e-959`); WS-03.F10 (`ws03f10`, `wf_5f488858-ab0`) and WS-03.F11 (`ws03f11`, `wf_183a5e13-55e`), both on the provisional base `937772f`; WS-12.F7 (`ws12f7`, `wf_c27976b9-ed4`) on a provisional join; WS-12.F8 (`ws12f8`, `wf_fd27dda8-662`) on `d6ba703`.
+- New finding task WS-12.F8: ages in other spellings in the crisis word list (brief `briefs/WS-12.F8-brief.md`).
+- Join notes (controller): the WS-12.F6 points are done. WS-04.F6 needs four text conflicts resolved with `scratchpad/d/res04.py`. WS-03.F11 lands with its DEPLOY.md hand-off, else `test_mvp_043` is red. `tools/cloud/images` of `w4fix` go with the landing (`w4land.sh`).
+- Finished worktrees archived as local refs `refs/archive/<name>` and removed (252); the pushed patches are unchanged.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-29 (15:00 UTC): 13 of 21 fix lanes joined in `w4fix`; five lanes running; three waiting
 - HEAD `152d63d`. Joined in `w4fix`, not landed: 13 of 21 fix lanes. New since 12:36: WS-15.F7 (controller commit `82ed5b0`; merge tests green: therapy 3478, diagnosis 9106, orchestrator 9219, safety 2364, personality 869, contracts 179, integration 480, bootstrap 775, infra 1054) and WS-13.F11 (controller commit `c83431c`; five open minors closed by the controller, test first; its merge tests are running).
 - Running (5): WS-12.F6 (`ws12f6`, `wf_b2c8f0e0-7d4`); WS-04.F6 (`ws04f6`, `wf_65ce0da8-2c1`); WS-11.F7 (`ws11f7`, `wf_6b20c730-b16`); WS-01.F6 (`ws01f6`, `wf_9019d535-9ff`); WS-13.F12 (`ws13f12`, `wf_a5d82b1e-959`, started 15:00 UTC on base `c83431c`).

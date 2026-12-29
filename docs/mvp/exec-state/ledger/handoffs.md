@@ -982,7 +982,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-04.11) Landing with WS-14.10: the strict_shell fixture of services/user-service/tests/test_mvp_218_user_pii_codec.py needs POSTGRES_PASSWORD_FILE, ENCRYPTION_MASTER_KEY_FILE and ENCRYPTION_SEARCH_HASH_SALT_FILE and random values (low entropy today). (checked in the final round, 2026-12-27)
 - [ ] (from WS-04.11) Controller: three boot smokes before landing (dev; strict staging with test_w3_secrets_injection.py; strict production), commands in reports/WS-04.11-report.md. A new dev default in env-contract.yaml needs its digest in KNOWN_DEV_VALUE_SHA256. docs/runbooks/secrets.md: say that strict refuses public values and weak or non-file secrets (about 32 random characters). Tick the two WS-03.7 lines to WS-04.11.
 - [x] (from WS-04.11) Everyone who adds a dev default to deploy/env/env-contract.yaml: add its digest to KNOWN_DEV_VALUE_SHA256 in production_guards.py; a test in test_mvp_349_secret_source_guards.py fails until then. (checked in the final round, 2026-12-27)
-- [ ] (from WS-04.11) Owner of docs/runbooks/secrets.md: say that strict start-up refuses the public values in every secret file a service reads, and a required secret that is weak or not from a file; a hand-made secret needs about 32 random characters.
+- [x] (from WS-04.11) Owner of docs/runbooks/secrets.md: say that strict start-up refuses the public values in every secret file a service reads, and a required secret that is weak or not from a file; a hand-made secret needs about 32 random characters.
 - [x] (from WS-04.11) Bookkeeper: tick the two WS-03.7 lines to WS-04.11 (handoffs.md 778 and 785) and the WS-04.11 half of the WS-04.10 line about AUDIT_HMAC_KEY (893). (checked in the final round, 2026-12-27)
 - [x] (from WS-17.13) Can be ticked: the line to WS-17.13 from WS-17.4 (exception text in domain and repository logs). (checked in the final round, 2026-12-27)
 - [x] (from WS-17.13) Partly done: the WS-17.11 line about MGET and error_type. The error_type part for weaviate_repo.py and redis_cache.py is closed; the MGET part stays open. (checked in the final round, 2026-12-27)
@@ -1141,7 +1141,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-14.F3) WS-14.16/WS-14.13 landing, still open: services/user-service/src/main.py does not call watch_late_consumer(runtime, ERASURE_TRACKER_GROUP), so /live does not see a dead completion tracker. Not in this brief, so left alone. (checked in the final round, 2026-12-27)
 - [x] (from WS-14.F3) WS-14.18/14.20 and WS-08.11/08.12: any class that implements ErasureRequestRepository now needs due_repeats and record_repeat. The hunk in main.py is 5 lines after the tracker's subscription plus the imports; config.py gets one new class and one field.
 - [x] (from WS-14.F3) WS-05.15 / WS-05.F3 (E2E): the shortest first delay is 30 minutes, so set requested_at back in the database to test a repeat.
-- [ ] (from WS-14.F3) Alerts (W5 candidate): alert on erasure_repeat_failed and erasure_repeat_pass_failed.
+- [x] (from WS-14.F3) Alerts (W5 candidate): alert on erasure_repeat_failed and erasure_repeat_pass_failed.
 - [x] (from WS-14.F3) WS-08: Redis sessions are not a store of the user-service erasure, so a repeat does not end them again if the revocation at the deletion failed. (checked in the final round, 2026-12-27)
 - [x] (from WS-14.F3) WS-14.18/14.20, WS-08.11/08.12: a class that implements ErasureRequestRepository needs record_repeat(repeat, *, gap, publish); gap is new.
 - [x] (from WS-14.F3) WS-05.15 / 05.F3 (E2E): to test a repeat, set back both erasure_requests.requested_at and event_outbox.published_at of its user.deleted.
@@ -1335,7 +1335,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [x] (from WS-11.16) WS-11.20: auth.claims in the socket handler is the payload of the last accepted token (cns, loc), also after an auth frame.
 - [x] (from WS-11.16) WS-11.10: every socket ends in _ws_close or _ws_left_behind, then writes.drain().
 - [x] (from WS-11.16) WS-03: rows in deploy/env/env-contract.yaml for ORCHESTRATOR_WS_MAX_FRAME_BYTES (8192) and ORCHESTRATOR_WS_MESSAGES_PER_MINUTE (30). (checked in the final round, 2026-12-27)
-- [ ] (from WS-11.16) Alert owner (WS-04): no rule reads solace_ws_limiter_errors_total.
+- [x] (from WS-11.16) Alert owner (WS-04): no rule reads solace_ws_limiter_errors_total.
 - [x] (from WS-11.16) WS-11.18: from the call of app.state.ws_limiter.close_user(user_id, 4401) on, no turn begins on the user's open sockets of this process, also not for a frame that is in its token check or thread check. The thread lookup of such a frame does not start; one that has already begun ends by itself. A turn that already runs still finishes, so wait for the thread locks as planned.
 - [x] (from WS-08.15) WS-08.17: erase mfa_recovery_codes and user_mfa_factors as the user (store identity_mfa, LATE_ROWS_SQL). Without the user's context a DELETE removes 0 rows with no error, and a lookup finds no factor. (checked in the final round, 2026-12-27)
 - [x] (from WS-08.15) WS-08.18: erase password_reset_tokens (store identity_reset_tokens, LATE_ROWS_SQL). The table has no RLS, so every query must name the user or the hash. (checked in the final round, 2026-12-27)

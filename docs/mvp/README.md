@@ -6,12 +6,12 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-29 15:00 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
+*Edit this section by hand when the phase changes. Last updated 2026-12-29 19:15 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
 
-- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc` (landed `05d9c47`). HEAD is `152d63d`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
-- **Final round:** 13 of 21 fix lanes are joined in `w4fix` with green merge tests, not landed. The newest are WS-15.F7 (`82ed5b0`) and WS-13.F11 (`c83431c`; its merge tests are running).
-- **Running (5):** WS-12.F6, WS-04.F6, WS-11.F7, WS-01.F6, WS-13.F12 (started 15:00 UTC).
-- **Waiting (3):** WS-03.F10 and WS-03.F11 (after WS-04.F6 is joined); WS-12.F7 (last).
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc` (landed `05d9c47`). HEAD is `00e4870`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
+- **Final round:** 22 fix lanes. 16 of 22 are joined in `w4fix` (HEAD `d6ba703`), not landed; the merge tests of all but WS-12.F6 are green. Early live run of the joined tree `5f6994e`: strict 147 passed, 1 failed (an outdated list in a test, corrected in `3090baf`, still to be shown live); dev 60 passed.
+- **Running (6):** WS-04.F6; WS-13.F12; WS-03.F10 and WS-03.F11 (provisional base `937772f`); WS-12.F7 (provisional join); WS-12.F8 (ages in other spellings in the crisis word list; on `d6ba703`).
+- **Waiting:** none.
 - **Weekly usage limit:** the lanes stopped from about 01:00 to 02:00 UTC on 2026-12-29 and resumed at 10:27 UTC; nothing was lost.
 - **Owner only:** WS-05.19 (AWS); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
 
