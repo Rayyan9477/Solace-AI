@@ -87,13 +87,15 @@ index 95afb01..b018d58 100644
    the ids of the chats in which it was seen, but nothing of what the person
 diff --git a/docs/mvp/exec-state/reports/WS-15.F7-report.md b/docs/mvp/exec-state/reports/WS-15.F7-report.md
 new file mode 100644
-index 0000000..396a867
+index 0000000..88426b8
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.F7-report.md
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,77 @@
 +# WS-15.F7 report: score bands, the window over all chats, old sessions in memory
 +
-+Base tree `7883603628603396618bbac536243407db18b5104a5` (checkpoint "WS-15.F7:base"); head: see the end.
++Base tree: `7883628603396618bbac536243407db18b5104a5` (the first "WS-15.F7:base", before any edit; lane base
++commit `52edaf9`). The first run was cut off. The second one started from `d52d8115914c1c88e9b7f182a8f31f229d452f48`,
++read its whole diff, kept it, and added the last sentence of HUNT-therapy-4. Head: see the end.
 +
 +## What changed, by point
 +
@@ -101,13 +103,71 @@ index 0000000..396a867
 +|---|---|
 +| HUNT-diagnosis-memory-1 | One table `SCORE_BANDS` in `src/solace_clinical/score_bands.py`, read by the outcome tracker, `OutcomeMeasure` and `calculate_stepped_care_level` (therapy) and by `severity.py` and `value_objects.py` (diagnosis). A band has its first score. A fraction of a questionnaire is a `ValueError`, and nothing is recorded. ORS, SRS, CORE-10 and DASS-21 had the same slip (label against `is_clinical` at the cutoff): fixed. WHO-5 was right and keeps its bands. The abbreviated PCL-5 of diagnosis is another instrument and keeps its halved cutoffs. |
 +| HUNT-therapy-2 | `_take_risk_of_person` also merges a window that is over (`merge_windows`), but only where the session has a window: a risk of an unknown time stays strict. |
-+| HUNT-therapy-4 | `TherapyOrchestrator.drop_unused_sessions`, run every 5 minutes by the background task `therapy_memory_sweep` and at once above 1024 sessions. A copy goes 90 minutes after its last use when the blob in Redis has all of it. One that another worker removed first gives its risk to the record. A copy with a risk that is not stored never goes; after 14 days it loses its messages. `get_user_progress` reads the running sessions from the store too, or the number would go down after the drop. |
++| HUNT-therapy-4 | `TherapyOrchestrator.drop_unused_sessions`, run every 5 minutes by the background task `therapy_memory_sweep` and at once above 1024 sessions. A copy goes 90 minutes after its last use when the blob in Redis has all of it. One that another worker removed first gives its risk to the record. A copy with a risk that is not stored never goes; after 14 days it loses its messages. `get_user_progress` reads the running sessions from the store too, or the number would go down after the drop. An idle end whose removal nobody has confirmed (`_unanswered_ends`) held the session as well: it goes after the same 14 days. |
 +| Brother in diagnosis | It had the limit (MVP-255) but no time: `drop_unused_sessions` and the task `diagnosis_memory_sweep` use the same conditions as its limit. |
 +| AUD-WS-15-3 | Tests for the refusal, and one strictness (own environment or bare `ENVIRONMENT`) for the whole composition. Brothers fixed: the check of Redis and the one of disabled events. |
 +| AUD-H7-4 | `_RaisedRisk.found` keeps the result of step 1; a timeout, or an error on a crisis turn, returns and stores its symptoms and timing. |
 +| AUD-WS-06-2 | The alias is gone. A strict start logs the warning `therapy_ignores_setting` when the variable is set. The row in `env-contract.yaml` is marked unused for WS-12.13. |
 +| HUNT-release-skew-stored-state-1 | A calm message to a stored session that nobody can read gets the 404 of a lost key (`UNREADABLE_SESSION`), so the orchestrator starts another session. The stored value stays. |
 +
++
++## RED
++
++Shown again by the second run, on a copy of the worktree with the sources of the lane base and the new tests:
++
++| Tests | Without the change |
++|---|---|
++| `tests/clinical/test_ws15_f7_score_bands.py` | 112 failed, 44 passed (all eight boundaries of PHQ-9 and GAD-7 among them) |
++| `test_progress.py` (therapy) | 1 failed: the corrected `test_record_score_phq9` |
++| `test_ws_15_f7_window_over_all_chats.py` | 6 failed, 1 passed |
++| `test_ws_15_f7_unreadable_session.py` | 5 failed, 2 passed (a crisis was answered before as well) |
++| `test_mvp_197_api_status_contract.py` | 4 failed: the "message" cases |
++| `test_ws_15_f7_strict_start.py` | 17 failed, 10 passed |
++| `test_ws15_f7_step_one_and_memory.py` (diagnosis) | 11 failed, 1 passed |
++| `test_mvp_046`, `test_mvp_124` (diagnosis) | 1 failed each: the adapted cases |
++
++The module `test_ws_15_f7_sessions_in_memory.py` needs the new constants, so its RED comes from mutations of the new code
++on the copy: no sweep 19 failed of 31; the risk ignored 3; any stored copy counts as enough 5; a session used meanwhile is
++dropped 1; the progress reads the memory only 1. More mutations: the window merged where the session has none 1; the strict
++refusal of the erasure removed 9 (AUD-WS-15-3; its cases "both" and "own" pass on the old code, which had the refusal).
++The case of the unconfirmed idle end was red in the worktree before its fix.
++
++@@REG@@
++
++## Proposed rulings
++
++- The full PCL-5 has its cutoff at 33 - it is the value that the code had in `clinical_cutoff`, within the published 31 to
++  33 - a person with 31 or 32 reads as below the cutoff until the clinician answers (CLINICAL-VALIDATION 1.3); no score is
++  recorded today.
++- CORE-10 and DASS-21 keep their numbers, only the slip at the boundary is gone - they are not checked against a
++  publication, and nothing records them - a wrong label if somebody connects them before the clinician has answered (1.5).
++- A strict start with `THERAPY_KAFKA_ENABLED` set logs a warning and is not refused - compose still sets it, and its
++  removal waits for WS-12.13 - somebody who sets it to false to stop the events reads only a log line; the events go on,
++  which is the safe side.
++- A copy whose risk is not stored stays until the process stops, but without its words after 14 days - the risk is what
++  must not get lost, and the store keeps nobody's words for longer - an end after 14 days records such a session without
++  its conversation.
++- A calm copy that the store does not have goes above the limit of 1024 sessions - else a store that is down has no limit
++  at all - the words of a calm chat are lost while more than 1024 people write during an outage of Redis.
++- A calm message to an unreadable session is a 404, an end of it stays a 500 - only the message has a caller that starts
++  another session at a 404 - none known.
++- What step 1 found counts also when the turn ran out of time, and replaces the list of the client in the answer - as in a
++  whole turn - none known.
++
++## Hand-offs
++
++- **WS-12.13** (waits for the owner): remove `THERAPY_KAFKA_ENABLED` from `docker-compose.yml` (therapy-service, line 764)
++  and from `deploy/env/env-contract.yaml`, then `OLD_EVENTS_FLAG` with its warning in
++  `services/therapy_service/src/main.py` and its cases in `test_ws_15_f7_strict_start.py`. Until then every strict start
++  from the compose file logs the warning.
++- **Clinician (X-15)**: the two questions in `docs/CLINICAL-VALIDATION.md` 1.3 and 1.5.
++- Nothing is needed in `orchestrator_service`.
++
++## Not verified
++
++- No live run against the compose stack, by the rules of the lane.
++- The sweep was not watched over real hours: the tests move the clocks.
++- Memory pages of dropped objects are freed by Python, not overwritten; a dump can still hold remains.
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
 index d0ebf2c..8bc7e75 100644
 --- a/services/diagnosis_service/src/domain/service.py
@@ -670,7 +730,7 @@ index fe37ce6..9e2d743 100644
              user_id=user_id, session_id=session_id, instrument=instrument,
              measure_type=config.get("measure_type", MeasureType.SYMPTOM_SEVERITY),
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..afce584 100644
+index c648063..cdbfd4b 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -131,6 +131,20 @@ MAX_UNANSWERED_ENDS = 1024
@@ -781,9 +841,9 @@ index c648063..afce584 100644
 +            return True
 +        calm = known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags
 +        expired = answers and _now() - session.updated_at > timedelta(seconds=MAX_UNSTORED_COPY_SECONDS)
++        if stored is not None or expired:  # its removal was not carried out, or nobody will ever confirm it
++            self._unanswered_ends.pop(session_id, None)
 +        if (stored is not None and has_all_of(stored, session)) or (calm and (beyond_limit or expired)):
-+            if stored is not None:
-+                self._unanswered_ends.pop(session_id, None)  # its removal was not carried out
 +            self._session_manager.drop_session(session_id)
 +            return True
 +        if expired:
@@ -1318,10 +1378,10 @@ index 45b169c..3a092ab 100644
      def test_score_clamping(self) -> None:
 diff --git a/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
 new file mode 100644
-index 0000000..ac9968a
+index 0000000..4e0d3a0
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,357 @@
 +"""WS-15.F7: a session leaves the memory of the worker when nobody has used it for the pause that ends it, plus a margin.
 +
 +The words of a session are in clear in the process, and encrypted in Redis. What Redis has as well goes. A crisis that it
@@ -1480,6 +1540,24 @@ index 0000000..ac9968a
 +    assert await worker.drop_unused_sessions() == 0  # an end can still make its record
 +    await _pause(world, FIFTEEN_DAYS)
 +    assert await worker.drop_unused_sessions() == 1 and _words(worker) == []
++
++
++async def test_an_idle_end_that_nobody_confirmed_keeps_no_words_for_longer_either(world) -> None:  # noqa: F811
++    """Until its removal is confirmed, such an end waits beside the cached copy, with the whole session."""
++    worker, store = await _talked(world, WORDS), world.workers[0]._session_store
++    await _pause(world, AFTER_THE_PAUSE)
++    writes = "remove_session", "is_removed", "save_session_cas_merge"
++    works = [getattr(store, name) for name in writes]
++    for name in writes:
++        setattr(store, name, _down)
++    await world.turn(worker)
++    assert world.sid in worker._unanswered_ends
++    for name, call in zip(writes, works, strict=True):
++        setattr(store, name, call)
++    await world.look._client.flushall()
++    await _pause(world, FIFTEEN_DAYS)
++    await worker.drop_unused_sessions()
++    assert _words(worker) == [] and world.sid not in worker._unanswered_ends
 +
 +
 +async def test_while_the_store_does_not_answer_everything_stays(world, monkeypatch) -> None:  # noqa: F811
@@ -2045,20 +2123,22 @@ index 0000000..121c4cc
 +    await _comes_back(world, worker, second)
 +    assert await world.prompts(worker, 4) == [True] * 4
 diff --git a/src/solace_clinical/__init__.py b/src/solace_clinical/__init__.py
-index 3bd22c6..79d4a72 100644
+index 3bd22c6..44ac0c4 100644
 --- a/src/solace_clinical/__init__.py
 +++ b/src/solace_clinical/__init__.py
-@@ -2,8 +2,8 @@
+@@ -2,9 +2,9 @@
  
  The one shared definition of crisis-screening text normalization, the risk categories,
  max-only risk fusion (MVP-030, D-05), crisis lexicon v1 and ``screen_text`` (D-05 provisional),
 -the per-locale versioned crisis resources (D-29) and the ``escalation_reason`` format (IF-06,
 -crisis-review F10). No I/O at import; the lexicon file is read once, on the first ``screen_text``
+-or ``load_lexicon`` call, and cached.
 +the per-locale versioned crisis resources (D-29), the ``escalation_reason`` format (IF-06,
-+crisis-review F10) and the published score bands of the questionnaires (WS-15.F7). No I/O at import; the lexicon file is read once, on the first ``screen_text``
- or ``load_lexicon`` call, and cached.
++crisis-review F10) and the published score bands of the questionnaires (WS-15.F7). No I/O at import;
++the lexicon file is read once, on the first ``screen_text`` or ``load_lexicon`` call, and cached.
  """
  
+ from .escalation_reason import ESCALATION_REASON_PATTERN, format_escalation_reason, parse_escalation_reason
 @@ -26,6 +26,7 @@ from .resources import (
      served_locale,
      supported_locales,

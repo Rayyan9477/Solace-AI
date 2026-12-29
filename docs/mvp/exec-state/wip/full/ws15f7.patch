@@ -9780,7 +9780,7 @@ index fe37ce6..9e2d743 100644
              user_id=user_id, session_id=session_id, instrument=instrument,
              measure_type=config.get("measure_type", MeasureType.SYMPTOM_SEVERITY),
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..afce584 100644
+index c648063..cdbfd4b 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -131,6 +131,20 @@ MAX_UNANSWERED_ENDS = 1024
@@ -9891,9 +9891,9 @@ index c648063..afce584 100644
 +            return True
 +        calm = known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags
 +        expired = answers and _now() - session.updated_at > timedelta(seconds=MAX_UNSTORED_COPY_SECONDS)
++        if stored is not None or expired:  # its removal was not carried out, or nobody will ever confirm it
++            self._unanswered_ends.pop(session_id, None)
 +        if (stored is not None and has_all_of(stored, session)) or (calm and (beyond_limit or expired)):
-+            if stored is not None:
-+                self._unanswered_ends.pop(session_id, None)  # its removal was not carried out
 +            self._session_manager.drop_session(session_id)
 +            return True
 +        if expired:
@@ -10428,10 +10428,10 @@ index 45b169c..3a092ab 100644
      def test_score_clamping(self) -> None:
 diff --git a/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
 new file mode 100644
-index 0000000..ac9968a
+index 0000000..4e0d3a0
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,357 @@
 +"""WS-15.F7: a session leaves the memory of the worker when nobody has used it for the pause that ends it, plus a margin.
 +
 +The words of a session are in clear in the process, and encrypted in Redis. What Redis has as well goes. A crisis that it
@@ -10590,6 +10590,24 @@ index 0000000..ac9968a
 +    assert await worker.drop_unused_sessions() == 0  # an end can still make its record
 +    await _pause(world, FIFTEEN_DAYS)
 +    assert await worker.drop_unused_sessions() == 1 and _words(worker) == []
++
++
++async def test_an_idle_end_that_nobody_confirmed_keeps_no_words_for_longer_either(world) -> None:  # noqa: F811
++    """Until its removal is confirmed, such an end waits beside the cached copy, with the whole session."""
++    worker, store = await _talked(world, WORDS), world.workers[0]._session_store
++    await _pause(world, AFTER_THE_PAUSE)
++    writes = "remove_session", "is_removed", "save_session_cas_merge"
++    works = [getattr(store, name) for name in writes]
++    for name in writes:
++        setattr(store, name, _down)
++    await world.turn(worker)
++    assert world.sid in worker._unanswered_ends
++    for name, call in zip(writes, works, strict=True):
++        setattr(store, name, call)
++    await world.look._client.flushall()
++    await _pause(world, FIFTEEN_DAYS)
++    await worker.drop_unused_sessions()
++    assert _words(worker) == [] and world.sid not in worker._unanswered_ends
 +
 +
 +async def test_while_the_store_does_not_answer_everything_stays(world, monkeypatch) -> None:  # noqa: F811
@@ -15074,20 +15092,22 @@ index 0000000..c3efc0d
 +    restore = (Path(__file__).resolve().parents[3] / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
 +    assert "clinician-onboarding.md#a-clinician-with-a-new-phone-number" in restore  # it brings the old number back
 diff --git a/src/solace_clinical/__init__.py b/src/solace_clinical/__init__.py
-index 3bd22c6..79d4a72 100644
+index 3bd22c6..44ac0c4 100644
 --- a/src/solace_clinical/__init__.py
 +++ b/src/solace_clinical/__init__.py
-@@ -2,8 +2,8 @@
+@@ -2,9 +2,9 @@
  
  The one shared definition of crisis-screening text normalization, the risk categories,
  max-only risk fusion (MVP-030, D-05), crisis lexicon v1 and ``screen_text`` (D-05 provisional),
 -the per-locale versioned crisis resources (D-29) and the ``escalation_reason`` format (IF-06,
 -crisis-review F10). No I/O at import; the lexicon file is read once, on the first ``screen_text``
+-or ``load_lexicon`` call, and cached.
 +the per-locale versioned crisis resources (D-29), the ``escalation_reason`` format (IF-06,
-+crisis-review F10) and the published score bands of the questionnaires (WS-15.F7). No I/O at import; the lexicon file is read once, on the first ``screen_text``
- or ``load_lexicon`` call, and cached.
++crisis-review F10) and the published score bands of the questionnaires (WS-15.F7). No I/O at import;
++the lexicon file is read once, on the first ``screen_text`` or ``load_lexicon`` call, and cached.
  """
  
+ from .escalation_reason import ESCALATION_REASON_PATTERN, format_escalation_reason, parse_escalation_reason
 @@ -26,6 +26,7 @@ from .resources import (
      served_locale,
      supported_locales,

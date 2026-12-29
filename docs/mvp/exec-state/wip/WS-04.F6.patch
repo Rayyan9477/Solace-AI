@@ -442,10 +442,10 @@ index 6613cd2..c06e4d0 100644
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
 new file mode 100644
-index 0000000..486065f
+index 0000000..59050bb
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,122 @@
 +# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
 +
 +Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
@@ -457,7 +457,7 @@ index 0000000..486065f
 +| Point | Change |
 +|---|---|
 +| HUNT-operations-1 | `--quiet-build` in every documented `docker compose run` (runbooks, DEPLOY.md, STAGING-BRINGUP.md, `solace-host.sh`, `deploy/aws/stacks.py`). The two blocks of deploy.md read the list back before the database is replaced. A file with a whole list after some log lines is kept and repaired, not removed. |
-+| HUNT-runbook-commands-1 | `# syntax=` is gone from all 14 Dockerfiles. A start of a built release has `--no-build`; the runbook says when to use `--pull never`. |
++| HUNT-runbook-commands-1 | `# syntax=` is gone from all 14 Dockerfiles. Every documented start of a built service has `--no-build` and names its tag (complete since fix round 1); the runbook says when to use `--pull never`. |
 +| HUNT-operations-2, release-skew-3 | Rollback, the restore, a new host on purpose and the teardown first go through "Stop the services in order" and read the last lines. Checklist point 3 has a Loki search for a crisis that no table shows. The exception for Rollback in the test is gone. |
 +| HUNT-operations-3 | The backup agent writes `solace_certificate_expiry_timestamp_seconds` for the CA and for the certificate that the server really uses (0: unreadable). Alert `PostgresCertificateExpires` at 30 days, linked to the renewal. |
 +| WS-04-1, H7-1 | `solace_ws_limiter_errors_total` is in `RateLimitBackendErrors` (one cause, one mail). New alert `MemoryWritesFailing`. |
@@ -538,10 +538,58 @@ index 0000000..486065f
 +this lane**, and the images of before no longer exist. They were not tagged again, because that is forbidden too. The other eight `:dev` images are
 +untouched. After it was seen, all runs used the tag `ws04f6`, and the `:dev` tags did not move. To repair: build `user-service`, `pg-backup` and
 +`migrate` from the tree that the lanes should use. A live run of another lane since then may have run with these three images.
++
++## Fix round 1
++
++All seven findings are closed, none is disputed. Only runbooks and tests changed, no product code.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1 (important) | Every block with a start without a build sets `SOLACE_IMAGE_TAG` itself: DEPLOY.md 6.5 (both), secrets.md (both), the upgrade, and points 1, 5, 8 and 10 of the restore checklist. The texts say what happens without it (an old release named `dev` starts, and nothing says so), how to find it (`docker compose images`, also after a reboot) and what shows it after the start (the column `IMAGE`). The false sentence about `No such image` is gone. |
++| SPEC-1 | `--no-build` also in the checklist, the rotation lines and alerting.md. Caddy and notification-service have it too, because a start of Caddy also builds what it waits for. "Restore on a new host" now builds everything before the restore. |
++| SPEC-2, CRITICAL-2 | The Loki search of checklist point 3 covers every event that a crisis rule, step 6 of CrisisEventPublishFailures or a CRITICAL line of the crisis path names. A line without a `user_id` goes to the clinical lead too, with the service and the time. |
++| SPEC-3 | Step 1 of the stop has one exception, for a stop that the repair needs. Rollback, "Choose the point" and "Restore on the same host" say it as well, for Kafka, Loki and Alloy and not only for Postgres. |
++| CRITICAL-3 | The four blocks read the list back only when it was written just now (`&&`), so an older list never looks like that of today. The texts name the positive condition: `written: ...`, and `was written at` a time of just now. |
++
++**The class, not the case.** The guard tests no longer use lists made by hand. The start tests find every `up --force-recreate` in all runbooks
++and the host script, and take the built services, with what they wait for, from the compose files. The search test takes its events from the Loki
++rules, step 6 and the code: a new CRITICAL crisis event that the search does not find fails it. Two events are excepted by name, with the reason.
++
++**RED** (before the runbooks changed): 10 failed, 23 passed. Eight starts had no `--no-build`, seven blocks no tag, 15 events were not found by the
++search, and an older list was read back as if it were new.
++
++**Checked for real:** compose v5.8.1 shows the tag of stopped containers in a shell without it, and starts the old `dev` release without a
++word (now a test). A real Loki 3.1.1 answers the documented query with exactly the six expected lines of eight.
++
++**Adapted tests:** `test_mvp_352_deploy_runbook.py` (the commands now have `--no-build`; the tag is put in) and `test_mvp_348_secrets_store.py`
++(the tag is put in). Every assertion is kept.
++
++@@REG@@
++
++**Ruling (proposed) 9:** the checklist starts without a build, and a new host builds everything first - a registry that is down cannot stop a
++restore half way - a wrong tag starts an old release, against which the texts and the column `IMAGE` stand; nothing refuses it by itself.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index 021f4f4..c301cdc 100644
+index 021f4f4..e81f8fe 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
+@@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
+ | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
+ | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
+ 
+-**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again, [stop the services in order](deploy.md#stop-the-services-in-order) and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
++**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again, [stop the services in order](deploy.md#stop-the-services-in-order) and run `docker compose up -d --force-recreate --no-build` with the `SOLACE_IMAGE_TAG` of the release that ran: a plain `up -d` keeps the old value ([secrets runbook](secrets.md#change-a-secret-on-a-running-stack)).
+ 
+ **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
+ 
+@@ -327,7 +327,7 @@ An empty answer or `NaN` for `solace_on_call_primaries` means that user-service
+ 2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
+ 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
+-5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `docker compose up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
++5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
+ 6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
+    - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
+    - `safety_manual_escalation_failed` in safety-service: a person or a service has asked for a clinician and was told that it may not have worked. The line has the user id. Tell the on-call clinical lead, unless the table `crisis_alerts` has its `correlation_id` in the column `correlation_ids`.
 @@ -417,7 +417,7 @@ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`)
  
  ## RateLimitBackendErrors
@@ -675,7 +723,7 @@ index 021f4f4..c301cdc 100644
  
  **Escalate** to the security owner at once if anything says broken. Treat it as tampering until it is explained. Change and delete nothing in `audit_events`, and keep the backups of the last days: they show what was there.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index b85a0ed..8ad4d55 100644
+index b85a0ed..e49f337 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -46,13 +46,18 @@ export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "d
@@ -687,7 +735,7 @@ index b85a0ed..8ad4d55 100644
 +read by the next command: never leave it out. On a new host the first command can then say nothing for some minutes.
 +
 +**When a build fails because a registry does not answer**, the images of a release that has run on this host are still there. Write
-+`--pull never` after `docker compose run`, and `--no-build` after `docker compose up -d`: they take the image that is there. Do it only in a
++`--pull never` after `docker compose run`, and `--no-build` after `docker compose up -d`: they take the image that is there. The starts of the checklist below have it already. Do it only in a
 +shell with the right `SOLACE_IMAGE_TAG`: without the tag they would take an old image named `dev`, or none.
  
  ```bash
@@ -702,58 +750,67 @@ index b85a0ed..8ad4d55 100644
  ```
  
  - `status` prints the two last successes, the newest backup and `backup_target=local` or `s3`. It fails when one is too old, when
-@@ -92,21 +97,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -92,23 +97,31 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
    episodes included, and what was taken away since then comes back: erased accounts, old passwords and second factors, consents
    that were withdrawn, the on-call list of that time.
  
 -**So write down what changed since then, before you restore.** Stop Caddy first, so that nobody can add to it. The command only
 -reads, and needs nothing but Postgres:
 +**So write down what changed since then, before you restore.** [Stop the services in order](deploy.md#stop-the-services-in-order)
-+first, and read what they said: nobody can add anything then, and the list has the crisis events that they stored at the end. The
-+command only reads, and needs nothing but Postgres:
++first, and read what they said: nobody can add anything then, and the list has the crisis events that they stored at the end. When
++Postgres, Kafka, Loki or Alloy does not work and the restore is the repair, leave out step 1 of that section, do its steps 2 and 3 all
++the same, and then [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures). The command below only reads, and needs
++nothing but Postgres:
  
  ```bash
  cd /opt/solace
  docker compose stop caddy
 -( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json ) \
 +( umask 077; set -C; docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json ) \
++  && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json \
    || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
 -docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
-+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
  ```
  
  - `<TARGET_TIME>` is the time of the restore, as `2026-12-25T09:30:00Z`. The last line counts what was found. When it says
    `failed`, or names bad arguments, there is no list, and the block has removed the empty file: correct the cause and repeat it.
- - The third command reads the file back. It may name differences, but it must not say `the list cannot be read`. A file that is empty
+-- The third command reads the file back. It may name differences, but it must not say `the list cannot be read`. A file that is empty
 -  or that cannot be read, for example after Ctrl-C, is no list: remove it and repeat the block.
+-- An existing file is never replaced: it can hold what no database knows any more. When there is one of the same incident, go on
+-  with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away.
++- **Go on only when the first command said `written: ...` and the last line ends with `was written at` and a time of just now.** The
++  second command, which reads the file back, runs only after the first one has worked. It may name differences, but it must not say `the list cannot be read`. A file that is empty
 +  or that was cut off, for example after Ctrl-C, is no list: remove it and repeat the block.
 +- **Look into a file that cannot be read before you remove it.** When some lines of a log come first and then a line with `{` alone, the
 +  list is in it, whole. It may be the only one, so keep it, take the lines off
 +  (`sed -n '/^{$/,$p' /etc/solace/restore-list.json > /etc/solace/restore-list-new.json`, then move the new file into its place) and
-+  read it back with the third command.
- - An existing file is never replaced: it can hold what no database knows any more. When there is one of the same incident, go on
-   with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away.
++  read it back with the last command of the block.
++- `cannot overwrite existing file`: an existing file is never replaced, and is not read back either: it can hold what no database knows any more. When there is one of the same incident, go on
++  with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away and repeat the block.
  - `this database was restored after that time`: nothing was written. When there is a list from before that restore, go on with
-@@ -143,10 +153,10 @@ have changes of its own since the first restore. It has to run, with point 1 of
+   [the second restore](#a-second-restore-in-the-same-incident). When there was none, repeat the block with
+   `--since <TARGET_TIME> --first`.
+@@ -143,10 +156,10 @@ have changes of its own since the first restore. It has to run, with point 1 of
  ```bash
  cd /opt/solace
  docker compose stop caddy
 -( umask 077; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> --also - < /etc/solace/restore-list.json > /etc/solace/restore-list-new.json ) \
 +( umask 077; docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> --also - < /etc/solace/restore-list.json > /etc/solace/restore-list-new.json ) \
    && mv /etc/solace/restore-list.json "/etc/solace/restore-list-$(date -u +%Y%m%dT%H%M%SZ).json" \
-   && mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json
+-  && mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json
 -docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
-+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++  && mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json \
++  && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
  ```
  
  `<TARGET_TIME>` is the time of the second restore, earlier or later than the first. When the command fails, the first list stays
-@@ -183,9 +193,14 @@ number from the manifest, as above the table.
+@@ -183,9 +196,14 @@ number from the manifest, as above the table.
  
  ### Restore on the same host
  
 +**When any service still runs, first [stop the services in order](deploy.md#stop-the-services-in-order), and read what they said.** With a
 +damaged database they may hold a crisis in memory that they could not store. Their last line names the person, and it goes with
-+the containers, which the checklist after the restore replaces. When Postgres does not work, leave out step 1 of that section, do its steps 2 and 3
++the containers, which the checklist after the restore replaces. When Postgres, Kafka, Loki or Alloy does not work, leave out step 1 of that section, do its steps 2 and 3
 +all the same, and then [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures).
 +
  ```bash
@@ -763,7 +820,7 @@ index b85a0ed..8ad4d55 100644
  ```
  
  Add `--target-time` for a point in time.
-@@ -204,7 +219,7 @@ an empty database, which the restore then refuses to overwrite.
+@@ -204,7 +222,7 @@ an empty database, which the restore then refuses to overwrite.
  ```bash
  docker compose rm -sf postgres pg-backup
  docker volume rm solace_postgres_data
@@ -772,16 +829,38 @@ index b85a0ed..8ad4d55 100644
  ```
  
  A restore that ends with `Nothing was changed` has not touched the old database. All WAL is put together and checked before that
-@@ -254,7 +269,7 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -254,7 +272,8 @@ the audit trail would no longer verify. A signing key that differs is only repor
     render must hold the `BACKUP_ENCRYPTION_KEY` of the time of the backup, and every other key: the rows are encrypted with them.
     When the operator's age key is lost, a custodian renders with theirs ([Escrow](secrets.md#escrow)).
  2. Mount the backup volume and set `BACKUP_TARGET_DIR`, or copy the bucket: `aws s3 sync <BACKUP_S3_URI> <BACKUP_TARGET_DIR>`.
 -3. `docker compose build pg-backup`, then `docker compose run --rm pg-restore`.
-+3. `docker compose build pg-backup`, then `docker compose run --rm --quiet-build pg-restore`.
++3. `docker compose build`, then `docker compose run --rm --quiet-build pg-restore`. Build everything here: the checklist starts the services
++   without a build.
  
  ### Before the services start again
  
-@@ -294,12 +309,12 @@ SQL
+@@ -263,8 +282,10 @@ until then no person can reach the restored accounts. The commands are safe to r
+ something only say what they would do, so look at that first. `ops.jane` stands for your operator name, which goes into the
+ audit trail.
+ 
+-Every `docker compose` command needs the variables of [Commands](#commands). After a rollback the tag is that of the older
+-release.
++Every `docker compose` command needs the variables of [Commands](#commands). `<PRESENT_TAG>` is the tag of the release in `/opt/solace`,
++after a rollback that of the older one. The starts have `--no-build`, so that no registry can stop them: without the tag they would start
++an old release named `dev`, and nothing would say so. When one says `No such image`, check the tag, then run `docker compose build` and
++repeat it.
+ 
+ **1. Start only the database, and give it the present passwords.** The restored roles have those of the restored time, and no
+ command below gets in when one was rotated since. It harms nothing when none was. This is "Database passwords" of the secrets
+@@ -272,6 +293,7 @@ runbook without its last line, which would start everything.
+ 
+ ```bash
+ cd /opt/solace
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
+ docker compose up -d --force-recreate --wait postgres
+ docker compose exec -T postgres sh -c '
+   APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
+@@ -294,12 +316,12 @@ SQL
  
  ```bash
  docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
@@ -796,7 +875,7 @@ index b85a0ed..8ad4d55 100644
  - `<TARGET_TIME>` is the `--target-time` of the restore. **Look first that `recovered_to`, in the last line of the restore, is close to
    it.** The command only knows the time that you type. When `recovered_to` is much earlier although people used the app until
    `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again. That is more than one restore, so give
-@@ -328,6 +343,17 @@ decides about each one:
+@@ -328,6 +350,20 @@ decides about each one:
    that nobody was told about:** give the user id to the clinician on call by phone.
  - *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback
    mailbox in the first minute. Tell them before point 8, and let a clinician acknowledge those that are over.
@@ -805,16 +884,39 @@ index b85a0ed..8ad4d55 100644
 +  with `docker compose up -d loki grafana`, and then:
 +
 +  ```bash
-+  docker compose exec -T grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|left_at_stop)|.*crisis.*_failed"' --data-urlencode since=24h --data-urlencode limit=1000
++  docker compose exec -T grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|retry_error|left_at_stop|not_paged|not_screened|screen_failed|not_published|not_kept|not_reported)|.*crisis.*_failed|safety_manual_escalation_failed|risk_alert_undeliverable|user_pii_unreadable|care_team_patient_unreadable"' --data-urlencode since=24h --data-urlencode limit=1000
 +  ```
 +
 +  Each line with a `user_id` that has no row in the tables is a crisis that perhaps nobody was told about: phone as above
-+  ([Finding logs](alerting.md#finding-logs), [from a user id to help](alerting.md#from-a-user-id-to-help)). When the logs are gone too (a new host), tell the clinical
++  ([Finding logs](alerting.md#finding-logs), [from a user id to help](alerting.md#from-a-user-id-to-help)). For a line without a `user_id`,
++  such as `chat_refused_messages_left_at_stop` or `diagnosis_unread_crises_lost`, look for the person
++  ([from a line to a person](alerting.md#from-a-line-to-a-person)), and tell the clinical lead the service and the time also when you find
++  nobody. The answer ends at 1000 lines: when there are as many, ask again for a shorter time. When the logs are gone too (a new host), tell the clinical
 +  lead the time of the outage, and that somebody may have been missed.
  - `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
  - `state=closed_again`: when the list was written, this alert was open, and nobody had acknowledged it since the last page. The
    restored one is closed, so **nothing pages it any more.** Give the user id to the clinician on call by phone, now.
-@@ -353,8 +379,8 @@ Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis
+@@ -337,24 +373,25 @@ decides about each one:
+ **4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so replace the key that
+ signs the user tokens (`AUTH_PRIVATE_KEY_PEM`). Do it as after a compromise of the user key, never with `new_jwt_key`, which keeps the
+ old tokens valid: [Rotate a secret](secrets.md#rotate-a-secret), up to and including the render. **Leave out its last step,
+-`docker compose up -d --force-recreate`**: it would start Caddy and the pager now, with the erased accounts, the old passwords and the
++`docker compose up -d --force-recreate --no-build`**: it would start Caddy and the pager now, with the erased accounts, the old passwords and the
+ old on-call list. Point 5 starts the services with the new key. Every user then has to log in again.
+ 
+ **5. Start the services, but neither Caddy nor the one that pages.**
+ 
+ ```bash
+-docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
++docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate --no-build
+ docker compose ps -a
+ ```
+ 
+-Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
++Go on when `user-service` is `healthy`, and the column `IMAGE` shows your tag for every `solace/` image. From now on nobody is paged for a crisis until point 8, so do not stop in between.
+ 
+ **6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
  also one that was replaced because somebody else had it.
  
  ```bash
@@ -825,7 +927,7 @@ index b85a0ed..8ad4d55 100644
  ```
  
  These accounts then open only with a new link of "Forgot password". The command also removes their links to Google accounts, one that
-@@ -387,8 +413,8 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
+@@ -387,8 +424,8 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
  as_admin "$V1/users/on-call-clinicians"
  ```
  
@@ -836,21 +938,23 @@ index b85a0ed..8ad4d55 100644
    page: compare it with the clinic's records and [change it](clinician-onboarding.md#a-clinician-with-a-new-phone-number).
  - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
    ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
-@@ -425,10 +451,10 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
+@@ -425,10 +462,11 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
  one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
  
  ```bash
 -docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane < /etc/solace/restore-list.json
 -docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
+-docker compose up -d --force-recreate notification-service
+-docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
 +docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane < /etc/solace/restore-list.json
 +docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
- docker compose up -d --force-recreate notification-service
--docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
++docker compose up -d --force-recreate --no-build notification-service
 +docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
  ```
  
  **Repeat the last command until it exits 0**, without a list as `scripts.restore_list --no-list`. Then every service has confirmed
-@@ -440,7 +466,7 @@ within about an hour. An account that the restored database does not know shows
+@@ -440,7 +478,7 @@ within about an hour. An account that the restored database does not know shows
  
  ```bash
  as_admin "$V1/users/on-call-clinicians"
@@ -859,16 +963,19 @@ index b85a0ed..8ad4d55 100644
  ```
  
  Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
-@@ -449,7 +475,7 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
+@@ -448,8 +486,9 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
+ **10. Start Caddy,** and look whether the database is backed up again:
  
  ```bash
- docker compose up -d --force-recreate caddy
+-docker compose up -d --force-recreate caddy
 -docker compose run --rm backup status
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
++docker compose up -d --force-recreate --no-build caddy
 +docker compose run --rm --quiet-build backup status
  ```
  
  The agent takes a new base backup at once, because the database is on a new timeline. `status` fails until that is done, so
-@@ -501,8 +527,8 @@ too: then no report appears, and it proves nothing. When it was killed, the next
+@@ -501,8 +540,8 @@ too: then no report appears, and it proves nothing. When it was killed, the next
  **On any other host**, or to try the local copy:
  
  ```bash
@@ -929,10 +1036,22 @@ index d0a8111..ec985a0 100644
  **What the clinician does next,** while you are still on that call:
  
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index ba6d79d..48dd6fe 100644
+index ba6d79d..5e0089e 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
-@@ -116,7 +116,7 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -59,7 +59,10 @@ stop, and switch it on again afterwards.
+    ```
+ 
+    Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
+-   ([alerting](alerting.md#crisiseventpublishfailures), step 5).
++   ([alerting](alerting.md#crisiseventpublishfailures), step 5). **Unless the repair needs this stop** (a rollback, a restore, a
++   corrected release, secret or setting): then leave out this step, do steps 2 and 3 all the same, and then
++   [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures), because a service that cannot store or send holds
++   its crises in memory only.
+ 2. Stop, and look at what the services said while they stopped. First autoheal, which could start a service again, then Caddy, so
+    that nobody can write any more, then the nine services. notification-service comes after the seven that may still send a
+    crisis, so that it can page for their last ones, and user-service last, because it knows whom to page. Everything else goes on
+@@ -116,7 +119,7 @@ read by compose only. While the services are recreated nobody is paged, so tell
     cd /opt/solace
     docker compose images
     export SOLACE_IMAGE_TAG=<PRESENT_TAG>
@@ -941,9 +1060,11 @@ index ba6d79d..48dd6fe 100644
     ```
  
  2. Ship the new code (DEPLOY.md section 5): the release before stays in `/opt/solace.old`. Render the secrets again if the
-@@ -142,11 +142,11 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -141,12 +144,13 @@ read by compose only. While the services are recreated nobody is paged, so tell
+ 
     ```bash
     cd /opt/solace
++   export SOLACE_IMAGE_TAG=<NEW_TAG>
     date -u +%Y-%m-%dT%H:%M:%SZ      # write down the time of the first start: a rollback of the database goes back to it
 -   docker compose up -d --force-recreate
 +   docker compose up -d --force-recreate --no-build
@@ -955,7 +1076,18 @@ index ba6d79d..48dd6fe 100644
     this: `therapy-service` before `orchestrator-service`, or both together, and `memory-service` together with
     `orchestrator-service`. A therapy service of an older release does not take the orchestrator's reports of a risk (one
     warning, `therapy_risk_reports_unknown`), and an older orchestrator asks memory for no summary of the chat before.
-@@ -198,15 +198,22 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -174,7 +178,9 @@ read by compose only. While the services are recreated nobody is paged, so tell
+    test ! -e /opt/solace.old && mv /opt/solace /opt/solace.old && mv /opt/solace.failed /opt/solace
+    ```
+ 
+-Set the same `SOLACE_IMAGE_TAG` in every later shell, also after a reboot: without it compose takes the tag `dev`.
++Set the same `SOLACE_IMAGE_TAG` in every later shell, also after a reboot: without it compose takes the tag `dev`. A start with
++`--no-build` then runs whatever was once built under that name, often the first release, and nothing says so. `docker compose images`
++shows the tag, also of containers that have stopped.
+ 
+ ## Rollback
+ 
+@@ -198,14 +204,25 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     what was taken away since then: erased accounts, old passwords and second factors, the old on-call list. The older release must
     have the commands that correct this. When there is no `/opt/solace.old/scripts/restore_list.py`, do not go back to it: correct
     the new release instead, with a further migration ([Upgrade](#upgrade)).
@@ -963,12 +1095,16 @@ index ba6d79d..48dd6fe 100644
 -   nobody can add to it. [Choose the point](backup-restore.md#choose-the-point) explains the file and how to check it.
 +2. In both cases [stop the services in order](#stop-the-services-in-order) now, and **read what they said, before anything else**: step 3
 +   removes the containers with their logs. The release that you take back is the one whose services most likely hold a crisis that
-+   they could not store, and their last line is all that names the person. Postgres goes on running.
++   they could not store, and their last line is all that names the person. Postgres goes on running. **Is it the new release that keeps
++   Kafka, Loki or Alloy from running?** Then leave out step 1 of that section, do its steps 2 and 3 all the same, and then
++   [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures).
 +
 +   Two different revisions: write down what changed since the first start of the new release. Do it after that stop, so that the
-+   list has what the services stored at the end. [Choose the point](backup-restore.md#choose-the-point) explains the file. The last
-+   command reads it back: it may name differences, but **as long as it says `the list cannot be read`, do not go on**, because after
-+   step 4 nothing can write the list again.
++   list has what the services stored at the end. [Choose the point](backup-restore.md#choose-the-point) explains the file.
++   **Go on only when the first command said `written: ...` and the last line ends with `was written at` and a time of just now**, since
++   `<TIME_BEFORE_THE_START>`; it may name differences. With any other answer there is no list of today, and after step 4 nothing can
++   write one. `cannot overwrite existing file`: a list is there already. Move one of an older, closed incident away and repeat the
++   block; with one of this incident go on with [the second restore](backup-restore.md#a-second-restore-in-the-same-incident).
  
     ```bash
     cd /opt/solace
@@ -976,12 +1112,11 @@ index ba6d79d..48dd6fe 100644
     docker compose stop caddy
 -   ( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json ) \
 +   ( umask 077; set -C; docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json ) \
++     && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json \
       || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
-+   docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
     ```
  
-    In both cases take a backup of the state you are leaving:
-@@ -214,7 +221,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -214,7 +231,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     ```bash
     cd /opt/solace
     export SOLACE_IMAGE_TAG=<NEW_TAG>
@@ -990,7 +1125,7 @@ index ba6d79d..48dd6fe 100644
     ```
  
  3. Stop, and put the release before back. Never remove the volumes: they hold the database.
-@@ -237,7 +244,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -237,7 +254,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     cd /opt/solace
     export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
     docker compose stop
@@ -999,7 +1134,7 @@ index ba6d79d..48dd6fe 100644
     ```
  
     Without `--target-time` the restore goes on to the last change, also with `--backup-id`, and so applies the migration again.
-@@ -245,20 +252,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -245,20 +262,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     last: database passwords, old crisis events, revoked tokens, old passwords and second factors, the on-call list, erased
     accounts. It starts the older release in the order that this needs, Caddy last, so skip step 5. If the restore refuses, the same page
     explains its message.
@@ -1030,7 +1165,7 @@ index ba6d79d..48dd6fe 100644
  start only its database, ask it, and take the backup and the list of step 2 now, before step 4 or 5:
  
  ```bash
-@@ -267,9 +280,10 @@ export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
+@@ -267,13 +290,18 @@ export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
  docker compose up -d --wait postgres
  docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
  grep "^SCHEMA_HEAD" /opt/solace/src/solace_infrastructure/database/schema_check.py
@@ -1038,13 +1173,21 @@ index ba6d79d..48dd6fe 100644
 -( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json ) \
 +docker compose run --rm --quiet-build backup backup-now
 +( umask 077; set -C; docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --since <TIME_BEFORE_THE_START> > /etc/solace/restore-list.json ) \
++  && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json \
    || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
-+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
  # only when that command does not run: at least the accounts that were erased, for --user-id of scripts.erase_accounts
  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
  ```
+ 
++For step 4 you need the list. **Go on only when its command said `written: ...` and the read-back behind it ends with
++`was written at` and a time of just now**, as in step 2. `cannot overwrite existing file`: move a list of an older, closed incident away
++and repeat that command.
++
+ The same revision in both: go on with step 5. Two different revisions: go on with step 4. If Postgres does not
+ start with the release before either, the release is not the cause: `docker compose logs postgres` names it. Never remove the
+ volume.
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index f364262..484d671 100644
+index f364262..2e45fd6 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -25,7 +25,10 @@ are not used; `docker-compose.prod.yml` lists them. An `ALERTMANAGER_SMTP_USERNA
@@ -1059,16 +1202,22 @@ index f364262..484d671 100644
  
  `docker compose exec` skips the entry script. Put it before a command that needs a secret:
  
-@@ -42,7 +45,7 @@ keeps the old value, also one that you revoked. Recreate the whole stack. **In s
+@@ -42,9 +45,13 @@ keeps the old value, also one that you revoked. Recreate the whole stack. **In s
  a crisis of that moment would be lost.
  
  ```bash
 -docker compose up -d --force-recreate      # strict: with the same --env-file and -f options as always
-+docker compose up -d --force-recreate --no-build      # strict: with the same --env-file and -f options and SOLACE_IMAGE_TAG as always
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>      # as the last start had it; "docker compose images" shows it
++docker compose up -d --force-recreate --no-build      # strict: with the same --env-file and -f options as always
  ```
  
++- **Never leave the tag out.** Compose then takes the tag `dev`: an old release that was once built under that name starts, becomes
++  healthy, and nothing says so. Afterwards the column `IMAGE` of `docker compose ps -a` must show your tag.
++
  - `docker compose restart` is not enough: a value from `.env` never arrives that way.
-@@ -343,12 +346,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
+ - Do not recreate one service alone. The others keep the old value, and a new Redis password then locks one side out.
+ - The Postgres roles keep the passwords of the first start. Dev: `docker compose down -v` first, which deletes the
+@@ -343,12 +350,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
  
  - **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
    purpose. Repeat the key, the render and the start.
@@ -1087,7 +1236,7 @@ index f364262..484d671 100644
  
  ```bash
  cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
-@@ -360,7 +367,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
+@@ -360,7 +371,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
    '
  ```
  
@@ -1097,12 +1246,14 @@ index f364262..484d671 100644
  
  ### Rotate a secret
  
-@@ -450,10 +458,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -449,11 +461,11 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+ 
  Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
  
- Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
+-Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
 -with all of the stack's files (DEPLOY.md, sections 5 and 6). During a restore, do not run this line; go back to the
-+with all of the stack's files (DEPLOY.md, sections 5 and 6: it builds what you shipped, before the stop). During a restore, do not run this line; go back to the
++Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate --no-build`
++with all of the stack's files (DEPLOY.md, sections 5 and 6: it builds what you shipped, before the stop, and starts it with the same `SOLACE_IMAGE_TAG`). During a restore, do not run this line; go back to the
  [checklist of the backup runbook](backup-restore.md#before-the-services-start-again). Check that every service is healthy, then revoke the old value.
  At that start `pg-backup` takes a new base backup, whose manifest names the new keys. Until it is complete, a restore needs the
 -keys of before as well; `docker compose run --rm backup status` tells.
@@ -1110,7 +1261,16 @@ index f364262..484d671 100644
  
  ### Rotate the audit key
  
-@@ -490,7 +498,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
+@@ -479,7 +491,7 @@ retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
+ 
+ Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
+ and 4), checkpoint, shipment, render, [the stop in order](deploy.md#stop-the-services-in-order), and recreate **all services in one rollout** with
+-`docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host, check the whole
++`docker compose up -d --force-recreate --no-build` and the `SOLACE_IMAGE_TAG` of the build; a service left out keeps signing with the old key. On the host, check the whole
+ trail; the answer must be `"ok": true`:
+ 
+ ```bash
+@@ -490,7 +502,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
  
  **If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
  command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
@@ -1120,7 +1280,22 @@ index f364262..484d671 100644
  old key back from the history copy that you made before the change, then finish as above once more, with a new escrow
  bundle: the last one lacks the old key.
  
-@@ -527,7 +536,7 @@ ALTER ROLE solace_app PASSWORD :'app';
+@@ -507,11 +520,13 @@ can add rows that pass, so treat a row signed with it after the rollout as forge
+ ### Database passwords
+ 
+ The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
+-the two `COMPOSE_` variables of DEPLOY.md, section 6. The first line replaces the database, and the services cannot reach it before
++the two `COMPOSE_` variables of DEPLOY.md, section 6. `<PRESENT_TAG>` is the `SOLACE_IMAGE_TAG` of the release that you want to run
++(`docker compose images` shows the one that ran): without it the last line starts an old release named `dev`. The first start replaces the database, and the services cannot reach it before
+ the last one, so first [stop the services in order](deploy.md#stop-the-services-in-order). They start again with the last line. During a restore, do not run
+ this line; go back to the [checklist of the backup runbook](backup-restore.md#before-the-services-start-again).
+ 
+ ```bash
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
+ docker compose up -d --force-recreate --wait postgres
+ docker compose exec -T postgres sh -c '
+   APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
+@@ -527,7 +542,7 @@ ALTER ROLE solace_app PASSWORD :'app';
  ALTER ROLE solace_migrator PASSWORD :'migrator';
  ALTER ROLE postgres PASSWORD :'superuser';
  SQL
@@ -1130,7 +1305,7 @@ index f364262..484d671 100644
  
  ### Re-key after a compromise
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index 1f41df3..8b11c6d 100644
+index 1f41df3..403008d 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
 @@ -475,7 +475,9 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
@@ -1144,26 +1319,36 @@ index 1f41df3..8b11c6d 100644
    lets the old one go: `aws ec2 detach-volume --volume-id "$VOLUME" --profile "$PROFILE" --region us-east-1`. Keep the `SubnetId`: in
    another zone the volume would be replaced by an empty one. The plan then shows `Instance` with `True` and `DataVolume` with
    `Conditional`. The new host gets the same address and mounts the volume as it is, but the code, the settings
-@@ -759,6 +761,10 @@ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.ob
+@@ -756,9 +758,18 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+ cd /opt/solace
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
  docker compose build
  ```
  
 +After a reboot, or when only a secret or a setting has changed, the images are on the host already: leave the build out. The start then asks no
-+registry, and one that does not answer cannot keep the crisis path down. It needs the `SOLACE_IMAGE_TAG` of the release that ran
-+([Upgrade](../../docs/runbooks/deploy.md#upgrade)): `docker images` lists them. `No such image` means a wrong tag, or that the build is needed after all.
++registry, and one that does not answer cannot keep the crisis path down.
++
++`<PRESENT_TAG>` is the `SOLACE_IMAGE_TAG`, in both blocks: at the first start or for a new release the tag that you give it ([Upgrade](../../docs/runbooks/deploy.md#upgrade)),
++and otherwise the one of the release that ran. `docker compose images` shows it, also after a reboot. **Never leave the line out:** compose
++then takes the tag `dev`, and an old release that was once built under that name starts, becomes healthy, and nothing says so. `No such image`
++means that nothing was built with this tag: check it, or build.
 +
  **Does the stack run already** (a new release, a changed secret or setting)? Then first
  [silence the watcher](#31-silence-the-watcher-for-a-planned-stop) (section 3.1) and
  [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
-@@ -769,13 +775,13 @@ runs, so go on:
+@@ -769,13 +780,14 @@ runs, so go on:
  cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 -docker compose up -d --force-recreate
++export SOLACE_IMAGE_TAG=<PRESENT_TAG>
 +docker compose up -d --force-recreate --no-build
  docker compose ps -a
  ```
- Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
+-Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
++The column `IMAGE` must show your tag for every `solace/` image. Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
  **Did you silence the watcher?** Then, when its three alarms say `OK`, switch the watcher on again (section 3.1). Until then nobody hears of a dead alert path.
  
 -After a minute `docker compose run --rm backup status` must exit 0 and say `backup_target=s3`. The copy to a real bucket has not been
@@ -1171,7 +1356,7 @@ index 1f41df3..8b11c6d 100644
  proved yet: after the first start do one restore from the bucket ([backup runbook](../../docs/runbooks/backup-restore.md), "Restore on a new host",
  into a new directory and as a drill: `solace-host.sh drill` does it), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
  
-@@ -814,7 +820,8 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+@@ -814,7 +826,8 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
  
  ## 8. Teardown (when verification is done)
  
@@ -2431,7 +2616,7 @@ index 73a202d..81820df 100644
      assert at == sorted(at), block
      # the release before is in /opt/solace by now, and /opt/solace.old is gone
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
-index ea5b13c..c962663 100644
+index ea5b13c..6e99d4f 100644
 --- a/tests/deploy/test_mvp_348_secrets_store.py
 +++ b/tests/deploy/test_mvp_348_secrets_store.py
 @@ -799,7 +799,7 @@ def test_the_runbook_rotates_the_audit_key_with_the_retired_list():
@@ -2443,19 +2628,30 @@ index ea5b13c..c962663 100644
                     "new escrow bundle for each custodian"):   # both values are key material (WS-03.10)
          assert needle in section, needle
  
-@@ -890,7 +890,7 @@ def test_the_runbook_changes_the_database_passwords(generated_project):
+@@ -889,8 +889,8 @@ def test_the_runbook_changes_the_database_passwords(generated_project):
+     block, = (b for b in _blocks(RUNBOOK, "Database passwords") if "ALTER ROLE" in b)
      # `docker compose` as the runbook writes it, on this project; its last line would start the whole stack
      prelude = "docker() { shift; command " + " ".join(f"'{part}'" for part in project._cmd([])) + ' "$@"; }\n'
-     *lines, last = block.splitlines()
+-    *lines, last = block.splitlines()
 -    assert last == "docker compose up -d --force-recreate"
++    *lines, last = block.replace("<PRESENT_TAG>", project.name).splitlines()
 +    assert last == "docker compose up -d --force-recreate --no-build"
      res = subprocess.run(["bash", "-euc", prelude + "\n".join(lines)], cwd=REPO, env=_scrubbed_env(),  # noqa: S603, S607
                           capture_output=True, text=True, timeout=600, check=False)
      assert res.returncode == 0, res.stderr[-2000:]
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index dbbe176..d211868 100644
+index dbbe176..f172c36 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -692,7 +692,7 @@ def test_no_procedure_that_the_checklist_sends_to_starts_everything():
+             if EVERYTHING.search(sections[anchor]):
+                 followed += 1
+                 flat = " ".join(point.split())
+-                assert re.search(r"\*\*[Ll]eave out its last step, `docker compose up -d --force-recreate`", flat), (number, anchor)
++                assert re.search(r"\*\*[Ll]eave out its last step, `docker compose up -d --force-recreate --no-build`", flat), (number, anchor)
+     assert followed   # "Rotate a secret" is one
+ 
+ 
 @@ -700,7 +700,7 @@ def test_the_database_has_its_present_passwords_before_the_first_command_that_ne
      """The restored roles have those of the restored time, and the comparison signs in as solace_app."""
      start = _bash_block(_points()[1], "ALTER ROLE")
@@ -2465,7 +2661,45 @@ index dbbe176..d211868 100644
      assert start.replace("cd /opt/solace\n", "").strip() == known.rstrip().rsplit("\n", 1)[0].strip()
      assert "scripts.restore_list" not in _points()[1] and "scripts.restore_list" in _points()[2]
  
-@@ -1015,8 +1015,8 @@ def _sections(text):
+@@ -762,8 +762,8 @@ def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old
+     assert list(_points()) == list(range(1, 12))
+     _in_order(text, "docker compose up -d --force-recreate --wait postgres", "ALTER ROLE", "scripts/db/crisis_events.sql",
+               "scripts.restore_list --compare", "AUTH_PRIVATE_KEY_PEM", "grep -vxE 'caddy|notification-service'", "scripts.end_credentials", "/on-call",
+-              "scripts.erase_accounts", "up -d --force-recreate notification-service", "scripts.restore_list --compare",
+-              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate caddy", "Forgot password", "shred -u")
++              "scripts.erase_accounts", "up -d --force-recreate --no-build notification-service", "scripts.restore_list --compare",
++              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate --no-build caddy", "Forgot password", "shred -u")
+     # nothing starts Caddy before that, not even by itself
+     started = [line for block in re.findall(r"```bash\n(.*?)```", text, re.S) for line in block.splitlines()
+                if re.search(r"docker compose .*\bup\b", line)]
+@@ -773,7 +773,7 @@ def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old
+ 
+ 
+ def test_the_services_that_start_first_are_all_but_caddy_and_the_pager(tmp_path):
+-    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Before the services start again"), "grep -vxE")
++    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Before the services start again"), "grep -vxE").replace("<PRESENT_TAG>", "synthetic")
+     log = tmp_path / "log"
+     stub = tmp_path / "bin/docker"   # xargs runs a program, not a function
+     stub.parent.mkdir()
+@@ -781,7 +781,7 @@ def test_the_services_that_start_first_are_all_but_caddy_and_the_pager(tmp_path)
+                     f" *) echo \"$*\" >> {log};; esac\n", encoding="utf-8")
+     stub.chmod(0o755)
+     res = _as_operator(tmp_path, f"export PATH={stub.parent}:$PATH; {block}", 'command docker "$@"')
+-    assert "compose up -d --force-recreate user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
++    assert "compose up -d --force-recreate --no-build user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
+ 
+ 
+ def _against_a_server(tmp_path, *blocks):
+@@ -890,7 +890,7 @@ def test_a_rotation_during_a_restore_goes_back_to_the_checklist():
+         assert len(rule.findall(" ".join(text.split()))) == 1, name
+     # beside the line that it is about: before the block that ends with it, and right behind it in the text
+     assert rule.search(" ".join(passwords.split("```bash", 1)[0].split()))
+-    assert re.search(r"`docker compose up -d --force-recreate` with all of the stack's files \([^)]*\)\. During a restore,",
++    assert re.search(r"`docker compose up -d --force-recreate --no-build` with all of the stack's files \([^)]*\)\. During a restore,",
+                      " ".join(finish.split()))
+     assert "\n### Before the services start again\n" in BACKUP_RUNBOOK
+ 
+@@ -1015,24 +1015,24 @@ def _sections(text):
  def test_the_services_stop_before_a_running_stack_is_recreated():
      """`up --force-recreate` alone stops Postgres first: a crisis of that moment is held in memory only, and lost."""
      assert dict(_sections(DEPLOY_RUNBOOK)).keys() >= {STOP_SECTION}
@@ -2476,7 +2710,12 @@ index dbbe176..d211868 100644
               ("secrets", "Clean the keys out of a working-tree `.env` (owner, once)")}
      seen = set()
      for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK), ("BRINGUP", BRINGUP)):
-@@ -1028,11 +1028,11 @@ def test_the_services_stop_before_a_running_stack_is_recreated():
+         for title, part in _sections(text):
+-            command = re.search(rf"^ *{RECREATE}|`{RECREATE}`", part, re.M)
++            command = re.search(rf"^ *{RECREATE}|`{RECREATE}(?: --no-build)?`", part, re.M)
+             if command is None or title == STOP_SECTION:
+                 continue
+             seen.add((name, title))
              if (name, title) not in other:
                  link = "(#stop-the-services-in-order)" if name == "deploy" else STOP_LINK
                  assert link in part[:command.start()], (name, title)
@@ -2492,10 +2731,10 @@ index dbbe176..d211868 100644
          assert found and "docs/runbooks/" + STOP_LINK in head, name
 diff --git a/tests/deploy/test_ws04_f6_documented_commands.py b/tests/deploy/test_ws04_f6_documented_commands.py
 new file mode 100644
-index 0000000..0ee672d
+index 0000000..2d06ac4
 --- /dev/null
 +++ b/tests/deploy/test_ws04_f6_documented_commands.py
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,506 @@
 +"""WS-04.F6: what the documented compose commands really do, with the compose files and the compose of this repository."""
 +from __future__ import annotations
 +
@@ -2615,15 +2854,110 @@ index 0000000..0ee672d
 +    assert [f for f in files if re.search(r"^\s*#\s*syntax\s*=", _read(f), re.M | re.I)] == []
 +
 +
-+STARTS = ["docs/runbooks/deploy.md", "docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md",
-+          "deploy/host/solace-host.sh"]
++class _Compose(yaml.SafeLoader):
++    """Compose has tags of its own (`!reset`)."""
 +
 +
-+@pytest.mark.parametrize("name", STARTS)
-+def test_a_release_that_is_built_starts_without_a_build(name):
-+    """After a reboot or a changed secret the images are on the host: a start that builds first depends on a registry."""
-+    starts = re.findall(r"^ *(docker compose up -d --force-recreate(?: --[a-z-]+)*)(?= *(?:$|#|&&))", _read(name), re.M)
-+    assert starts and all("--no-build" in start for start in starts), starts
++_Compose.add_multi_constructor("!", lambda *_: None)
++
++
++def _built():
++    """The services whose start builds: their own image, or that of a service that they wait for."""
++    services = {}
++    for name in ("docker-compose.yml", "docker-compose.observability.yml", "docker-compose.backup.yml"):
++        for service, settings in yaml.load(_read(name), _Compose)["services"].items():  # noqa: S506 - a SafeLoader
++            services.setdefault(service, {}).update(settings)
++
++    def builds(service):
++        return bool(services[service].get("build")) or any(map(builds, services[service].get("depends_on") or {}))
++
++    return set(services), {service for service in services if builds(service)}
++
++
++def _recreations(name):
++    """``(heading, block, command)`` of every ``up --force-recreate``; ``block`` is the code in front of it, or None in the text."""
++    found = []
++    for part in re.split(r"^(?=#{2,4} )", _read(name), flags=re.M):
++        blocks = [(m.start(1), m.end(1)) for m in re.finditer(r"^ *```bash\n(.*?)^ *```$", part, re.M | re.S)]
++        for match in re.finditer(r"docker compose up(?: [\w-]+)*", part):
++            if "--force-recreate" in match[0]:
++                start = next((a for a, b in blocks if a <= match.start() < b), None)
++                found.append((part.split("\n", 1)[0], None if start is None else part[start:match.start()], match[0]))
++    return found
++
++
++# a dev stack, where the images are those of the present directory
++DEV = {"## Dev: your own generated secrets (optional)", "## Clean the keys out of a working-tree `.env` (owner, once)"}
++
++
++def _starts_what_is_built():
++    known, built = _built()
++    for name in [*DOCS, "deploy/host/solace-host.sh"]:
++        for heading, block, command in _recreations(name):
++            services = {word for word in command.split()[3:] if not word.startswith("-")} & known
++            if heading not in DEV and (not services or services & built):
++                yield name, heading, block, command
++
++
++def test_a_release_that_is_built_starts_without_a_build():
++    """After a reboot, a restore or a changed secret the images are on the host: a start that builds first depends on a registry."""
++    starts = list(_starts_what_is_built())
++    assert {name for name, *_ in starts} >= {f"docs/runbooks/{one}.md" for one in ("deploy", "secrets", "backup-restore", "alerting")} | {
++        "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md", "deploy/host/solace-host.sh"}
++    assert [(name, heading, command) for name, heading, _, command in starts if "--no-build" not in command] == []
++
++
++def test_every_start_without_a_build_names_the_release():
++    """Without the tag compose takes `dev`: an old release of that name then starts, healthy, and nothing says so."""
++    blocks = [(name, heading, block) for name, heading, block, _ in _starts_what_is_built() if block is not None]
++    assert len(blocks) > 8
++    assert [(name, heading) for name, heading, block in blocks
++            if not re.search(r"^ *(export SOLACE_IMAGE_TAG=<[A-Z_]+>|docker compose build$)", block, re.M)] == []
++    # in the running text the tag is beside the command
++    beside = [(name, line) for name in DOCS for line in re.split(r"\n(?=\n|- |\d+\. |\*\*)", _read(name).split("\n## Dev", 1)[0])
++              if re.search(r"`docker compose up -d --force-recreate --no-build`", line)]
++    assert beside and [(name, line[:80]) for name, line in beside if "SOLACE_IMAGE_TAG" not in line and "eave out its last step" not in line] == []
++
++
++def test_the_start_after_a_reboot_says_how_to_find_the_tag_and_what_a_missing_one_does():
++    flat = " ".join(_part("infrastructure/aws-staging/DEPLOY.md", "### 6.5 ").split())
++    assert "`docker compose images`" in flat and "takes the tag `dev`" in flat and re.search(r"old release[^.]*nothing says so", flat)
++    assert "`No such image` means a wrong tag" not in flat
++    after = flat.split("docker compose up -d --force-recreate --no-build", 1)[1]
++    assert re.search(r"column `IMAGE`[^.]*tag", after)
++    intro = " ".join(_part("docs/runbooks/secrets.md", "### Database passwords").split("```bash", 1)[0].split())
++    assert "`SOLACE_IMAGE_TAG`" in intro and "`dev`" in intro
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_compose_knows_the_tag_of_a_stopped_release_and_takes_dev_without_one(tmp_path):
++    """The two facts that the texts rely on."""
++    name = f"ws04f6-{secrets.token_hex(4)}"
++    (tmp_path / "Dockerfile").write_text(f'FROM {DUMMY_IMAGE}\nARG RELEASE\nRUN echo "$RELEASE" > /release\n'
++                                         'ENTRYPOINT ["sh", "-c", "cat /release; sleep 600"]\n', encoding="utf-8")
++    (tmp_path / "compose.yml").write_text(json.dumps({"name": name, "services": {"a": {
++        "image": name + ":${SOLACE_IMAGE_TAG:-dev}", "pull_policy": "build", "network_mode": "none", "stop_grace_period": "1s",
++        "build": {"context": ".", "args": {"RELEASE": "${RELEASE:-none}"}}}}}), encoding="utf-8")
++
++    def run(*command, **env):
++        return subprocess.run(["docker", *command], cwd=tmp_path, env=_scrubbed_env() | {"SOLACE_IMAGE_TAG": ""} | env,  # noqa: S603, S607
++                              capture_output=True, text=True, timeout=300, check=False)
++
++    start = ("compose", "up", "-d", "--force-recreate", "--no-build")
++    try:
++        assert run("compose", "build", RELEASE="first").returncode == 0
++        assert run("compose", "build", RELEASE="second", SOLACE_IMAGE_TAG="r2").returncode == 0
++        assert run(*start, SOLACE_IMAGE_TAG="r2").returncode == 0
++        assert run("compose", "stop").returncode == 0
++        assert re.search(rf"{name}\s+r2\s", run("compose", "images").stdout)
++        assert run(*start).returncode == 0
++        time.sleep(1)
++        assert run("compose", "logs", "--no-log-prefix", "a").stdout.strip() == "first"
++        assert f"{name}:dev" in run("compose", "ps", "-a").stdout
++    finally:
++        run("compose", "down", "-v")
++        run("rmi", f"{name}:dev", f"{name}:r2")
 +
 +
 +def test_the_runbooks_say_what_to_do_when_no_registry_answers():
@@ -2673,13 +3007,65 @@ index 0000000..0ee672d
 +    assert re.search(r"[Rr]ead\*{0,2} what they said|steps 2 and 3 of", before), (name, heading)
 +
 +
++def test_a_stack_that_is_repaired_by_the_stop_is_stopped_in_order_too():
++    """Kafka or Loki that does not run would else send the operator back, and the services would go without being read."""
++    way = r"leave out (its )?step 1\b.*steps 2 and 3 all the same.*\(alerting\.md#crisiseventpublishfailures\)"
++    first = " ".join(_part("docs/runbooks/deploy.md", "## Stop the services in order").split("\n1. ", 1)[1].split("\n2. ", 1)[0].split())
++    exception = first.split("go no further", 1)[1]
++    assert re.search(r"[Uu]nless the repair needs this stop", exception) and re.search(way.replace(r"step 1\b", "this step"), exception)
++    for name, heading in (("docs/runbooks/deploy.md", "## Rollback"), ("docs/runbooks/backup-restore.md", "### Choose the point"),
++                          ("docs/runbooks/backup-restore.md", "### Restore on the same host")):
++        text = " ".join(_part(name, heading).split())
++        assert re.search(way, text), (name, heading)
++        for what in ("Kafka", "Loki"):
++            assert what in text[:re.search(way, text).start()], (name, heading, what)
++
++
++def _logged():
++    """Every event name that the code logs, with its levels."""
++    events = {}
++    for path in [*(REPO / "services").glob("*/src/**/*.py"), *(REPO / "src").rglob("*.py")]:
++        for level, event in re.findall(r"\.(critical|error|warning|info)\(\s*f?\"([a-z_]+|\{self\._log_prefix\}[a-z_]+)\"", path.read_text(encoding="utf-8")):
++            for prefix in ("orchestrator_crisis", "therapy_crisis", "diagnosis_crisis") if event.startswith("{") else ("",):
++                events.setdefault(re.sub(r"^\{.*\}", prefix, event), set()).add(level)
++    return events
++
++
++# CRITICAL, but nobody is missed: the crisis is recorded all the same, only under another id or without the reason
++RECORDED = {"safety_crisis_correlation_reused", "escalation_reason_not_encrypted"}
++
++
++def _missed():
++    """Each event that can mean that nobody was told of a crisis, from the places that say so, not from a list of this file."""
++    logged = _logged()
++    rules = [r for g in yaml.safe_load(_read("infrastructure/grafana/loki/rules/solace.yml"))["groups"] for r in g["rules"]
++             if r["labels"].get("path") == "crisis"]
++    watched = {pattern for rule in rules for pattern in re.findall(r"event=~?\"([^\"]+)\"", rule["expr"])}
++    by_rule = {event for event in logged for pattern in watched if re.fullmatch(pattern, event)}
++    step, = re.findall(r"\n6\. After a database outage.*?\n\n", _part("docs/runbooks/alerting.md", "## CrisisEventPublishFailures"), re.S)
++    by_step = set(re.findall(r"`([a-z_]+)`", step)) & set(logged)
++    by_level = {event for event, levels in logged.items()
++                if "critical" in levels and re.search(r"crisis|refused_message|escalation|risk", event)} - RECORDED
++    assert len(watched) > 10 and len(by_step) > 10 and set(logged) >= RECORDED
++    return by_rule | by_step | by_level
++
++
 +def test_the_checklist_searches_the_log_for_a_crisis_that_no_table_shows():
 +    point = _part("docs/runbooks/backup-restore.md", "### Before the services start again").split("\n**3. ", 1)[1].split("\n**4. ", 1)[0]
 +    query, = re.findall(r"event=~\"([^\"]+)\"", point)
-+    for event in ("safety_crisis_record_lost", "orchestrator_crisis_publish_retry_abandoned", "therapy_crisis_publish_retry_full",
-+                  "chat_refused_messages_left_at_stop", "safety_crisis_record_failed", "diagnosis_crisis_event_publish_failed"):
-+        assert re.fullmatch(query, event), event
-+    assert "loki:3100" in point and "docker compose up -d loki grafana" in point and not re.fullmatch(query, "safety_service_stopped")
++    missed = _missed()
++    assert missed >= {"safety_manual_escalation_failed", "orchestrator_refused_message_not_paged", "chat_refused_messages_left_at_stop",
++                      "therapy_crisis_not_kept", "orchestrator_risk_not_reported", "diagnosis_crisis_publish_retry_error"}
++    assert sorted(event for event in missed if not re.fullmatch(query, event)) == []
++    assert "loki:3100" in point and "docker compose up -d loki grafana" in point
++    for event in ("safety_service_stopped", "orchestrator_refused_message_crisis", "login_refused_account_changed"):
++        assert not re.fullmatch(query, event), event
++
++
++def test_a_line_that_names_nobody_reaches_the_clinical_lead_too():
++    point = " ".join(_part("docs/runbooks/backup-restore.md", "### Before the services start again").split("\n**3. ", 1)[1].split("\n**4. ", 1)[0].split())
++    nobody = re.split(r"line without a `user_id`", point, maxsplit=1)[1]
++    assert "(alerting.md#from-a-line-to-a-person)" in nobody and re.search(r"clinical lead the service(,| and) the time", nobody)
 +
 +
 +def _list_blocks():
@@ -2715,6 +3101,48 @@ index 0000000..0ee672d
 +        path = etc / "restore-list.json"
 +        assert path.is_file(), (name, done.stderr[-1500:])
 +        assert _loads(path) == (True, ""), (name, path.read_text(encoding="utf-8")[:200])
++
++
++def _operator(home, block, docker):
++    """Run a block with another ``docker``, and with the two directories of the host in ``home``."""
++    for one in ("etc", "opt"):
++        (home / one).mkdir(parents=True, exist_ok=True)
++    script = re.sub(r"<[A-Z_]+>", "2026-12-25T09:30:00Z", block).replace("/etc/solace", f"{home}/etc").replace("/opt/solace", f"{home}/opt")
++    return subprocess.run(["bash", "-c", f"docker() {{\n{docker}\n}}\n{script}"], stdin=subprocess.DEVNULL, capture_output=True, text=True,  # noqa: S603, S607
++                          timeout=60, check=False)
++
++
++def test_a_list_that_was_not_written_now_is_never_read_back(tmp_path):
++    """The list of an older incident is a good list too: read back after a refused write, it looks like the one of today."""
++    blocks = _list_blocks()
++    assert len(blocks) == 4
++    for number, (name, block) in enumerate(blocks):
++        for case, there in (("an older list", "older"), ("no list", None)):
++            home = tmp_path / f"{number}-{there}"
++            (home / "etc").mkdir(parents=True)
++            path = home / "etc/restore-list.json"
++            if there:
++                path.write_text(there, encoding="utf-8")
++            done = _operator(home, block, """case "$*" in *--since*) return 1;; *--compare*) echo "READ BACK: $(cat)";; esac""")
++            assert "READ BACK" not in done.stdout, (name, case)
++            assert (path.read_text(encoding="utf-8") if path.exists() else None) == there, (name, case)
++        good = tmp_path / f"{number}-good"
++        (good / "etc").mkdir(parents=True)
++        if "--also" in block:
++            (good / "etc/restore-list.json").write_text("older", encoding="utf-8")
++        done = _operator(good, block, """case "$*" in *--since*) echo new;; *--compare*) echo "READ BACK: $(cat)"; return 4;; esac""")
++        assert "READ BACK: new" in done.stdout and (good / "etc/restore-list.json").read_text(encoding="utf-8") == "new\n", (name, done.stderr)
++
++
++@pytest.mark.parametrize(("name", "heading"), [
++    ("docs/runbooks/deploy.md", "## Rollback"), ("docs/runbooks/deploy.md", "### When the new release keeps Postgres from starting"),
++    ("docs/runbooks/backup-restore.md", "### Choose the point")])
++def test_the_operator_goes_on_only_with_a_list_of_now(name, heading):
++    text = " ".join(_part(name, heading).split())
++    assert re.search(r"[Gg]o on only when[^.]*`written: \.\.\.`[^.]*`was written at`[^.]*now", text)
++    assert "`cannot overwrite existing file`" in text and re.search(r"older, closed incident[^.]*away", text)
++    code = _read("scripts/restore_list.py")
++    assert 'f"written: {_count(listed)}"' in code and "and was written at" in code
 +
 +
 +@pytest.mark.integration

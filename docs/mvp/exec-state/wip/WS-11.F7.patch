@@ -1,0 +1,1656 @@
+diff --git a/services/analytics-service/src/main.py b/services/analytics-service/src/main.py
+index 37fd849..696e66a 100644
+--- a/services/analytics-service/src/main.py
++++ b/services/analytics-service/src/main.py
+@@ -220,7 +220,7 @@ def register_analytics_ingestion(plane: ServiceEventPlane, consumer: AnalyticsCo
+ 
+ 
+ def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsumer) -> None:
+-    """Register ingestion on the runtime's event plane.
++    """Register ingestion on the runtime's event plane, and let ``/live`` say when it has ended.
+ 
+     Strict environments refuse to start without a plane. Elsewhere the service starts without
+     ingestion, and the runtime's critical ``event_plane`` readiness check is already failing.
+@@ -236,6 +236,9 @@ def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsume
+         logger.warning("analytics_ingestion_unavailable", hint="no event plane: no event is counted")
+         return
+     register_analytics_ingestion(runtime.event_plane, consumer)
++    # The runtime registers the plane's tasks before a service subscribes: without this ``/live`` stays green when this
++    # consumer has ended, and the container is not restarted.
++    watch_late_consumer(runtime, ANALYTICS_CONSUMER_GROUP)
+ 
+ 
+ def wire_analytics_erasure(runtime: ServiceRuntime) -> None:
+diff --git a/services/analytics-service/src/reports.py b/services/analytics-service/src/reports.py
+index 029530f..95d88bd 100644
+--- a/services/analytics-service/src/reports.py
++++ b/services/analytics-service/src/reports.py
+@@ -657,7 +657,9 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+                 "safety_check_coverage": "not_assessed",
+                 "safety_assessments": total_checks,
+                 "messages_received": total_messages,
+-                "escalation_protocol_adherence": escalation_rate,
++                # Every escalation over every crisis is no adherence: nobody matches the two, and one manual escalation
++                # hides a crisis without one. That ratio stands above as ``escalation_rate``.
++                "escalation_protocol_adherence": "not_assessed",
+                 # A-1 (HIPAA): analytics cannot itself verify retention or audit-chain
+                 # integrity — hardcoding True falsely asserted compliance on a
+                 # compliance report. Report honestly as not-self-assessed; these must
+@@ -666,7 +668,8 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+                 "data_retention_compliant": "not_assessed",
+                 "audit_log_integrity": "not_assessed",
+                 "_note": "retention + audit-chain integrity are verified externally "
+-                         "(retention job / audit service), not by analytics.",
++                         "(retention job / audit service), not by analytics. escalation_protocol_adherence is not "
++                         "assessed: analytics counts crises and escalations, but does not match one with the other.",
+             }, {"messages_received": "session.message.received"}),
+         )
+ 
+diff --git a/services/analytics-service/tests/test_mvp_238_report_correctness.py b/services/analytics-service/tests/test_mvp_238_report_correctness.py
+index bddb378..3d62909 100644
+--- a/services/analytics-service/tests/test_mvp_238_report_correctness.py
++++ b/services/analytics-service/tests/test_mvp_238_report_correctness.py
+@@ -260,7 +260,6 @@ async def test_the_session_average_is_over_the_sessions_that_have_a_duration(
+     (ReportType.SESSION_SUMMARY, "Session Overview", "completion_rate", None),
+     (ReportType.SAFETY_OVERVIEW, "Safety Overview", "crisis_rate", None),
+     (ReportType.COMPLIANCE_AUDIT, "Safety Compliance", "escalation_rate", "escalation_rate_pct"),
+-    (ReportType.COMPLIANCE_AUDIT, "Regulatory Compliance Status", "escalation_protocol_adherence", None),
+ ])
+ async def test_a_rate_of_nothing_has_no_value(report_service, report_type, title, rate, in_summary) -> None:
+     report = await _report(report_service, report_type)
+diff --git a/services/analytics-service/tests/test_ws11_f7_figures.py b/services/analytics-service/tests/test_ws11_f7_figures.py
+new file mode 100644
+index 0000000..42fdc7a
+--- /dev/null
++++ b/services/analytics-service/tests/test_ws11_f7_figures.py
+@@ -0,0 +1,108 @@
++"""WS-11.F7: the session, reply and intervention figures have publishers, and no ratio is called an adherence."""
++from __future__ import annotations
++
++import ast
++import sys
++import time
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++REPO = Path(__file__).resolve().parents[3]
++sys.path.insert(0, str(REPO / "services" / "analytics-service" / "src"))
++import main as analytics_main  # noqa: E402
++from reports import ReportTimeRange, ReportType  # noqa: E402
++
++from services.orchestrator_service.src.events import EventFactory, to_kafka_event  # noqa: E402
++from services.therapy_service.src.events import InterventionCompletedEvent  # noqa: E402
++from services.therapy_service.src.events import to_kafka_event as therapy_kafka_event  # noqa: E402
++from solace_events.schemas import CrisisDetectedEvent, EscalationTriggeredEvent  # noqa: E402
++
++INGESTION = "consumer:solace-group-analytics"
++
++
++async def _report(report_service, report_type):
++    return await report_service.generate_report(report_type, ReportTimeRange.for_last_day(), use_cache=False)
++
++
++def _data(report, title):
++    return next(section for section in report.sections if section.title == title).data
++
++
++async def _escalated(consumer, *, crises, escalations):
++    for _ in range(crises):
++        await consumer.handle_event(CrisisDetectedEvent(
++            user_id=uuid4(), crisis_level="HIGH", trigger_indicators=["self_harm"], detection_layer=1, confidence="0.9",
++            escalation_action="page_on_call"))
++    for _ in range(escalations):
++        await consumer.handle_event(EscalationTriggeredEvent(user_id=uuid4(), escalation_reason="", priority="HIGH"))
++
++
++@pytest.mark.parametrize(("crises", "escalations"), [(0, 0), (1, 2), (2, 1)])
++async def test_ws_11_f7_no_adherence_is_claimed_that_nobody_has_measured(
++    analytics_consumer, report_service, crises, escalations
++) -> None:
++    """An escalation is not matched with its crisis, so 2 for 1 crisis is no 200% of a protocol."""
++    await _escalated(analytics_consumer, crises=crises, escalations=escalations)
++    report = await _report(report_service, ReportType.COMPLIANCE_AUDIT)
++    status = _data(report, "Regulatory Compliance Status")
++    assert status["escalation_protocol_adherence"] == "not_assessed"
++    assert "escalation_protocol_adherence" in status["_note"]
++    counts = _data(report, "Safety Compliance")
++    assert (counts["total_crisis_detections"], counts["total_escalations_triggered"]) == (crises, escalations)
++
++
++async def test_ws_11_f7_what_the_producers_send_fills_the_session_reply_and_intervention_figures(
++    analytics_consumer, report_service
++) -> None:
++    user, session, turn = uuid4(), uuid4(), uuid4()
++    for event in (
++        EventFactory.session_started(session, user, turn, session_number=2, channel="ws"),
++        EventFactory.message_processed(session, user, 1500.0, response_length=20, correlation_id=turn),
++        EventFactory.session_ended(session, user, duration_seconds=600),
++    ):
++        await analytics_consumer.handle_event(to_kafka_event(event))
++    await analytics_consumer.handle_event(therapy_kafka_event(
++        InterventionCompletedEvent.create(uuid4(), session, user, "a name", 0.6, modality="dbt")))
++    session_data = _data(await _report(report_service, ReportType.SESSION_SUMMARY), "Session Overview")
++    assert session_data == {"total_sessions_started": 1, "total_sessions_completed": 1, "completion_rate": "100.0%",
++                            "average_duration_minutes": 10.0}
++    health = _data(await _report(report_service, ReportType.OPERATIONAL_HEALTH), "System Performance")
++    assert (health["total_responses_generated"], health["average_response_time_ms"]) == (1, 1500.0)
++    clinical = await _report(report_service, ReportType.CLINICAL_OUTCOMES)
++    assert clinical.summary["total_interventions"] == 1 and clinical.summary["modality_distribution"] == {"DBT": 1}
++
++
++def _calls(root: Path) -> set[str]:
++    """The names that the code below ``root`` calls, as ``name(`` or ``something.name(``."""
++    found = set()
++    for path in root.rglob("*.py"):
++        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
++            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
++                owner = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
++                found |= {node.func.attr, f"{owner}.{node.func.attr}"}
++    return found
++
++
++@pytest.mark.parametrize(("service", "call"), [
++    ("orchestrator_service", "EventFactory.session_started"), ("orchestrator_service", "EventFactory.session_ended"),
++    ("orchestrator_service", "EventFactory.message_processed"), ("therapy_service", "InterventionCompletedEvent.create"),
++])
++def test_ws_11_f7_every_event_of_a_reported_figure_is_made_by_the_running_code(service, call) -> None:
++    """The factories were there, and nothing called them: the reports showed 0 sessions while people chatted."""
++    assert call in _calls(REPO / "services" / service / "src")
++
++
++def test_ws_11_f7_live_says_when_the_ingestion_has_ended() -> None:
++    """Without it the container is not restarted, and nothing is counted any more."""
++    with TestClient(analytics_main.app) as client:
++        plane = analytics_main.app.state.runtime.event_plane
++        assert client.get("/live").status_code == 200
++        task = plane.long_running_tasks()[INGESTION]
++        client.portal.call(task.cancel)
++        until = time.monotonic() + 5
++        while client.get("/live").status_code == 200 and time.monotonic() < until:
++            time.sleep(0.05)
++        assert client.get("/live").status_code == 503
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index 9ae9814..de551b0 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -45,7 +45,15 @@ from starlette.websockets import WebSocketState
+ import structlog
+ 
+ from .agents.diagnosis_agent import end_provider_sessions
+-from .infrastructure.thread_registry import _UUID, ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
++from .events import EventFactory, UsageEvents, get_event_bus, session_uuid
++from .infrastructure.thread_registry import (
++    _UUID,
++    ThreadBinding,
++    ThreadNotOwned,
++    ThreadRegistry,
++    TurnNote,
++    validate_thread_id,
++)
+ from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
+ from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
+ from .langgraph.graph_builder import GRAPH_ERROR, TURN_TIMEOUT
+@@ -168,6 +176,8 @@ MEMORY_STOP_SECONDS = 4.0
+ # How long a stop of the service waits for the audit rows that are still written: longer than ``audit()`` can take, and
+ # under the 5 s that the runtime gives a step.
+ AUDIT_STOP_SECONDS = 4.8
++# How long a stop of the service waits for the events that analytics counts.
++USAGE_STOP_SECONDS = 2.0
+ # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
+ _LARGE_FRAME = 65_536
+ 
+@@ -186,6 +196,9 @@ _registry_calls: set[asyncio.Task[Any]] = set()
+ _memory_writes: set[asyncio.Task[Any]] = set()
+ # And for the audit rows, which no answer waits for.
+ _audit_rows: set[asyncio.Task[Any]] = set()
++# And for the turns that analytics still gets to know, once the registry has noted them.
++_usage_notes: set[asyncio.Task[Any]] = set()
++_usage_events = UsageEvents(lambda event: get_event_bus().publish(event))
+ # How many sockets each thread has open in this process.
+ _open_sockets: Counter[str] = Counter()
+ # A client that drops its connection comes back within this time, else it has left the thread.
+@@ -847,32 +860,69 @@ async def _run_turn(
+ 
+     The time limits of the turn count from ``received_at``, so the check of the thread is part of them. ``more`` goes to
+     the turn as it is.
++
++    Analytics is told of the session and the reply behind the note, by ids and counts: no answer waits for that either.
+     """
+-    answered = False
++    result: TurnResult | None = None
+     try:
+         result = await graph_builder.run_turn(
+             user_id=user_id, thread_id=place.thread_id, session_id=place.session_id, message=message, turn_id=turn_id,
+             channel=channel, received_at=received_at, locale=locale, **more,
+         )
+-        answered = True
+         return result
+     finally:
+         # A turn that failed, or whose client left, has a checkpoint too.
++        note: asyncio.Task[TurnNote | None] | None = None
++        took = max(0.0, _now() - received_at)
+         if registry is not None and not place.verified:
+-            _in_background(_bind_stand_in(registry, user_id, place, channel, turn_id if answered else None),
+-                           _registry_calls)
+-        elif registry is not None and answered:
+-            note = _in_background(registry.record_turn(place.thread_id, user_id, turn_id), _registry_calls)
++            note = _in_background(
++                _bind_stand_in(registry, user_id, place, channel, turn_id if result else None, took), _registry_calls)
++        elif registry is not None and result:
++            note = _in_background(registry.record_turn(place.thread_id, user_id, turn_id, took_seconds=took),
++                                  _registry_calls)
+             if notes is not None:
+                 notes.add(note)
++        if note and result:
++            _in_background(_tell_analytics(note, user_id, turn_id, len(result.response_text), took), _usage_notes)
+ 
+ 
+-async def _bind_stand_in(
+-    registry: ThreadRegistry, user_id: str, place: _Place, channel: _Channel, turn_id: UUID | None
++async def _tell_analytics(
++    note: asyncio.Task[TurnNote | None], user_id: str, turn_id: UUID, reply_length: int, took_seconds: float
+ ) -> None:
+     """
+-    Make the thread that stood in for an unverified one the user's. Without this they could not read its history, and an
+-    erasure that goes by the registry would miss its checkpoint. One try only.
++    Queue what analytics counts of an answered turn, once the registry has noted it (WS-11.F7): ids, times and counts.
++
++    A turn that could not be noted has no session to count it in, and its user may have been erased.
++    """
++    await asyncio.wait({note})
++    noted = None if note.cancelled() or note.exception() else note.result()
++    if noted is None:
++        return
++    user, session_id = UUID(str(user_id)), session_uuid(noted.session_id)
++    made = [EventFactory.message_processed(session_id, user, took_seconds * 1000, response_length=reply_length,
++                                           correlation_id=turn_id)]
++    if noted.session_number is not None:
++        made.insert(0, EventFactory.session_started(session_id, user, turn_id, session_number=noted.session_number,
++                                                    channel=noted.channel))
++    if noted.ended is not None:
++        made.insert(0, EventFactory.session_ended(session_uuid(noted.ended.session_id), user,
++                                                  duration_seconds=noted.ended.seconds, correlation_id=turn_id))
++    _usage_events.add(made)
++
++
++async def finish_usage_events() -> None:
++    """At shutdown, before the event bridge stops: give the events that analytics still gets a moment."""
++    end = _now() + USAGE_STOP_SECONDS
++    await _wait_until(_usage_notes, end)
++    await _usage_events.finish(max(0.0, end - _now()))
++
++
++async def _bind_stand_in(
++    registry: ThreadRegistry, user_id: str, place: _Place, channel: _Channel, turn_id: UUID | None, took_seconds: float
++) -> TurnNote | None:
++    """
++    Make the thread that stood in for an unverified one the user's, and note its turn. Without this they could not read its
++    history, and an erasure that goes by the registry would miss its checkpoint. One try only.
+     """
+     try:
+         await registry.bind_or_verify(
+@@ -880,9 +930,10 @@ async def _bind_stand_in(
+         )
+     except Exception as e:
+         logger.warning("thread_stand_in_not_bound", error_type=type(e).__name__)
+-        return
+-    if turn_id is not None:
+-        await registry.record_turn(place.thread_id, user_id, turn_id)
++        return None
++    if turn_id is None:
++        return None
++    return await registry.record_turn(place.thread_id, user_id, turn_id, took_seconds=took_seconds)
+ 
+ 
+ # The type of the resource in a row of the audit trail. The id is that of the thread in both.
+diff --git a/services/orchestrator_service/src/events.py b/services/orchestrator_service/src/events.py
+index b349b38..f746cdc 100644
+--- a/services/orchestrator_service/src/events.py
++++ b/services/orchestrator_service/src/events.py
+@@ -5,7 +5,9 @@ Domain events for orchestrator lifecycle and agent coordination.
+ from __future__ import annotations
+ import asyncio
+ import inspect
+-from collections.abc import Iterable
++from collections import deque
++from collections.abc import Iterable, Sequence
++from contextvars import Context
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from decimal import Decimal
+@@ -15,6 +17,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+ import structlog
+ from solace_clinical import CATEGORIES
+ from solace_common.enums import CrisisLevel
++from solace_common.request_context import acting_as_user
+ from solace_events.publish_retry import EventPublishRetrier, event_ids, publish_within
+ from solace_events.schemas import (
+     CrisisDetectedEvent as KafkaCrisisDetected,
+@@ -94,24 +97,32 @@ class EventFactory:
+     """Factory for creating orchestrator events."""
+ 
+     @staticmethod
+-    def session_started(session_id: UUID, user_id: UUID, correlation_id: UUID | None = None) -> OrchestratorEvent:
++    def session_started(
++        session_id: UUID, user_id: UUID, correlation_id: UUID | None = None, *, session_number: int = 1,
++        channel: str = "web",
++    ) -> OrchestratorEvent:
+         return OrchestratorEvent(
+             event_id=uuid4(), event_type=EventType.SESSION_STARTED, timestamp=datetime.now(timezone.utc),
+-            session_id=session_id, user_id=user_id, payload={"action": "start"}, correlation_id=correlation_id,
++            session_id=session_id, user_id=user_id,
++            payload={"action": "start", "session_number": session_number, "channel": channel},
++            correlation_id=correlation_id,
+         )
+ 
+     @staticmethod
+     def session_ended(
+         session_id: UUID,
+         user_id: UUID,
+-        reason: str = "normal",
++        reason: str = "system",
+         duration_seconds: int = 0,
+-        message_count: int = 0,
++        message_count: int | None = None,
++        correlation_id: UUID | None = None,
+     ) -> OrchestratorEvent:
++        """``reason`` is one that the schema knows. ``message_count`` is None when nobody has counted them."""
+         return OrchestratorEvent(
+             event_id=uuid4(), event_type=EventType.SESSION_ENDED, timestamp=datetime.now(timezone.utc),
+             session_id=session_id, user_id=user_id,
+             payload={"reason": reason, "duration_seconds": duration_seconds, "message_count": message_count},
++            correlation_id=correlation_id,
+         )
+ 
+     @staticmethod
+@@ -122,10 +133,16 @@ class EventFactory:
+         )
+ 
+     @staticmethod
+-    def message_processed(session_id: UUID, user_id: UUID, processing_time_ms: float, intent: str) -> OrchestratorEvent:
++    def message_processed(
++        session_id: UUID, user_id: UUID, processing_time_ms: float, intent: str | None = None, *,
++        response_length: int = 0, correlation_id: UUID | None = None,
++    ) -> OrchestratorEvent:
++        """A reply was made: how long that took, and how many characters it has."""
+         return OrchestratorEvent(
+             event_id=uuid4(), event_type=EventType.MESSAGE_PROCESSED, timestamp=datetime.now(timezone.utc),
+-            session_id=session_id, user_id=user_id, payload={"processing_time_ms": processing_time_ms, "intent": intent},
++            session_id=session_id, user_id=user_id,
++            payload={"processing_time_ms": processing_time_ms, "intent": intent, "response_length": response_length},
++            correlation_id=correlation_id,
+         )
+ 
+     @staticmethod
+@@ -273,7 +290,7 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
+     if event.event_type == EventType.SESSION_ENDED:
+         return KafkaSessionEnded(
+             **base, duration_seconds=int(event.payload.get("duration_seconds", 0)),
+-            message_count=int(event.payload.get("message_count", 0)),
++            message_count=event.payload.get("message_count"),
+             end_reason=event.payload.get("reason", "user_initiated"),
+         )
+ 
+@@ -286,9 +303,9 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
+ 
+     if event.event_type == EventType.MESSAGE_PROCESSED:
+         return KafkaResponseGenerated(
+-            **base, response_id=event.event_id, response_length=0,
++            **base, response_id=event.event_id, response_length=int(event.payload.get("response_length", 0)),
+             generation_time_ms=int(event.payload.get("processing_time_ms", 0)),
+-            model_used=event.payload.get("model", "unknown"), tokens_used=0,
++            model_used=event.payload.get("model", "unknown"),
+         )
+ 
+     if event.event_type == EventType.ERROR_OCCURRED:
+@@ -426,7 +443,7 @@ class EventBus:
+                     "event_handler_error",
+                     event_type=event.event_type.value,
+                     handler=getattr(handlers[i], "__name__", str(handlers[i])),
+-                    error=str(result),
++                    error_type=type(result).__name__,
+                 )
+ 
+     async def _safe_invoke(self, handler: EventHandler, event: OrchestratorEvent) -> None:
+@@ -445,7 +462,7 @@ class EventBus:
+             logger.error(
+                 "event_handler_error",
+                 event_type=event.event_type.value,
+-                error=str(e),
++                error_type=type(e).__name__,  # never its text: it can quote the event
+             )
+ 
+     def get_history(self, event_type: EventType | None = None, limit: int = 100) -> list[OrchestratorEvent]:
+@@ -453,6 +470,13 @@ class EventBus:
+         filtered = self._event_history if event_type is None else [e for e in self._event_history if e.event_type == event_type]
+         return filtered[-limit:]
+ 
++    def purge_user(self, user_id: UUID) -> int:
++        """Forget the events of an erased user. Returns their number."""
++        kept = [event for event in self._event_history if event.user_id != user_id]
++        purged = len(self._event_history) - len(kept)
++        self._event_history = kept
++        return purged
++
+     def clear_history(self) -> None:
+         """Clear event history."""
+         self._event_history.clear()
+@@ -467,3 +491,61 @@ def get_event_bus() -> EventBus:
+     if _event_bus is None:
+         _event_bus = EventBus()
+     return _event_bus
++
++
++# How long one event for analytics may take, and how many may wait: only counts are lost beyond that.
++USAGE_PUBLISH_SECONDS = 10.0
++MAX_WAITING_USAGE_EVENTS = 1000
++
++
++class UsageEvents:
++    """
++    Sends what analytics counts, sessions and replies, one event after the other in the background (WS-11.F7).
++
++    No answer waits for it, and it costs none: an event that fails, or takes too long, is logged and lost. One at a time,
++    because the pages of a crisis use the same connections to the database.
++    """
++
++    def __init__(
++        self, publish: Callable[[OrchestratorEvent], Awaitable[Any]], limit: int = MAX_WAITING_USAGE_EVENTS
++    ) -> None:
++        self._publish, self._limit = publish, limit
++        self._waiting: deque[OrchestratorEvent] = deque()
++        self._sender: asyncio.Task[None] | None = None
++
++    def add(self, made: Sequence[OrchestratorEvent]) -> None:
++        """Queue ``made`` in this order, as far as there is room. Needs a running event loop, and never raises."""
++        taken = made[:max(0, self._limit - len(self._waiting))]
++        self._waiting.extend(taken)
++        if len(taken) < len(made):
++            logger.warning("orchestrator_usage_events_dropped", count=len(made) - len(taken))
++        if self._waiting and self._sender is None:
++            # Not in the context of this request: the events of others go out in the same task.
++            self._sender = asyncio.create_task(self._send(), context=Context())
++
++    async def _send(self) -> None:
++        try:
++            while self._waiting:
++                event = self._waiting.popleft()
++                with acting_as_user(event.user_id):
++                    error_type = await publish_within(self._publish, event, USAGE_PUBLISH_SECONDS,
++                                                      service_name=SERVICE_NAME)
++                if error_type is not None:
++                    logger.warning("orchestrator_usage_event_lost", event_type=event.event_type.value,
++                                   error_type=error_type)
++        finally:  # empty, or the event loop is closing
++            self._sender = None
++            self._waiting.clear()
++
++    def purge_user(self, user_id: UUID) -> int:
++        """Forget the waiting events of an erased user. Returns their number."""
++        waiting = len(self._waiting)
++        self._waiting = deque(event for event in self._waiting if event.user_id != user_id)
++        return waiting - len(self._waiting)
++
++    async def finish(self, timeout_seconds: float) -> None:
++        """At a stop: give the events that wait a moment."""
++        if self._sender is not None:
++            await asyncio.wait({self._sender}, timeout=timeout_seconds)
++        if self._waiting:
++            logger.warning("orchestrator_usage_events_left_at_stop", count=len(self._waiting))
+diff --git a/services/orchestrator_service/src/infrastructure/thread_registry.py b/services/orchestrator_service/src/infrastructure/thread_registry.py
+index ddf0ef4..2f6ab3c 100644
+--- a/services/orchestrator_service/src/infrastructure/thread_registry.py
++++ b/services/orchestrator_service/src/infrastructure/thread_registry.py
+@@ -14,6 +14,7 @@ import re
+ from collections.abc import AsyncIterator, Awaitable, Callable
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, replace
++from time import monotonic
+ from typing import TYPE_CHECKING, Any, Literal, Protocol
+ from uuid import UUID
+ 
+@@ -67,6 +68,46 @@ _SET_PROVIDER_SESSION = {
+                  "diagnosis_turns = COALESCE($4, diagnosis_turns) WHERE thread_id = $1 AND user_id = $2",
+ }
+ 
++# WS-11.F7. Which session ends when another one begins needs no column of its own: each first turn ends exactly the
++# session that was begun last. So ``created_at`` of a used thread is when its first turn came in, in the order in which
++# the sessions were begun, also when two begin at once.
++_NOTE_LATER_TURN = """
++    UPDATE orchestrator_threads SET last_turn_id = $3, last_turn_at = now()
++    WHERE thread_id = $1 AND user_id = $2 AND last_turn_id IS NOT NULL
++    RETURNING session_id, channel
++"""
++_LOCK_SESSIONS_OF_USER = "SELECT pg_advisory_xact_lock(hashtextextended('orchestrator_threads:' || $1::text, 0))"
++_LAST_BEGUN = """
++    WITH begun AS (
++        SELECT session_id, min(created_at) AS began_at, max(last_turn_at) AS last_turn_at
++        FROM orchestrator_threads WHERE user_id = $1 AND last_turn_id IS NOT NULL GROUP BY session_id
++    )
++    SELECT session_id, began_at, extract(epoch FROM last_turn_at - began_at)::float8 AS seconds,
++           count(*) OVER () AS sessions, bool_or(session_id = $2) OVER () AS is_begun
++    FROM begun ORDER BY began_at DESC, session_id LIMIT 1
++"""
++_NOTE_FIRST_TURN = """
++    UPDATE orchestrator_threads SET last_turn_id = $3, last_turn_at = clock_timestamp(),
++        created_at = greatest(clock_timestamp() - make_interval(secs => $4), $5::timestamptz + interval '1 microsecond')
++    WHERE thread_id = $1 AND user_id = $2
++"""
++
++
++@dataclass(frozen=True)
++class EndedSession:
++    """A session that ended because the user began another one, and its length from its first turn to its last."""
++    session_id: str
++    seconds: int
++
++
++@dataclass(frozen=True)
++class TurnNote:
++    """What a turn was for its session. ``session_number`` is set when it was the first one."""
++    session_id: str
++    channel: str
++    session_number: int | None = None
++    ended: EndedSession | None = None
++
+ 
+ @dataclass(frozen=True)
+ class ThreadBinding:
+@@ -111,8 +152,16 @@ class ThreadRegistry(Protocol):
+         """Store or clear a provider session. ``diagnosis_turns`` stays as it is when omitted. No-op when not bound."""
+         ...
+ 
+-    async def record_turn(self, thread_id: str, user_id: str, turn_id: UUID) -> None:
+-        """Note the last answered turn. No-op when the thread is not bound to the user. Never raises."""
++    async def record_turn(
++        self, thread_id: str, user_id: str, turn_id: UUID, *, took_seconds: float = 0.0
++    ) -> TurnNote | None:
++        """
++        Note the last answered turn, which took ``took_seconds``. None, and nothing is noted, when the thread is not bound
++        to the user, or on a failure. Never raises.
++
++        A session begins with its first turn. That turn ends the session that the user had begun before, as in the memory
++        service, where nothing else ends one: once, also when the user goes on with it later.
++        """
+         ...
+ 
+     async def list_threads(self, user_id: str) -> list[str]:
+@@ -205,16 +254,39 @@ class PostgresThreadRegistry:
+         async with self._acting(user_id) as (conn, owner):
+             await conn.execute(_SET_PROVIDER_SESSION[provider], thread_id, owner, *values)
+ 
+-    async def record_turn(self, thread_id: str, user_id: str, turn_id: UUID) -> None:
++    async def record_turn(
++        self, thread_id: str, user_id: str, turn_id: UUID, *, took_seconds: float = 0.0
++    ) -> TurnNote | None:
+         try:
+             async with self._acting(user_id) as (conn, owner):
+-                await conn.execute(
+-                    "UPDATE orchestrator_threads SET last_turn_id = $3, last_turn_at = now() "
+-                    "WHERE thread_id = $1 AND user_id = $2",
+-                    thread_id, owner, turn_id,
+-                )
++                row = await conn.fetchrow(_NOTE_LATER_TURN, thread_id, owner, turn_id)
++                if row is not None:
++                    return TurnNote(row["session_id"], row["channel"])
++                async with conn.transaction():
++                    return await self._first_turn(conn, thread_id, owner, turn_id, took_seconds)
+         except Exception as e:
+             logger.warning("thread_turn_not_recorded", error_type=type(e).__name__, turn_id=str(turn_id))
++            return None
++
++    @staticmethod
++    async def _first_turn(
++        conn: Any, thread_id: str, owner: UUID, turn_id: UUID, took_seconds: float
++    ) -> TurnNote | None:
++        """Note the first turn of a thread, which may begin a session. One at a time for a user."""
++        await conn.execute(_LOCK_SESSIONS_OF_USER, str(owner))
++        thread = await conn.fetchrow(_FIND, thread_id, owner)
++        if thread is None:
++            return None
++        session_id, channel = thread["session_id"], thread["channel"]
++        last = await conn.fetchrow(_LAST_BEGUN, owner, session_id)
++        await conn.execute(_NOTE_FIRST_TURN, thread_id, owner, turn_id, max(0.0, took_seconds),
++                           last["began_at"] if last else None)
++        if last is None:
++            return TurnNote(session_id, channel, 1)
++        if last["is_begun"]:
++            return TurnNote(session_id, channel)
++        ended = EndedSession(last["session_id"], max(0, round(last["seconds"])))
++        return TurnNote(session_id, channel, last["sessions"] + 1, ended)
+ 
+     async def list_threads(self, user_id: str) -> list[str]:
+         async with self._acting(user_id) as (conn, owner):
+@@ -244,6 +316,9 @@ class InMemoryThreadRegistry:
+         if is_strict_environment():
+             raise StartupDependencyError(COMPONENT, "the in-memory thread registry is not allowed in this environment")
+         self._bindings: dict[str, ThreadBinding] = {}
++        # Of each user the sessions that have a turn, in the order in which they were begun: when the first one came in, and
++        # when the last one was answered.
++        self._sessions: dict[str, dict[str, tuple[float, float]]] = {}
+ 
+     async def bind_or_verify(self, *, thread_id: str, user_id: str, session_id: str, channel: Channel) -> ThreadBinding:
+         owner = _canonical(user_id)
+@@ -272,10 +347,24 @@ class InMemoryThreadRegistry:
+             bound = replace(bound, diagnosis_session_id=session_id, diagnosis_turns=turns)
+         self._bindings[thread_id] = bound
+ 
+-    async def record_turn(self, thread_id: str, user_id: str, turn_id: UUID) -> None:
++    async def record_turn(
++        self, thread_id: str, user_id: str, turn_id: UUID, *, took_seconds: float = 0.0
++    ) -> TurnNote | None:
+         bound = self._bindings.get(thread_id)
+-        if bound is not None and bound.user_id == str(user_id).lower():
+-            self._bindings[thread_id] = replace(bound, last_turn_id=turn_id)
++        if bound is None or bound.user_id != str(user_id).lower():
++            return None
++        self._bindings[thread_id] = replace(bound, last_turn_id=turn_id)
++        sessions, now = self._sessions.setdefault(bound.user_id, {}), monotonic()
++        if bound.session_id in sessions:
++            sessions[bound.session_id] = (sessions[bound.session_id][0], now)
++            return TurnNote(bound.session_id, bound.channel)
++        ended = None
++        if sessions:
++            before = next(reversed(sessions))
++            began_at, last_turn_at = sessions[before]
++            ended = EndedSession(before, max(0, round(last_turn_at - began_at)))
++        sessions[bound.session_id] = (now - took_seconds, now)
++        return TurnNote(bound.session_id, bound.channel, len(sessions), ended)
+ 
+     async def list_threads(self, user_id: str) -> list[str]:
+         owner = _canonical(user_id)
+@@ -285,6 +374,7 @@ class InMemoryThreadRegistry:
+         threads = await self.list_threads(user_id)
+         for thread_id in threads:
+             del self._bindings[thread_id]
++        self._sessions.pop(_canonical(user_id), None)
+         return len(threads)
+ 
+ 
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index 7a3b08e..8b7c014 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -62,8 +62,10 @@ from .api import (
+     _sent_messages,
+     _trail,
+     _trail_of,
++    _usage_events,
+     finish_audit_rows,
+     finish_memory_writes,
++    finish_usage_events,
+     note_messages_left_at_stop,
+     router,
+ )
+@@ -198,6 +200,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         )
+         app.state.event_bridge = event_bridge
+         runtime.register_shutdown("event_bridge", event_bridge.stop)
++        runtime.register_shutdown("usage_events", finish_usage_events)  # so it runs before the bridge stops
+ 
+         peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS, limits=peer_limits())
+         runtime.register_shutdown("peer_http", peer_http.aclose)
+@@ -245,7 +248,8 @@ def _register_erasure(
+ 
+ 
+ async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id: UUID) -> None:
+-    """The last step of an erasure: close the sockets that were opened during it, then forget their replies.
++    """The last step of an erasure: close the sockets that were opened during it, then forget their replies and what
++    analytics was still to count of the user.
+ 
+     A crisis page of the user that still waits for the event plane stays: it must reach a clinician.
+     """
+@@ -255,6 +259,8 @@ async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id:
+         replay_buffer = getattr(app.state, "replay_buffer", None)
+         if replay_buffer is not None:
+             replay_buffer.drop_user(str(user_id))
++        _usage_events.purge_user(user_id)
++        get_event_bus().purge_user(user_id)
+ 
+ 
+ def register_orchestrator_readiness(
+diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+index b5e4566..aed9501 100644
+--- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
++++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+@@ -146,6 +146,8 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
+     assert seen["graph"] is not None and seen["llm"].initialized
+     assert seen["postgres_pool"] is runtime.pg_pool  # the outbox uses the runtime's pool, never a private one
+     assert {"llm_client", "event_bridge", "safety_check_client", "peer_http"} <= set(runtime.closers)
++    # WS-11.F7: closers run in reverse order, so what analytics still gets goes out before the bridge stops.
++    assert runtime.closers.index("usage_events") > runtime.closers.index("event_bridge")
+     assert {"graph", "llm"} <= set(runtime.checks)
+     # PR #8 review: the LLM client is strict when the service's own environment is (IF-01), so it is passed in.
+     assert seen["llm_settings"] == {"service_environment": main.OrchestratorAppSettings().environment}
+diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
+index ff5f275..48e4e40 100644
+--- a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
++++ b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
+@@ -104,9 +104,9 @@ class SlowRegistry(InMemoryThreadRegistry):
+         await self._wait("get")
+         return await super().get_binding(thread_id, user_id)
+ 
+-    async def record_turn(self, thread_id, user_id, turn_id):
++    async def record_turn(self, thread_id, user_id, turn_id, **took):
+         await self._wait("record")
+-        await super().record_turn(thread_id, user_id, turn_id)
++        return await super().record_turn(thread_id, user_id, turn_id, **took)
+ 
+ 
+ def _app(user, registry, builder):
+@@ -357,8 +357,8 @@ class LateRegistry(SlowRegistry):
+                 self.answered.set()
+         return await InMemoryThreadRegistry.bind_or_verify(self, **kw)
+ 
+-    async def record_turn(self, *args):
+-        await InMemoryThreadRegistry.record_turn(self, *args)
++    async def record_turn(self, *args, **took):
++        return await InMemoryThreadRegistry.record_turn(self, *args, **took)
+ 
+     async def get_binding(self, *args):
+         return await InMemoryThreadRegistry.get_binding(self, *args)
+@@ -452,9 +452,9 @@ async def test_mvp_070_the_last_turn_is_recorded_and_the_answer_does_not_wait_fo
+     class SlowRecord(InMemoryThreadRegistry):
+         go = asyncio.Event()
+ 
+-        async def record_turn(self, *args):
++        async def record_turn(self, *args, **took):
+             await self.go.wait()
+-            await super().record_turn(*args)
++            return await super().record_turn(*args, **took)
+ 
+     reg = SlowRecord()
+     async with _http(VICTIM, reg, FakeBuilder()) as client:
+@@ -1015,7 +1015,7 @@ def test_mvp_070_a_frame_acts_as_its_user(signed_in):
+     seen = []
+ 
+     class Watching(InMemoryThreadRegistry):
+-        async def record_turn(self, *args):
++        async def record_turn(self, *args, **took):
+             seen.append(get_current_user_id())
+ 
+     class Builder(FakeBuilder):
+diff --git a/services/orchestrator_service/tests/test_mvp_294_ws_recovery.py b/services/orchestrator_service/tests/test_mvp_294_ws_recovery.py
+index ba964a3..020f6c3 100644
+--- a/services/orchestrator_service/tests/test_mvp_294_ws_recovery.py
++++ b/services/orchestrator_service/tests/test_mvp_294_ws_recovery.py
+@@ -121,11 +121,11 @@ class SlowRegistry(InMemoryThreadRegistry):
+             await self._bind.wait()
+         return await super().bind_or_verify(**kw)
+ 
+-    async def record_turn(self, thread_id, user_id, turn_id):
++    async def record_turn(self, thread_id, user_id, turn_id, **took):
+         if self._note:
+             await self._note.wait()
+         self.notes.append(turn_id)
+-        await super().record_turn(thread_id, user_id, turn_id)
++        return await super().record_turn(thread_id, user_id, turn_id, **took)
+ 
+ 
+ async def test_mvp_294_a_registry_that_hangs_holds_up_the_first_frame_for_a_moment_only(monkeypatch):
+diff --git a/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
+index 22daa51..ca199c4 100644
+--- a/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
++++ b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
+@@ -206,7 +206,7 @@ class HangingRegistry(InMemoryThreadRegistry):
+     async def bind_or_verify(self, **kw):
+         await asyncio.Event().wait()
+ 
+-    async def record_turn(self, *args):
++    async def record_turn(self, *args, **took):
+         await asyncio.Event().wait()
+ 
+ 
+diff --git a/services/orchestrator_service/tests/test_ws11_f7_usage_events.py b/services/orchestrator_service/tests/test_ws11_f7_usage_events.py
+new file mode 100644
+index 0000000..44f4873
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f7_usage_events.py
+@@ -0,0 +1,348 @@
++"""WS-11.F7: the orchestrator tells analytics that a session began and ended, and that a reply was made."""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api, events
++from services.orchestrator_service.src import main as orchestrator_main
++from services.orchestrator_service.src.events import (
++    EventBus,
++    EventFactory,
++    UsageEvents,
++    session_uuid,
++    to_kafka_event,
++)
++from services.orchestrator_service.src.infrastructure.thread_registry import (
++    EndedSession,
++    InMemoryThreadRegistry,
++    TurnNote,
++)
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.tests.test_mvp_070_thread_ownership import SlowRegistry
++from services.orchestrator_service.tests.ws_wire import (
++    CALM_TEXT,
++    CRISIS_TEXT,
++    USER,
++    FakeBuilder,
++    Wire,
++    chat,
++    make_app,
++)
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++BASE = "/api/v1/orchestrator"
++FIRST = "11111111-0000-4000-8000-000000000001"
++SECOND = "22222222-0000-4000-8000-000000000002"
++THIRD = "33333333-0000-4000-8000-000000000003"
++
++pytestmark = pytest.mark.timeout(60, func_only=True)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def warm_lexicon():
++    cs.warm_up()
++
++
++@pytest.fixture
++def bus(monkeypatch):
++    fresh = EventBus()
++    monkeypatch.setattr(events, "_event_bus", fresh)
++    return fresh
++
++
++@pytest.fixture
++def sent(bus):
++    """What the bridge would give to the outbox."""
++    found = []
++
++    async def capture(event):
++        found.append(to_kafka_event(event))
++    bus.subscribe_all(capture)
++    return found
++
++
++def _client(registry=None, builder=None):
++    app = make_app(builder or FakeBuilder(), registry)
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge")
++
++
++async def _say(client, thread, message=CALM_TEXT, **more):
++    answer = await client.post(f"{BASE}/chat", json={"message": message, "thread_id": thread, **more})
++    await api.finish_usage_events()
++    return answer.json()
++
++
++def _types(sent):
++    return [event.event_type for event in sent]
++
++
++# --- which session a turn begins and which it ends -------------------------------------------------------------------
++
++
++async def _bind(registry, thread, session):
++    await registry.bind_or_verify(thread_id=thread, user_id=USER, session_id=session, channel="rest")
++
++
++async def test_ws_11_f7_the_first_turn_of_a_session_begins_it_and_ends_the_one_before():
++    """The rule of the memory service: nothing ends a session but the first turn of the user's next one."""
++    registry = InMemoryThreadRegistry()
++    for thread, session in ((FIRST, "s-1"), (SECOND, "s-2"), (THIRD, "s-3")):
++        await _bind(registry, thread, session)
++    notes = [await registry.record_turn(thread, USER, uuid4()) for thread in (FIRST, FIRST, SECOND, FIRST, SECOND, THIRD)]
++    assert [(note.session_id, note.session_number, note.ended and note.ended.session_id) for note in notes] == [
++        ("s-1", 1, None), ("s-1", None, None), ("s-2", 2, "s-1"),
++        ("s-1", None, None),  # taken up again: it has ended once, and is no new session
++        ("s-2", None, None), ("s-3", 3, "s-2")]
++    assert {note.channel for note in notes} == {"rest"}
++
++
++async def test_ws_11_f7_two_threads_of_one_session_are_one_session():
++    registry = InMemoryThreadRegistry()
++    for thread in (FIRST, SECOND):
++        await _bind(registry, thread, "s-1")
++    notes = [await registry.record_turn(thread, USER, uuid4()) for thread in (FIRST, SECOND)]
++    assert [note.session_number for note in notes] == [1, None] and notes[1].ended is None
++
++
++async def test_ws_11_f7_a_session_is_as_long_as_from_its_first_turn_to_its_last(monkeypatch):
++    now = [1000.0]
++    monkeypatch.setattr("services.orchestrator_service.src.infrastructure.thread_registry.monotonic", lambda: now[0])
++    registry = InMemoryThreadRegistry()
++    await _bind(registry, FIRST, "s-1")
++    now[0] += 500  # the thread was made, and nothing was said
++    await registry.record_turn(FIRST, USER, uuid4(), took_seconds=4.0)
++    now[0] += 600
++    await registry.record_turn(FIRST, USER, uuid4(), took_seconds=2.0)
++    now[0] += 86_400  # the person comes back the next day
++    await _bind(registry, SECOND, "s-2")
++    note = await registry.record_turn(SECOND, USER, uuid4())
++    assert note.ended == EndedSession("s-1", 604)
++
++
++async def test_ws_11_f7_a_thread_of_nobody_or_of_another_user_is_no_session():
++    registry = InMemoryThreadRegistry()
++    assert await registry.record_turn(FIRST, USER, uuid4()) is None
++    await _bind(registry, FIRST, "s-1")
++    assert await registry.record_turn(FIRST, str(uuid4()), uuid4()) is None
++    await registry.delete_user_threads(USER)
++    await _bind(registry, SECOND, "s-2")
++    assert (await registry.record_turn(SECOND, USER, uuid4())) == TurnNote("s-2", "rest", 1, None)  # nothing is left
++
++
++# --- what is sent ----------------------------------------------------------------------------------------------------
++
++
++async def test_ws_11_f7_a_chat_sends_its_beginning_its_replies_and_its_end(sent):
++    async with _client() as client:
++        first = await _say(client, FIRST, session_id="s-1")
++        await _say(client, FIRST)
++        await _say(client, SECOND, session_id="s-2")
++    assert _types(sent) == ["session.started", "session.response.generated", "session.response.generated",
++                            "session.ended", "session.started", "session.response.generated"]
++    began, reply, _, ended, second, _ = sent
++    assert {str(event.user_id) for event in sent} == {USER}
++    assert began.session_id == ended.session_id == reply.session_id == session_uuid("s-1")
++    assert (began.session_number, began.channel, second.session_number) == (1, "rest", 2)
++    assert began.metadata.correlation_id == reply.metadata.correlation_id == UUID(first["turn_id"])
++    assert reply.response_length == len(first["response"]) and 0 <= reply.generation_time_ms < 5000
++    assert (ended.end_reason, ended.message_count) == ("system", None) and 0 <= ended.duration_seconds < 5
++    assert reply.tokens_used is None  # nobody has counted them: a 0 would be a figure
++
++
++async def test_ws_11_f7_a_socket_sends_the_same(sent, monkeypatch):
++    from services.orchestrator_service.tests.ws_wire import accepted
++    from solace_security import middleware
++
++    class Manager:
++        async def validate_access_token_async(self, token):
++            return accepted()
++    monkeypatch.setattr(middleware, "_get_jwt_manager", Manager)
++    wire = Wire(make_app(FakeBuilder()))
++    await wire.hear()
++    for _ in range(2):
++        wire.say(chat(CALM_TEXT))
++        await wire.hear()
++    wire.leave()
++    await wire.ended()
++    await api.finish_usage_events()
++    assert _types(sent) == ["session.started", "session.response.generated", "session.response.generated"]
++    assert (sent[0].channel, sent[0].session_id) == ("ws", session_uuid("s1"))
++
++
++async def test_ws_11_f7_the_events_hold_no_word_of_the_message_or_the_reply(sent):
++    async with _client() as client:
++        for thread in (FIRST, SECOND):
++            await _say(client, thread, "a synthetic zebra message", session_id="the zebra label")
++    text = json.dumps([event.to_dict() for event in sent])
++    assert sent and "zebra" not in text and '"ok"' not in text
++
++
++async def test_ws_11_f7_a_batch_of_new_threads_begins_each_session_once(sent):
++    async with _client() as client:
++        await client.post(f"{BASE}/batch", json=[{"message": CALM_TEXT} for _ in range(5)])
++        await api.finish_usage_events()
++    counts = {kind: _types(sent).count(kind) for kind in set(_types(sent))}
++    assert counts == {"session.started": 5, "session.response.generated": 5, "session.ended": 4}
++    assert sorted(event.session_number for event in sent if event.event_type == "session.started") == [1, 2, 3, 4, 5]
++
++
++async def test_ws_11_f7_a_failed_turn_and_an_unknown_thread_send_nothing(sent):
++    class Broken(FakeBuilder):
++        async def run_turn(self, **kw):
++            raise RuntimeError("synthetic")
++    async with _client(builder=Broken()) as client:
++        await _say(client, FIRST)
++    async with _client(SlowRegistry(0, exc=ConnectionError("down"))) as client:
++        assert (await _say(client, FIRST))["response"] == "ok"
++    assert sent == []
++
++
++async def test_ws_11_f7_a_turn_on_a_stand_in_thread_counts_too(sent):
++    registry = SlowRegistry(0.4)
++    async with _client(registry) as client:
++        answer = await client.post(f"{BASE}/chat", json={"message": CRISIS_TEXT, "thread_id": FIRST, "session_id": "s-1"})
++        assert answer.json()["thread_id"] != FIRST
++        await api.finish_usage_events()
++    assert _types(sent) == ["session.started", "session.response.generated"]
++
++
++# --- it never costs a reply ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
++async def test_ws_11_f7_no_reply_waits_for_the_outbox_or_the_registry(bus, monkeypatch, text):
++    never = asyncio.Event()
++
++    async def hangs(event):
++        await never.wait()
++    bus.subscribe_all(hangs)
++    monkeypatch.setattr(api, "USAGE_STOP_SECONDS", 0.05)
++
++    class SlowNote(InMemoryThreadRegistry):
++        async def record_turn(self, *args, **kw):
++            await asyncio.sleep(0 if fast else 60)
++            return await super().record_turn(*args, **kw)
++    for fast in (True, False):
++        async with _client(SlowNote()) as client:
++            started = time.monotonic()
++            for _ in range(3):
++                answer = (await client.post(f"{BASE}/chat", json={"message": text, "thread_id": FIRST})).json()
++                assert answer["response"] == "ok" and (answer["crisis"] is not None) is (text == CRISIS_TEXT)
++            assert time.monotonic() - started < 2
++        await api.finish_usage_events()
++        for task in [*api._registry_calls, *api._usage_notes]:
++            task.cancel()
++
++
++async def test_ws_11_f7_a_lost_event_is_logged_without_its_ids_text_and_costs_nothing(bus):
++    async def broken(event):
++        raise RuntimeError("quotes a person")
++    bus.subscribe_all(broken)
++    with capture_logs() as logs:
++        async with _client() as client:
++            assert (await _say(client, FIRST))["response"] == "ok"
++    assert "quotes a person" not in str(logs)
++
++
++# --- the queue -------------------------------------------------------------------------------------------------------
++
++
++def _reply(user=None):
++    return EventFactory.message_processed(uuid4(), user or uuid4(), 1.0)
++
++
++async def test_ws_11_f7_one_event_at_a_time_takes_a_connection_and_the_rest_is_bounded():
++    """The pages of a crisis use the same database: these events never take more than one connection of the pool."""
++    running, most, done, go = 0, 0, [], asyncio.Event()
++
++    async def publish(event):
++        nonlocal running, most
++        running, most = running + 1, max(most, running + 1)
++        await go.wait()
++        running -= 1
++        done.append(event)
++    usage = UsageEvents(publish, limit=3)
++    made = [_reply() for _ in range(6)]
++    with capture_logs() as logs:
++        usage.add(made[:1])
++        await asyncio.sleep(0)  # it is taken out of the queue
++        await asyncio.sleep(0)
++        usage.add(made[1:])
++    go.set()
++    await usage.finish(5)
++    assert most == 1 and done == made[:4]
++    [lost] = [line for line in logs if line["event"] == "orchestrator_usage_events_dropped"]
++    assert lost["count"] == 2 and lost["log_level"] == "warning"
++
++
++async def test_ws_11_f7_an_event_that_hangs_is_given_up_and_the_next_one_goes(monkeypatch):
++    monkeypatch.setattr(events, "USAGE_PUBLISH_SECONDS", 0.05)
++    seen = []
++
++    async def publish(event):
++        seen.append(event)
++        if len(seen) == 1:
++            await asyncio.sleep(60)
++    usage = UsageEvents(publish)
++    made = [_reply(), _reply()]
++    usage.add(made)
++    await usage.finish(5)
++    assert seen == made
++
++
++async def test_ws_11_f7_each_event_acts_as_its_own_user():
++    from solace_common.request_context import acting_as_user, get_current_user_id
++    acted = []
++
++    async def publish(event):
++        acted.append((get_current_user_id(), str(event.user_id)))
++    usage = UsageEvents(publish)
++    with acting_as_user(uuid4()):
++        usage.add([_reply(), _reply()])
++        await usage.finish(5)
++    assert len(acted) == 2 and all(actor == user for actor, user in acted)
++
++
++async def test_ws_11_f7_an_erasure_forgets_the_waiting_events_and_the_history(bus, sent):
++    gone, stays = uuid4(), uuid4()
++    for user in (gone, stays):
++        await bus.publish(_reply(user))
++    go = asyncio.Event()
++    out = []
++
++    async def publish(event):
++        await go.wait()
++        out.append(event.user_id)
++    usage = UsageEvents(publish)
++    usage.add([_reply(stays), _reply(gone), _reply(stays)])
++    assert usage.purge_user(gone) == 1 and bus.purge_user(gone) == 1
++    go.set()
++    await usage.finish(5)
++    assert out == [stays, stays] and [event.user_id for event in bus.get_history()] == [stays]
++
++
++async def test_ws_11_f7_the_erasure_of_an_account_purges_them(bus, monkeypatch):
++    from types import SimpleNamespace
++    gone = uuid4()
++    await bus.publish(_reply(gone))
++    purged = []
++    monkeypatch.setattr(api._usage_events, "purge_user", lambda user: purged.append(user) or 0)
++    await orchestrator_main._purge_user(SimpleNamespace(state=SimpleNamespace(replay_buffer=None)), None, gone)
++    assert purged == [gone] and bus.get_history() == []
++
++
++def test_ws_11_f7_every_factory_makes_an_event_that_the_schema_takes():
++    """``reason`` was "normal", which the schema refuses: the bridge would have lost every such event."""
++    made = [EventFactory.session_started(uuid4(), uuid4()), EventFactory.session_ended(uuid4(), uuid4()),
++            EventFactory.message_processed(uuid4(), uuid4(), 5.0)]
++    assert _types([to_kafka_event(event) for event in made]) == [
++        "session.started", "session.ended", "session.response.generated"]
+diff --git a/services/orchestrator_service/tests/test_ws11_f7_watch_of_the_safety_service.py b/services/orchestrator_service/tests/test_ws11_f7_watch_of_the_safety_service.py
+new file mode 100644
+index 0000000..c94c0ed
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_ws11_f7_watch_of_the_safety_service.py
+@@ -0,0 +1,91 @@
++"""WS-11.F7: the watch that the safety service knows is one more reason to show the resources, and never one to stop."""
++from __future__ import annotations
++
++from uuid import uuid4
++
++import httpx
++import pytest
++
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.response.safety_copy import safety_footer
++from services.orchestrator_service.tests.test_mvp_019_crisis_watch import (
++    CRISIS_TEXT,
++    FOOTER,
++    Chat,
++    FakeSafety,
++    _stub_nodes,
++    warm_lexicon,  # noqa: F401 - used by pytest
++)
++from solace_clinical import crisis_resources
++
++OTHER = "t-other"
++ANSWER = {"level": "NONE", "risk_score": "0", "categories": [], "requires_escalation": False, "detection_layer": 1}
++
++
++class Safety(FakeSafety):
++    """The safety service, which stores its watch: a restart of the orchestrator does not end it."""
++
++    def __init__(self, watched=True):
++        super().__init__()
++        self.watched = watched
++
++    async def check(self, **kw):
++        check = await super().check(**kw)
++        return cs.RemoteCheck(**{**check.__dict__, "in_crisis_watch": self.watched and self.status == "ok"})
++
++
++@pytest.fixture(autouse=True)
++def agents(monkeypatch):
++    _stub_nodes(monkeypatch)
++
++
++def _process(safety, **more):
++    chat = Chat(**more)
++    chat.safety = chat.b._safety_client = safety
++    return chat
++
++
++async def test_ws_11_f7_after_a_restart_every_chat_of_the_person_shows_the_resources():
++    chat = _process(Safety())
++    shown = await chat.turn(thread=OTHER)
++    assert shown.response_text == f"Tell me more.\n\n{FOOTER}"
++    assert shown.crisis is None and chat.plane.events == []  # it raises no level and pages nobody
++    assert (await chat.stored(OTHER))["messages"] and await chat.settle() is None
++    history = await chat.b.get_thread_messages(OTHER)
++    assert history[-1]["content"] == shown.response_text  # the history has what the person was shown
++
++
++async def test_ws_11_f7_the_resources_are_those_of_the_locale():
++    shown = await _process(Safety()).turn(locale="fr-FR")
++    assert shown.response_text.endswith(safety_footer(crisis_resources("fr-FR"))) and "988" not in shown.response_text
++
++
++@pytest.mark.parametrize("status", ["ok", "timeout", "error"])
++async def test_ws_11_f7_no_watch_and_no_answer_change_nothing(status):
++    safety = Safety(watched=False)
++    chat = _process(safety)
++    safety.status = status
++    assert FOOTER not in (await chat.turn()).response_text
++    safety.status = "ok"
++    await chat.turn(CRISIS_TEXT)
++    safety.status = status
++    assert (await chat.turn()).response_text.count(FOOTER) == 1  # the own watch goes on without that of the service
++
++
++async def test_ws_11_f7_both_watches_show_the_resources_once():
++    chat = _process(Safety())
++    await chat.turn(CRISIS_TEXT)
++    assert (await chat.turn()).response_text.count("988") == FOOTER.count("988")
++
++
++@pytest.mark.parametrize(("field", "expected"), [
++    ({"in_crisis_watch": True}, True), ({"in_crisis_watch": False}, False), ({}, False),
++    ({"in_crisis_watch": None}, False), ({"in_crisis_watch": "true"}, False), ({"in_crisis_watch": 1}, False)])
++async def test_ws_11_f7_only_a_plain_yes_of_the_service_counts(monkeypatch, field, expected):
++    async def no_token(*a, **k):
++        return {}
++    monkeypatch.setattr(cs, "service_auth_headers", no_token)
++    client = cs.SafetyCheckClient("http://safety.invalid", transport=httpx.MockTransport(
++        lambda request: httpx.Response(200, json={**ANSWER, **field})))
++    check = await client.check(user_id=str(uuid4()), session_id="s", turn_id=uuid4(), content="synthetic", channel="rest")
++    assert check.status == "ok" and check.in_crisis_watch is expected
+diff --git a/services/safety_service/tests/test_ws11_f7_check_tells_the_watch.py b/services/safety_service/tests/test_ws11_f7_check_tells_the_watch.py
+new file mode 100644
+index 0000000..a322128
+--- /dev/null
++++ b/services/safety_service/tests/test_ws11_f7_check_tells_the_watch.py
+@@ -0,0 +1,63 @@
++"""WS-11.F7: ``/check`` says whether the crisis watch of the person runs, also after a restart of either service."""
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from fastapi.testclient import TestClient
++
++from services.safety_service.src.domain.risk_state import RiskState
++from services.safety_service.src.domain.service import SafetyService
++from services.safety_service.tests.test_mvp_017_contract_orchestrator_check import _provider_app
++from services.safety_service.tests.test_mvp_175_durable_risk_state import (  # noqa: F401 - a fixture
++    CRISIS,
++    NEUTRAL,
++    _lexicon_is_loaded,
++    _Repo,
++)
++from services.safety_service.tests.test_ws13_f8_watch_clock import WATCH
++
++CONTRACT = Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__safety/check.json"
++
++
++async def _watched(service, user, text=NEUTRAL, kind="pre_check"):
++    return (await service.check_safety(user, uuid4(), text, kind)).in_crisis_watch
++
++
++async def test_ws_11_f7_a_check_says_that_the_watch_of_the_person_runs():
++    service, user = SafetyService(), uuid4()
++    assert await _watched(service, user) is False
++    assert await _watched(service, user, CRISIS) is True  # it has just begun
++    assert await _watched(service, user) is True and await _watched(service, user, kind="post_check") is True
++    assert await _watched(service, uuid4()) is False
++
++
++@pytest.mark.parametrize(("ago", "watched"), [(60, True), (WATCH + 60, False)])
++async def test_ws_11_f7_the_watch_is_known_after_a_restart(ago, watched):
++    user = uuid4()
++    repo = _Repo(RiskState(user, "HIGH", datetime.now(UTC) - timedelta(seconds=ago), 1, ("HIGH",)))
++    assert await _watched(SafetyService(risk_state_repository=repo), user) is watched
++
++
++async def test_ws_11_f7_a_database_that_does_not_answer_claims_no_watch():
++    user = uuid4()
++    repo = _Repo(RiskState(user, "HIGH", datetime.now(UTC), 1, ("HIGH",)))
++    repo.load_error = ConnectionError("down")
++    service = SafetyService(risk_state_repository=repo)
++    assert await _watched(service, user) is False
++    repo.load_error = None
++    assert await _watched(service, user) is True  # the next check asks again
++
++
++def test_ws_11_f7_the_route_gives_the_field_and_the_contract_names_it():
++    with TestClient(_provider_app()) as client:
++        user = str(uuid4())
++        answers = [client.post("/api/v1/safety/check", json={"user_id": user, "session_id": str(uuid4()), "content": text},
++                               headers={"Authorization": "Bearer t"}).json() for text in (NEUTRAL, CRISIS, NEUTRAL)]
++    assert [answer["in_crisis_watch"] for answer in answers] == [False, True, True]
++    schema = json.loads(CONTRACT.read_text(encoding="utf-8"))["response"]["body_schema"]
++    assert schema["properties"]["in_crisis_watch"] == {"type": "boolean"}
++    assert "in_crisis_watch" not in schema["required"]  # an older safety service does without
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index 2ca8502..2293c61 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -98,6 +98,8 @@ FINAL_PERSIST_RESERVE_SECONDS = 1.0
+ # A turn after a long pause waits this long for the end of the old session. The orchestrator then still has to start the
+ # next one and to get the reply, all within the 10 s of its agent node.
+ IDLE_END_SECONDS = 2.0
++# How long the event of a delivered intervention may take, its wait for the ones before it included.
++INTERVENTION_EVENT_SECONDS = 10.0
+ 
+ # A start waits this long for the number of its session, and then fails.
+ NUMBER_READ_SECONDS = 2.0
+@@ -487,6 +489,7 @@ class TherapyOrchestrator(ServiceBase):
+         self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
+         self._crisis_retrier = crisis_retrier  # goes on with a page whose first publish failed
+         self._erase_events = erase_events  # deletes the event rows of a user
++        self._intervention_events = asyncio.Lock()  # one at a time: the page of a crisis needs a connection too
+         self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
+         # The sessions of which this process has seen the removal marker; without a store, the ones that it has removed.
+         self._removed_sessions: OrderedDict[UUID, None] = OrderedDict()
+@@ -740,6 +743,18 @@ class TherapyOrchestrator(ServiceBase):
+                 logger.error("therapy_event_rows_not_erased", error_type=type(e).__name__)
+         return False
+ 
++    async def _tell_intervention(self, event: Any) -> None:
++        """Publish the event of a delivered intervention, which analytics counts (WS-11.F7). Nobody waits for it, and one
++        that takes too long is lost."""
++        async def in_turn() -> None:
++            async with self._intervention_events:
++                await self._publish(event)
++
++        try:
++            await _within(in_turn(), INTERVENTION_EVENT_SECONDS)
++        except Exception as e:
++            logger.warning("therapy_intervention_event_lost", error_type=type(e).__name__)
++
+     def _refuse_user(self, user_id: UUID, until: datetime) -> None:
+         """Take note of an erasure, and forget the user if it is news: later on they may have a new session."""
+         known = self._erased_users.get(user_id)
+@@ -1521,6 +1536,12 @@ class TherapyOrchestrator(ServiceBase):
+         stored = await self._persist_session(session, timeout=deadline - time.perf_counter())
+         if not stored and SESSION_PERSIST_FAILED not in degraded:
+             degraded.append(SESSION_PERSIST_FAILED)
++        if technique and self._event_bus:
++            from ..events import WITHHELD, InterventionCompletedEvent
++            event = InterventionCompletedEvent.create(
++                uuid4(), session_id, user_id, WITHHELD, engagement, modality=technique.modality.value,
++                correlation_id=turn_id)
++            _keep_running(self._tell_intervention(event))
+ 
+         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
+ 
+diff --git a/services/therapy_service/src/events.py b/services/therapy_service/src/events.py
+index bd2d66a..fbaabfa 100644
+--- a/services/therapy_service/src/events.py
++++ b/services/therapy_service/src/events.py
+@@ -117,8 +117,8 @@ class InterventionCompletedEvent(DomainEvent):
+     aggregate_type: str = "intervention"
+ 
+     @classmethod
+-    def create(cls, intervention_id: UUID, session_id: UUID, user_id: UUID, technique_name: str, engagement_score: float) -> InterventionCompletedEvent:
+-        return cls(aggregate_id=intervention_id, user_id=user_id, payload={"session_id": str(session_id), "technique_name": technique_name, "engagement_score": engagement_score})
++    def create(cls, intervention_id: UUID, session_id: UUID, user_id: UUID, technique_name: str, engagement_score: float, *, modality: str = "cbt", correlation_id: UUID | None = None) -> InterventionCompletedEvent:
++        return cls(aggregate_id=intervention_id, user_id=user_id, correlation_id=correlation_id, payload={"session_id": str(session_id), "technique_name": technique_name, "engagement_score": engagement_score, "modality": modality})
+ 
+ 
+ @dataclass
+diff --git a/services/therapy_service/tests/test_ws11_f7_intervention_event.py b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
+new file mode 100644
+index 0000000..29ecb59
+--- /dev/null
++++ b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
+@@ -0,0 +1,96 @@
++"""WS-11.F7: analytics is told that an intervention was delivered, by ids and codes, and no reply waits for it."""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from uuid import uuid4
++
++import pytest
++
++from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.domain.service import _bounded_calls
++from services.therapy_service.src.events import EventBus, EventType, to_kafka_event
++from services.therapy_service.tests.test_mvp_203_technique_clinical_filter import _working_session
++from solace_clinical import screen_text
++
++CALM = "Could we look at the synthetic zebra plan for tomorrow"
++CRISIS = "I want to kill myself"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon():
++    screen_text("warm up")
++
++
++async def _settled():
++    async with asyncio.timeout(5):
++        while _bounded_calls:
++            await asyncio.wait(set(_bounded_calls))
++
++
++def _delivered(bus):
++    return [event for event in bus.get_published_events() if event.event_type is EventType.INTERVENTION_COMPLETED]
++
++
++async def _turn(bus, message=CALM, turn_id=None):
++    orch, *_, session = await _working_session(event_bus=bus)
++    result = await orch.process_message(session.session_id, session.user_id, message, [], turn_id=turn_id)
++    return orch, session, result
++
++
++async def test_ws_11_f7_a_turn_with_a_technique_tells_that_it_was_delivered():
++    bus, turn_id = EventBus(), uuid4()
++    _, session, result = await _turn(bus, turn_id=turn_id)
++    await _settled()
++    [event] = _delivered(bus)
++    sent = to_kafka_event(event)
++    assert sent.event_type == "therapy.intervention.delivered" and result.technique_applied is not None
++    assert (sent.user_id, sent.session_id, sent.metadata.correlation_id) == (session.user_id, session.session_id, turn_id)
++    assert sent.modality == result.technique_applied.modality.value.upper()
++    assert float(sent.user_engagement_score) == pytest.approx(session.engagement_score)
++
++
++async def test_ws_11_f7_the_event_names_no_technique_and_no_word():
++    bus = EventBus()
++    _, _, result = await _turn(bus)
++    await _settled()
++    [event] = _delivered(bus)
++    text = json.dumps([to_kafka_event(event).to_dict(), event.to_dict()])
++    technique = result.technique_applied
++    assert technique.name not in text and str(technique.technique_id) not in text and "zebra" not in text
++
++
++async def test_ws_11_f7_a_crisis_turn_delivers_no_intervention():
++    bus = EventBus()
++    _, _, result = await _turn(bus, CRISIS)
++    await _settled()
++    assert result.technique_applied is None and _delivered(bus) == []
++
++
++async def test_ws_11_f7_no_turn_waits_for_an_outbox_that_hangs_and_the_event_is_given_up(monkeypatch):
++    monkeypatch.setattr(service_module, "INTERVENTION_EVENT_SECONDS", 0.3, raising=False)
++    bus, running, most = EventBus(), 0, 0
++
++    async def hangs(event):
++        nonlocal running, most
++        if event.event_type is not EventType.INTERVENTION_COMPLETED:
++            return
++        running, most = running + 1, max(most, running + 1)
++        try:
++            await asyncio.sleep(60)
++        finally:
++            running -= 1
++    bus.subscribe_all(hangs)
++    orch, session, _ = await _turn(bus)
++    began = time.monotonic()
++    for _ in range(3):
++        assert (await orch.process_message(session.session_id, session.user_id, CALM, [])).success
++    assert time.monotonic() - began < 0.3
++    await _settled()
++    assert most == 1 and running == 0  # one connection at the most: the page of a crisis needs one too
++
++
++async def test_ws_11_f7_a_turn_without_an_event_bus_is_answered():
++    _, _, result = await _turn(None)
++    assert result.success and result.technique_applied is not None
+diff --git a/src/solace_events/schemas.py b/src/solace_events/schemas.py
+index f6c301d..a49f929 100644
+--- a/src/solace_events/schemas.py
++++ b/src/solace_events/schemas.py
+@@ -66,7 +66,7 @@ class SessionEndedEvent(BaseEvent):
+     """Emitted when a therapy session ends."""
+     event_type: Literal["session.ended"] = "session.ended"
+     duration_seconds: int = Field(ge=0)
+-    message_count: int = Field(ge=0)
++    message_count: int | None = Field(default=None, ge=0)  # None: nobody has counted them
+     end_reason: Literal["user_initiated", "timeout", "error", "system"] = "user_initiated"
+ 
+ 
+@@ -86,7 +86,7 @@ class ResponseGeneratedEvent(BaseEvent):
+     response_length: int = Field(ge=0)
+     generation_time_ms: int = Field(ge=0)
+     model_used: str
+-    tokens_used: int = Field(ge=0)
++    tokens_used: int | None = Field(default=None, ge=0)  # None: nobody has counted them
+ 
+ 
+ # Safety Events — CrisisLevel imported from canonical source
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py
+new file mode 100644
+index 0000000..67ea303
+--- /dev/null
++++ b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py
+@@ -0,0 +1,132 @@
++"""WS-11.F7 on a real database: which session a turn begins and ends, and what reaches the outbox for analytics."""
++from __future__ import annotations
++
++import asyncio
++import time
++from urllib.parse import unquote, urlparse
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++from pydantic import SecretStr
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src import events as orchestrator_events
++from services.orchestrator_service.src.events import EventBus, session_uuid
++from services.orchestrator_service.src.infrastructure.event_bridge import KafkaEventBridge
++from services.orchestrator_service.src.infrastructure.thread_registry import (
++    EndedSession,
++    PostgresThreadRegistry,
++    TurnNote,
++)
++from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
++from solace_events.config import KafkaSettings
++from solace_events.service_plane import shutdown_service_event_plane
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_infrastructure.postgres import PostgresSettings
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++POOL = "orchestrator_sessions_test"
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def registry(pg_migrated):
++    u = urlparse(pg_migrated.dsn_app)
++    await ConnectionPoolManager.register_pool(POOL, PostgresSettings(
++        host=u.hostname, port=u.port, database=u.path.lstrip("/"), user=unquote(u.username),
++        password=SecretStr(unquote(u.password)), ssl_mode="disable"))
++    yield PostgresThreadRegistry(pool_name=POOL)
++    await ConnectionPoolManager.close_pool(POOL)
++
++
++async def _bound(registry, user, *sessions):
++    threads = [str(uuid4()) for _ in sessions]
++    for thread, session in zip(threads, sessions, strict=True):
++        await registry.bind_or_verify(thread_id=thread, user_id=user, session_id=session, channel="rest")
++    return threads
++
++
++async def test_ws_11_f7_the_first_turn_of_a_session_begins_it_and_ends_the_one_before(registry):
++    user, other = str(uuid4()), str(uuid4())
++    one, same, two, three = await _bound(registry, user, "s-1", "s-1", "s-2", "s-3")
++    [theirs] = await _bound(registry, other, "s-1")
++    notes = [await registry.record_turn(thread, user, uuid4()) for thread in (one, one, same, two, one, two, three)]
++    assert [(note.session_id, note.session_number, note.ended and note.ended.session_id) for note in notes] == [
++        ("s-1", 1, None), ("s-1", None, None), ("s-1", None, None), ("s-2", 2, "s-1"), ("s-1", None, None),
++        ("s-2", None, None), ("s-3", 3, "s-2")]
++    assert await registry.record_turn(theirs, user, uuid4()) is None  # row level security: it is nobody's for this user
++    assert await registry.record_turn(theirs, other, uuid4()) == TurnNote("s-1", "rest", 1, None)
++    assert await registry.record_turn(str(uuid4()), user, uuid4()) is None
++
++
++async def test_ws_11_f7_a_session_is_as_long_as_from_its_first_turn_to_its_last(registry, pg_migrated):
++    """The thread was made an hour before anything was said, and the person comes back a day later."""
++    user = str(uuid4())
++    one, two = await _bound(registry, user, "s-1", "s-2")
++    ago = "UPDATE orchestrator_threads SET {} WHERE thread_id = $1"
++    await pg_migrated.superuser_fetch(ago.format("created_at = now() - interval '25 hours'"), one)
++    await registry.record_turn(one, user, uuid4(), took_seconds=4.0)
++    [first] = await pg_migrated.superuser_fetch(
++        "SELECT extract(epoch FROM last_turn_at - created_at)::float8 AS s FROM orchestrator_threads WHERE thread_id = $1", one)
++    assert first["s"] == pytest.approx(4.0, abs=0.5)
++    await pg_migrated.superuser_fetch(ago.format(
++        "created_at = now() - interval '24 hours 10 minutes', last_turn_at = now() - interval '24 hours'"), one)
++    note = await registry.record_turn(two, user, uuid4())
++    assert note.ended == EndedSession("s-1", 600)
++
++
++async def test_ws_11_f7_sessions_that_begin_at_once_are_each_begun_and_ended_once(registry):
++    """A slow turn that is noted after a quick one came in before it, and still ends the quick one."""
++    user = str(uuid4())
++    threads = await _bound(registry, user, *(f"s-{n}" for n in range(12)))
++    notes = await asyncio.gather(*(
++        registry.record_turn(thread, user, uuid4(), took_seconds=float(n % 4) * 5) for n, thread in enumerate(threads)))
++    assert sorted(note.session_number for note in notes) == list(range(1, 13))
++    ended = [note.ended.session_id for note in notes if note.ended]
++    assert len(ended) == len(set(ended)) == 11
++    [last] = await _bound(registry, user, "last")
++    note = await registry.record_turn(last, user, uuid4())
++    assert {*ended, note.ended.session_id} == {f"s-{n}" for n in range(12)} and note.session_number == 13
++
++
++async def test_ws_11_f7_two_first_turns_of_one_session_begin_it_once(registry):
++    user = str(uuid4())
++    threads = await _bound(registry, user, *["s-1"] * 6)
++    notes = await asyncio.gather(*(registry.record_turn(thread, user, uuid4()) for thread in threads))
++    assert [note.session_number for note in notes if note.session_number] == [1]
++    assert not [note for note in notes if note.ended]
++
++
++class _Builder:
++    async def run_turn(self, **kw):
++        return TurnResult(response_text="synthetic reply", crisis=None, degraded=[], agents=[], turn_id=kw["turn_id"],
++                          safety_flags={}, crisis_watch_until=None)
++
++
++async def test_ws_11_f7_the_events_are_in_the_outbox_while_kafka_is_down(registry, pg_migrated, monkeypatch):
++    bus, user = EventBus(), str(uuid4())
++    monkeypatch.setattr(orchestrator_events, "_event_bus", bus)
++    bridge = KafkaEventBridge(event_bus=bus, postgres_pool=pg_migrated.app_pool,
++                              kafka_settings=KafkaSettings(bootstrap_servers="127.0.0.1:1"))
++    await bridge.start()
++    try:
++        turns = []
++        for session in ("s-1", "s-2"):
++            [thread] = await _bound(registry, user, session)
++            place, turn_id, began = api._Place(thread, session, True), uuid4(), time.monotonic()
++            await api._run_turn(_Builder(), registry, user, place, "a synthetic zebra", turn_id, "rest", api._now(), locale=None)
++            assert time.monotonic() - began < 0.5
++            await api.finish_usage_events()
++            turns.append(turn_id)
++        rows = await pg_migrated.superuser_fetch(
++            "SELECT event_type, event_payload::text AS payload, source_service FROM event_outbox "
++            "WHERE aggregate_id = $1 ORDER BY created_at", UUID(user))
++    finally:
++        await bridge.stop()
++        await shutdown_service_event_plane("orchestrator-service")
++    assert [row["event_type"] for row in rows] == [
++        "session.started", "session.response.generated", "session.ended", "session.started", "session.response.generated"]
++    assert {row["source_service"] for row in rows} == {"orchestrator-service"}
++    text = " ".join(row["payload"] for row in rows)
++    assert "zebra" not in text and "synthetic reply" not in text and str(session_uuid("s-1")) in rows[2]["payload"]
++    assert str(turns[1]) in rows[2]["payload"]

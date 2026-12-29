@@ -68,7 +68,7 @@ index 0000000..3cb8975
 +      - name: Run the unit suites
 +        run: python scripts/ci/run_suites.py --tier unit
 diff --git a/Caddyfile b/Caddyfile
-index 82fce96..1d65d19 100644
+index 82fce96..18a56a2 100644
 --- a/Caddyfile
 +++ b/Caddyfile
 @@ -45,8 +45,11 @@
@@ -103,7 +103,7 @@ index 82fce96..1d65d19 100644
  (security_headers) {
      header {
          # HSTS for 6 months with preload (browsers ignore it on the plain-HTTP dev sites)
-@@ -112,27 +128,51 @@
+@@ -112,27 +128,56 @@
          max_size 1MB
      }
  
@@ -118,7 +118,9 @@ index 82fce96..1d65d19 100644
 +    # The matcher ignores the case and cleans the path, but the path goes on as it was sent, and the service limits
 +    # only what is spelled exactly. So any other spelling ends here. A body of 30000 bytes or more never gets to the
 +    # service, which allows 8 KB: it could fill its memory, and the service answers a slightly larger one with CORS.
-+    # One of unknown length goes on, up to the 1 MB of the site: the limiter reads and drops it, or ends the connection.
++    # One of unknown length goes on, up to 128 KB. That is what the limiter reads and drops while it holds a refusal back
++    # (_MAX_HELD_BODY_BYTES in solace_security.rate_limit): with a lower limit here, the edge answers a flood of such bodies at
++    # once, and that took the crisis pager its time.
 +    # Only the headers that the service reads go on, because thousands of small ones cost the pager its time and memory. That
 +    # ends WebSockets here too: the limiter counts HTTP only, and without its Upgrade header the request is an ordinary one.
 +    @crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*
@@ -144,6 +146,9 @@ index 82fce96..1d65d19 100644
 +        respond @other_spelling 404
 +        @too_large header_regexp Content-Length ^([3-9]\d|\d{3,})\d{3}$
 +        respond @too_large 413
++        request_body {
++            max_size 128KiB
++        }
 +        import find_absent Authorization
 +        import find_absent Origin
 +        import find_absent Access-Control-Request-Method
@@ -209,10 +214,27 @@ index 8656863..b53c871 100644
    - {name: RATE_LIMIT_OVERRIDES_JSON, services: *app, profiles: [], format: json, group: edge, notes: "per-route limits; set only by docker-compose.test.yml (WS-05.21), because it can loosen the auth limits"}
  
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
-index ad16a87..227d9c5 100644
+index ad16a87..549a683 100644
 --- a/docker-compose.prod.yml
 +++ b/docker-compose.prod.yml
-@@ -359,6 +359,9 @@ services:
+@@ -166,6 +166,7 @@ services:
+       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:?CADDY_ADMIN_EMAIL must be set}
+       CADDY_API_SITE: api.${DOMAIN:?DOMAIN must be set}
+       CADDY_AUTH_SITE: auth.${DOMAIN:?DOMAIN must be set}
++      GOMEMLIMIT: 800MiB
+     networks:
+       - frontend
+       - backend
+@@ -176,7 +177,7 @@ services:
+       resources:
+         limits:
+           cpus: "0.5"
+-          memory: 256M
++          memory: 1G
+ 
+   # ---- App services: close host ports, add restart + log rotation ----
+   orchestrator-service:
+@@ -359,6 +360,9 @@ services:
        NOTIFICATION_FALLBACK_ONCALL_EMAIL: ${NOTIFICATION_FALLBACK_ONCALL_EMAIL:?NOTIFICATION_FALLBACK_ONCALL_EMAIL must be set}
        # always the API site (the link holds a one-time token); no env file can change it
        NOTIFICATION_ACK_BASE_URL: https://api.${DOMAIN:?DOMAIN must be set}
@@ -2788,7 +2810,7 @@ index 588ff32..19febd0 100644
  
  
 diff --git a/src/solace_infrastructure/runtime/http.py b/src/solace_infrastructure/runtime/http.py
-index 964b3b6..82f6324 100644
+index 964b3b6..29046c1 100644
 --- a/src/solace_infrastructure/runtime/http.py
 +++ b/src/solace_infrastructure/runtime/http.py
 @@ -20,12 +20,14 @@
@@ -2865,7 +2887,18 @@ index 964b3b6..82f6324 100644
  # Pydantic error types whose built-in message is built from the schema only, never from the
  # input, so it is safe to show. Every other type (including union_tag_invalid and
  # uuid_parsing, which quote the input, value_error/assertion_error, whose text a validator
-@@ -401,15 +418,61 @@ async def _receive_nothing() -> Message:
+@@ -372,7 +389,9 @@ class RequestContextMiddleware:
+             service=self.service_name, route=route, method=method, status=str(status)
+         ).inc()
+         HTTP_DURATION.labels(service=self.service_name, route=route).observe(seconds)
+-        write = _log.debug if route in QUIET_ROUTES else _log.info
++        # quiet: the limiter refused it in a flood and writes one line for many
++        quiet = route in QUIET_ROUTES or scope["state"].get("quiet")
++        write = _log.debug if quiet else _log.info
+         write(
+             "http_request",
+             service=self.service_name,
+@@ -401,15 +420,61 @@ async def _receive_nothing() -> Message:
      return {"type": "http.disconnect"}
  
  
@@ -2931,7 +2964,7 @@ index 964b3b6..82f6324 100644
  class RequestBodyLimitMiddleware:
      """Pure-ASGI request body cap (HTT-2): 413 ``REQUEST_TOO_LARGE`` over ``max_body_bytes``.
  
-@@ -425,42 +488,63 @@ class RequestBodyLimitMiddleware:
+@@ -425,42 +490,63 @@ class RequestBodyLimitMiddleware:
  
      So the app never receives more than ``max_body_bytes`` of body. Other scope types (WebSocket,
      lifespan) pass through unchanged.
@@ -3001,7 +3034,7 @@ index 964b3b6..82f6324 100644
              if message["type"] == "http.response.start":
                  app_started = True
              await send(message)
-@@ -470,9 +554,12 @@ class RequestBodyLimitMiddleware:
+@@ -470,9 +556,12 @@ class RequestBodyLimitMiddleware:
          except Exception:
              if not cut_off or app_started:
                  raise
@@ -3016,7 +3049,7 @@ index 964b3b6..82f6324 100644
  
  
  # --------------------------------------------------------------------------- error bodies
-@@ -705,15 +792,33 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
+@@ -705,15 +794,33 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
      return origins
  
  
@@ -3053,7 +3086,7 @@ index 964b3b6..82f6324 100644
          allow_origins=["*"] if wildcard else list(origins),
          allow_credentials=not wildcard,
          allow_methods=list(CORS_ALLOW_METHODS),
-@@ -732,6 +837,7 @@ __all__ = [
+@@ -732,6 +839,7 @@ __all__ = [
      "UNMATCHED_ROUTE",
      "RequestBodyLimitMiddleware",
      "RequestContextMiddleware",
@@ -3102,7 +3135,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..55f09ae 100644
+index 4eaa41b..bf6f3ef 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -20,6 +20,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -3134,7 +3167,7 @@ index 4eaa41b..55f09ae 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -95,6 +103,33 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+@@ -95,6 +103,32 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
      }
  )
  
@@ -3152,10 +3185,9 @@ index 4eaa41b..55f09ae 100644
 +# others late: refusing them would keep a clinician at the same address out.
 +PREFLIGHTS_PER_MINUTE = 60
 +# How long a 429 of those routes, or such a late answer, is held back. The crisis pager runs on the same event loop, and a
-+# flood that is answered at once sends the next request at once. The more are held, the longer: about HELD_ANSWERS_PER_SECOND
-+# of them go out, however many connections ask.
++# flood that is answered at once sends the next request at once. The more are held, the longer, up to the second figure.
 +CRISIS_ALERT_REFUSAL_SECONDS = 2.0
-+HELD_ANSWERS_PER_SECOND = 250
++CRISIS_ALERT_REFUSAL_SECONDS_AT_MOST = 6.0
 +# How much memory the requests that wait for that may take together: each one this much, and its headers. Without room for
 +# one more, the answer goes out at once.
 +MAX_HELD_ANSWERS = 3000
@@ -3168,7 +3200,7 @@ index 4eaa41b..55f09ae 100644
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
      {
-@@ -212,6 +247,114 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+@@ -212,6 +246,132 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
      return f"ip:{client_ip(request, trusted_proxy_hops)}"
  
  
@@ -3242,6 +3274,23 @@ index 4eaa41b..55f09ae 100644
 +            self._minutes[route, identifier] = minute[0], max(0, minute[1] - 1)
 +
 +
++class _RefusalLines:
++    """One log line a second for the refusals of the crisis-alert routes. The lines took nine tenths of the time of a refusal,
++    which in a flood is the time of the crisis pager."""
++
++    def __init__(self) -> None:
++        self._last, self._refusals = -math.inf, 0
++
++    def due(self) -> int:
++        """How many refusals the line stands for that is due now. 0: none is."""
++        self._refusals += 1
++        now = time.monotonic()
++        if now - self._last < 1.0:
++            return 0
++        self._last, refusals, self._refusals = now, self._refusals, 0
++        return refusals
++
++
 +class _HeldAnswers:
 +    """The answers that wait before they go out, so that a flood leaves the crisis pager its time."""
 +
@@ -3253,7 +3302,8 @@ index 4eaa41b..55f09ae 100644
 +        size = _HELD_REQUEST_BYTES + sum(_HELD_HEADER_BYTES + 2 * (len(name) + len(value)) for name, value in request.scope["headers"])
 +        if self._count >= MAX_HELD_ANSWERS or self._bytes + size > MAX_HELD_REFUSAL_BYTES or _declared_size(request) > _MAX_HELD_BODY_BYTES:
 +            return False
-+        seconds = CRISIS_ALERT_REFUSAL_SECONDS + self._count / HELD_ANSWERS_PER_SECOND
++        longer = CRISIS_ALERT_REFUSAL_SECONDS_AT_MOST - CRISIS_ALERT_REFUSAL_SECONDS
++        seconds = CRISIS_ALERT_REFUSAL_SECONDS + longer * self._count / MAX_HELD_ANSWERS
 +        self._count += 1
 +        self._bytes += size
 +        whole = False
@@ -3283,7 +3333,7 @@ index 4eaa41b..55f09ae 100644
  class RateLimitMiddleware(BaseHTTPMiddleware):
      """Enforce per-caller request limits and surface Retry-After on 429."""
  
-@@ -226,6 +369,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -226,6 +386,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          trusted_proxy_hops: int | None = None,
          route_resolver: Callable[[Request], str | None] | None = None,
          auth_route_predicate: Callable[[str], bool] | None = None,
@@ -3293,13 +3343,14 @@ index 4eaa41b..55f09ae 100644
      ) -> None:
          super().__init__(app)
          self._limiter = limiter
-@@ -239,18 +385,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -239,18 +402,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          self._route_resolver = route_resolver
          self._auth_route_predicate = auth_route_predicate
          self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
 +        self._only_paths = only_paths
 +        self._here = _CountedHere(limits_here)
 +        self._held = held or _HeldAnswers()
++        self._lines = _RefusalLines()
  
      def _default_principal(self, request: Request) -> str:
          return _default_principal(request, self._trusted_proxy_hops)
@@ -3318,7 +3369,7 @@ index 4eaa41b..55f09ae 100644
              return await call_next(request)
  
          try:
-@@ -263,13 +412,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -263,27 +430,40 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          # Prefer the async path so a Redis-backed limiter enforces shared, cross-instance
          # limits (atomic INCR); fall back to the sync in-memory path otherwise.
          try:
@@ -3342,11 +3393,30 @@ index 4eaa41b..55f09ae 100644
              return await self._backend_unavailable(exc, request, call_next)
  
          if not result.allowed:
-@@ -283,7 +436,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
-                 method=request.method,
-                 principal=kind if kind in ("user", "ip") else "other",
-             )
+             # Neither the key nor the path: one is a user or an address, the other can hold an id.
+             kind = identifier.partition(":")[0]
+-            logger.warning(
+-                "rate_limit_exceeded",
+-                service=self._service_name,
+-                policy=getattr(result, "policy_name", None),
+-                route=route_name,
+-                method=request.method,
+-                principal=kind if kind in ("user", "ip") else "other",
+-            )
 -            return await self._refuse(request, result.to_headers())
++            counted = {"refusals": self._lines.due()} if route_name in CRISIS_ALERT_LIMITS else {}
++            if counted.get("refusals") == 0:
++                request.state.quiet = True  # no access line either
++            else:
++                logger.warning(
++                    "rate_limit_exceeded",
++                    service=self._service_name,
++                    policy=getattr(result, "policy_name", None),
++                    route=route_name,
++                    method=request.method,
++                    principal=kind if kind in ("user", "ip") else "other",
++                    **counted,
++                )
 +            headers = result.to_headers()
 +            if route_name in CRISIS_ALERT_LIMITS and not await self._held.wait(request):
 +                # So that the server does not read the rest of the body, and a flood without room has to connect again.
@@ -3355,7 +3425,7 @@ index 4eaa41b..55f09ae 100644
  
          response = await call_next(request)
          for key, value in result.to_headers().items():
-@@ -295,7 +452,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -295,7 +475,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
          app = request.scope.get("app")
          registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
@@ -3364,7 +3434,7 @@ index 4eaa41b..55f09ae 100644
              hook, max_body_bytes, on_failure = registered
  
              async def read_body(limit: int = max_body_bytes) -> bytes | None:
-@@ -349,10 +506,32 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -349,10 +529,32 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
  
  
  _REFUSED_HOOK_STATE = "refused_message_hook"
@@ -3397,7 +3467,7 @@ index 4eaa41b..55f09ae 100644
  def set_refused_message_hook(
      app: FastAPI,
      hook: RefusedMessageHook,
-@@ -385,13 +564,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
+@@ -385,13 +587,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
          logger.error("rate_limit_refused_message_not_noted", error_type=type(exc).__name__)
  
  
@@ -3417,7 +3487,7 @@ index 4eaa41b..55f09ae 100644
      chunks: list[bytes] = []
      size = 0
      reason = "too_large" if declared_size > max_body_bytes else None
-@@ -414,7 +597,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+@@ -414,7 +620,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
      return None
  
  
@@ -3427,7 +3497,7 @@ index 4eaa41b..55f09ae 100644
      return path.rstrip("/") in _MESSAGE_PATHS
  
  
-@@ -428,7 +612,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+@@ -428,7 +635,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
      body: dict[str, Any] = {
          "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
      }
@@ -3436,7 +3506,7 @@ index 4eaa41b..55f09ae 100644
          served = crisis_resource_set(resolve_locale(locale))
          body["crisis_resources"] = list(served.resources)
          body["resources_version"] = served.version
-@@ -449,6 +633,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+@@ -449,6 +656,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
          return name, True
      if path == _CHAT_PATH:
          return _CHAT_ROUTE, False
@@ -3447,7 +3517,7 @@ index 4eaa41b..55f09ae 100644
      return None, path.startswith(_AUTH_PREFIX)
  
  
-@@ -469,15 +657,19 @@ def _limit_overrides() -> dict[str, int]:
+@@ -469,15 +680,19 @@ def _limit_overrides() -> dict[str, int]:
      if not isinstance(overrides, dict):
          raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
      for route, limit in overrides.items():
@@ -3469,7 +3539,7 @@ index 4eaa41b..55f09ae 100644
  
      A route that already has a policy keeps it and only its limit changes: a second policy on the
      same route would let the stricter of the two win, whatever the override says.
-@@ -495,20 +687,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -495,20 +710,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
  
      overrides = _limit_overrides()
      limiter = create_solace_rate_limiter(redis_client=redis_client)
@@ -3494,7 +3564,7 @@ index 4eaa41b..55f09ae 100644
              )
          )
      if overrides:
-@@ -563,14 +754,36 @@ class _LimiterRedis:
+@@ -563,14 +777,36 @@ class _LimiterRedis:
  
  
  def _ignores_bearer(path: str) -> bool:
@@ -3532,7 +3602,7 @@ index 4eaa41b..55f09ae 100644
  def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      """``user:<sub>`` for a signature-valid access token, else ``ip:<client address>``.
  
-@@ -583,22 +796,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+@@ -583,22 +819,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      def resolve(request: Request) -> str:
          if _ignores_bearer(request.url.path):
              return _default_principal(request, trusted_proxy_hops)
@@ -3573,7 +3643,7 @@ index 4eaa41b..55f09ae 100644
  def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
  
-@@ -607,7 +826,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+@@ -607,7 +849,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """
      if app.middleware_stack is not None:
          raise RuntimeError("install_rate_limiting must be called before the application starts")
@@ -3583,7 +3653,7 @@ index 4eaa41b..55f09ae 100644
      app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
  
  
-@@ -629,7 +849,7 @@ def install_rate_limiting(
+@@ -629,7 +872,7 @@ def install_rate_limiting(
          ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
      """
      environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
@@ -3592,7 +3662,7 @@ index 4eaa41b..55f09ae 100644
      if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
          return
  
-@@ -643,6 +863,11 @@ def install_rate_limiting(
+@@ -643,6 +886,11 @@ def install_rate_limiting(
          logger.warning("rate_limit_in_memory_store", service=spec.service_name)
  
      hops = _trusted_hops(os.environ, strict=strict)
@@ -3604,7 +3674,7 @@ index 4eaa41b..55f09ae 100644
      _insert_inside_cors(
          app,
          Middleware(
-@@ -653,6 +878,9 @@ def install_rate_limiting(
+@@ -653,6 +901,9 @@ def install_rate_limiting(
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
@@ -4285,10 +4355,10 @@ index 0000000..52b9859
 +        assert resolved.status_code == 200, f"resolve: HTTP {resolved.status_code}"
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
 new file mode 100644
-index 0000000..005757a
+index 0000000..5fcbb2e
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,351 @@
 +"""WS-13.F11: the browser app reaches the crisis alerts through the repository's Caddyfile in the pinned image.
 +
 +Behind it runs the app of notification-service as ``main`` builds it, on a port of this host, with its stores in memory.
@@ -4316,6 +4386,7 @@ index 0000000..005757a
 +import httpx
 +import pytest
 +import pytest_asyncio
++import structlog
 +import uvicorn
 +
 +import notification_repo_contract as contract
@@ -4323,6 +4394,7 @@ index 0000000..005757a
 +from solace_infrastructure.database.connection_manager import init_connection
 +from solace_infrastructure.runtime import create_service_app
 +from solace_infrastructure.runtime.bootstrap import ServiceRuntime
++from solace_infrastructure.runtime.logging import configure_service_logging
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +from solace_security.rate_limit import install_rate_limiting
@@ -4341,6 +4413,17 @@ index 0000000..005757a
 +            "BASIC_AUTH_HASH": "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"}
 +
 +
++def _strict_limits() -> list[str]:
++    """What the strict compose file gives the edge, as arguments of docker: a flood can fill or stall it before the service."""
++    caddy = re.search(r"^  caddy:\n(.*?)^  \S", (REPO / "docker-compose.prod.yml").read_text(encoding="utf-8"), re.M | re.S)[1]
++    cpus, memory = re.search(r'cpus: "([\d.]+)"\n +memory: (\d+[MG])\n', caddy).groups()
++    soft = re.search(r"GOMEMLIMIT: (\S+)", caddy)
++    return ["--cpus", cpus, "-m", memory, "--memory-swap", memory, *(["-e", f"GOMEMLIMIT={soft[1]}"] if soft else [])]
++
++
++STRICT_LIMITS = _strict_limits()
++
++
 +def _docker(*args: str, check: bool = True) -> None:
 +    # S603: a docker argv list (no shell) built from the test's own literals
 +    subprocess.run([shutil.which("docker") or "docker", *args], check=check, capture_output=True, timeout=120)  # noqa: S603
@@ -4352,6 +4435,8 @@ index 0000000..005757a
 +    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", APP_ORIGIN)
 +    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")  # as in strict: Caddy appends the address of the client
 +    monkeypatch.delenv("REDIS_URL", raising=False)
++    logged = structlog.get_config()
++    configure_service_logging(main.SPEC)  # as the runtime does it: a log line takes more time than all else of a refusal
 +    app = create_service_app(main.SPEC, lifespan=main.lifespan, title="t", routers=[(notification_router, ""), (crisis_router, "")])
 +    install_rate_limiting(app, main.SPEC, force=True)
 +    app.state.reached = reached = []  # (method, path) of every request that the edge let through to the service
@@ -4378,7 +4463,7 @@ index 0000000..005757a
 +        await asyncio.to_thread(
 +            _docker, "run", "-d", "--name", name, "--add-host", "host.docker.internal:host-gateway", "-p", f"127.0.0.1:{port}:8088",
 +            "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro", *(a for k, v in EDGE_ENV.items() for a in ("-e", f"{k}={v}")),
-+            CADDY_IMAGE)
++            *STRICT_LIMITS, CADDY_IMAGE)
 +        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30,
 +                                     headers={"Host": "api.localhost:8088"}) as client:
 +            deadline = time.monotonic() + 60
@@ -4395,6 +4480,7 @@ index 0000000..005757a
 +        await asyncio.to_thread(_docker, "rm", "-f", "-v", name, check=False)
 +        server.should_exit = True
 +        await serving
++        structlog.configure(**logged)
 +
 +
 +async def test_the_browser_app_handles_an_alert_through_the_edge(edge) -> None:
@@ -4570,6 +4656,7 @@ index 0000000..005757a
 +    "one-byte-of-unknown-length": (2000, ACKNOWLEDGE, {"Transfer-Encoding": "chunked"}, "1\r\nx\r\n0\r\n\r\n"),
 +    "link-with-one-byte-of-unknown-length": (2000, f"GET {ALERTS}/ack/x", {"Transfer-Encoding": "chunked"}, "1\r\nx\r\n0\r\n\r\n"),
 +    "33-kb-of-unknown-length": (2000, ACKNOWLEDGE, {"Transfer-Encoding": "chunked"}, f"8235\r\n{'x' * 33333}\r\n0\r\n\r\n"),
++    "140-kb": (2000, ACKNOWLEDGE, {"Transfer-Encoding": "chunked"}, f"222e0\r\n{'x' * 0x222e0}\r\n0\r\n\r\n"),
 +    "body-of-29-kb": (2000, ACKNOWLEDGE, {"Content-Length": "29000"}, "x" * 29000),
 +    "preflight": (3000, f"OPTIONS {ALERTS}/x/acknowledge", PREFLIGHT, ""),
 +}
