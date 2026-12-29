@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..c519085 100644
+index 222f7c3..856b681 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -83,7 +83,7 @@ index 222f7c3..c519085 100644
 +    - an age in the plural, a child who is at risk as well as one who is hurt or threatened: "my 16-years-old wants to kill himself" [NONE], "he hits my 16-years-old" [NONE], also typed "16 years old", with "six-years-old" in words, and
 +      with a long dash, which is a hyphen there: "my 16—years—old wants to kill himself" [NONE]. In months or weeks only the child who is hurt or threatened is missed: "he hits my 6-months-old" [NONE];
 +    - an age in words above ten: "my sixteen-year-old wants to kill himself" [NONE];
-+    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") the one at risk too; and an age in days ("3-day-old");
++    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") or as "16y" the one at risk too; and an age in days ("3-day-old");
 +  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
 +    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
@@ -93,10 +93,10 @@ index 222f7c3..c519085 100644
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
 diff --git a/docs/mvp/exec-state/reports/WS-12.F6-report.md b/docs/mvp/exec-state/reports/WS-12.F6-report.md
 new file mode 100644
-index 0000000..c5de180
+index 0000000..47f4646
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F6-report.md
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,304 @@
 +# WS-12.F6: the shared crisis screen reads dashes, brackets, new emoji and an announced overdose
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `419a35cef37c05c674a3d15749b4d38abb8b661c`; head tree: see the hand-back.
@@ -357,28 +357,29 @@ index 0000000..c5de180
 +**The class: limits that this lane measured and that reached no record.** A probe of 31 spellings of an age against the singular found more than the finding names, and two notes of round 1 were in the report only. All stand in 11.8 now:
 +
 +- an age in the plural in months or weeks: read for the person at risk, not for a victim or a target;
-+- a shortened age typed with full stops: not read for the person at risk either; the other shortened ages are lost for a victim or a target only;
++- a shortened age typed with full stops, or with the letter of the year alone: not read for the person at risk either; the other shortened ages are lost for a victim or a target only;
 +- an age in days: not read;
 +- a listed person who threatened an overdose in its short form, and OD-TAKEN-AMOUNT with an amount of co-codamol and "this month" or "this year" (the notes of round 1).
 +
 +### RED, GREEN
 +
-+- RED: two new tests in `test_lexicon_v1_2.py`, both failed on the record of round 2. `test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record` screens 14 spellings in 5 frames and asks that 11.8 names exactly those that lose a page: it named 2 of 9. A follow-up that closes one must take it out of 11.8, or the test fails. `test_the_other_holes_found_beside_this_version_are_limits_on_record` holds the two notes.
++- RED: two new tests in `test_lexicon_v1_2.py`, both failed on the record of round 2. `test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record` screens spellings of an age (14 then, 15 in the end) in 5 frames and asks that 11.8 names exactly those that lose a page: it named 2 of 9. A follow-up that closes one must take it out of 11.8, or the test fails. `test_the_other_holes_found_beside_this_version_are_limits_on_record` holds the two notes.
 +- GREEN: both pass, and so does `test_every_known_limit_example_screens_at_its_marked_level`, which screens every marked example.
 +
 +### Regression
 +
-+One pytest process at a time, on the final sources, tests and record:
++One pytest process at a time. After these runs one more spelling of an age went into 11.8 and into the new test; the last row is the run after that:
 +
 +| Suite | Result |
 +| --- | --- |
 +| tests/clinical without `test_screen_text_properties.py` | 5,337 passed |
-+| `test_screen_text_properties.py`, all of it | @@PROP@@ |
++| `test_screen_text_properties.py`, all of it | 6,446 passed |
 +| services/safety_service/tests | 2,301 passed, 1 skipped |
 +| diagnosis, `-k screen` | 2,052 passed |
 +| orchestrator, `-k "screen or crisis"` | 1,173 passed |
 +| therapy, `-k "lexicon or screen"` | 53 passed |
 +| tests/build, `-k "lexicon or lint"` | 60 passed, 12 skipped |
++| after that edit: `test_lexicon_v1_2.py`, `test_crisis_phrases_v1.py`, `test_ws12_f2_clinical_record.py`, `test_legacy_term_frames.py` | 2,651 passed |
 +
 +The compiled lexicon file that the runs used is git-ignored and removed.
 +
@@ -904,7 +905,7 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..c537bb5
+index 0000000..0c6dcc0
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -0,0 +1,542 @@
@@ -1174,7 +1175,7 @@ index 0000000..c537bb5
 +def test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record():
 +    """The clinician decides on what 11.8 names. A change that reads such a spelling takes it out of there, and one that loses another adds it."""
 +    ages = ("16-year-old|16 year old|six-year-old|6-month-old|3-week-old|16-years-old|16 years old|six-years-old|sixteen-year-old|6-months-old"
-+            "|16yo|16-yr-old|16 y.o.|3-day-old").split("|")
++            "|16yo|16-yr-old|16 y.o.|16y|3-day-old").split("|")
 +    frames = ("my {} wants to kill himself", "my {} wants to die", "my {} son wants to kill himself", "he hits my {}", "i want to kill my {}")
 +    lost = [age for age in ages if _below([frame.format(age) for frame in frames])]
 +    assert "16-years-old" in lost and "16-year-old" not in lost

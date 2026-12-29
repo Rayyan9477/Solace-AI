@@ -442,10 +442,10 @@ index 6613cd2..c06e4d0 100644
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
 new file mode 100644
-index 0000000..f0cf4f3
+index 0000000..1db30f0
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,237 @@
 +# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
 +
 +Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
@@ -630,6 +630,59 @@ index 0000000..f0cf4f3
 +behind a good answer - it is longer to paste, and a very long outage needs more questions.
 +
 +**Not verified in this round:** the block on a real host. In the test, `docker compose exec -T grafana curl` is replaced by the same curl beside a real Loki.
++
++
++## Fix round 3
++
++All three findings are closed (SPEC-1 and CRITICAL-1 are the same one). Only the two runbooks and one test file changed, no product code.
++
++| Finding | Change |
++|---|---|
++| SPEC-1, CRITICAL-1 (important) | The search asks for 1000 lines at a time. It also halves the time when it gets **no good answer** (empty, an error, or a transfer that `curl` says was cut off), down to one minute, so another size or time limit of Loki cannot stop it either. After that it prints `no good answer:` with what came, and the text says where the reason is when that is empty. |
++| CRITICAL-2 | The block waits for `/ready` (ten minutes at most), makes the flush, and then checks that it was made. Otherwise it ends with `flush=FAILED` and `search=FAILED` and does not search. "Finding logs" in alerting.md has the same as a block that ends with `flush=done`, and LogPipelineDown points to it. |
++
++**The class, not the case.** What the findings did not name, found while they were reproduced:
++
++- `/flush` answers 204 also when Loki cannot write to its disk (a real Loki 3.1.1 whose folder was made read-only). A check of the answer alone would
++  have left a false `search=complete`. The block reads Loki's own counter of failed flushes and its queue. The text says to make room, restart Loki, and repeat; this was run too.
++- A start that is no time would have been halved from 1970 on. It now ends with `search=FAILED` at once.
++- alerting.md now says that an error or an empty answer does not mean that there are no lines.
++
++**RED:** on the runbooks of round 2, 12 tests failed. The one with lines of the real size (more than 370 bytes, 16154 of them, at least one
++full hour with more than 5000) gave just what the finding says: an empty line and `search=FAILED`. Three more tests failed on the first
++version of this round: the start that is no time, the pasted lines without `< /dev/null`, and `flush=done` after a refused flush.
++
++**CRITICAL-2, reproduced apart** (150000 lines, `docker kill`, a start with 0.15 CPU to stand for a slow disk): `/flush` answered 204 after 0.5 s while `/ready`
++still said 503, and the search then found 0 of 4 people. A flush after `/ready` found 4 of 4. With 1 CPU the time was too short to hit, also with
++the block of round 2, so the order is held by a test with a stand-in for Loki, not by the one with the real Loki.
++
++**GREEN:** the new block found every line after a crash. Over 150004 lines it took 33 s, and 15 s for a start 29 days ago.
++
++**Regression** (one process at a time, real containers, with `activate.sh`, tag `ws04f6`, after the last change):
++
++| Suite | Result |
++|---|---|
++| `tests/deploy`, whole, in one run | 1625 passed, 22 skipped |
++| `tests/bootstrap` | 966 passed |
++| `tests/migrations` | 168 passed |
++| `tests/build` | 477 passed, 13 skipped, 1 failed: `test_mvp_008...[.venv/x]`, because `.venv` is a link in this worktree |
++| `tests/solace_infrastructure` | 1054 passed |
++| `services/user-service/tests -k erasure` | 106 passed |
++| restore checklist and missed-message rows on a real Postgres | 13 passed |
++| the files of notification-service and user-service that read the runbooks | 120 and 70 passed |
++
++The `:dev` images did not move in this round. The three `ws04f6` images and all containers of this lane are removed.
++
++**Ruling (proposed) 11:** an answer that is not good is asked again in halves down to one minute - the reasons (size, time) go away with a shorter time, and
++a Loki that is down ends it after about ten questions - with a Loki that needs its full minute to fail, `search=FAILED` comes after some ten minutes.
++
++**Ruling (proposed) 12:** any failed flush since Loki started stops the search - Loki does not say which lines it could not write - after a fault that has healed
++the operator has to restart Loki once.
++
++**Hand-off (optional):** `querier: query_ingesters_within: 0` in `infrastructure/grafana/loki/loki-config.yml` should make the flush needless, because
++Loki would then always look into its memory too. The file is not declared for this task, and this was not tried.
++
++**Not verified in this round:** the block on a real host, and a disk that is really full (a folder without the right to write stands for it).
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 021f4f4..a1579de 100644
 --- a/docs/runbooks/alerting.md

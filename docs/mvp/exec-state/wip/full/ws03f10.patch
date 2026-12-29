@@ -3528,10 +3528,10 @@ index 0000000..dd1c3cd
 +WantedBy=timers.target
 diff --git a/deploy/host/solace-host.sh b/deploy/host/solace-host.sh
 new file mode 100644
-index 0000000..ff0308c
+index 0000000..18a84ea
 --- /dev/null
 +++ b/deploy/host/solace-host.sh
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,507 @@
 +#!/bin/bash
 +# solace-host: what the owner does on the AWS host, as root (WS-05.F5; infrastructure/aws-staging/DEPLOY.md section 6).
 +#
@@ -3723,6 +3723,16 @@ index 0000000..ff0308c
 +do \"Stop the services in order\" of docs/runbooks/deploy.md, and read what they say. Then repeat this command"
 +}
 +
++refuse_what_a_gate_left() { # its containers come back after a reboot, when nobody holds its lock
++    local left
++    # what runs, and which of it a gate has made: the same words as CLEAN_UP of scripts/test/release_gate.py
++    left=$(docker ps --format '{{.ID}}|{{.Label "com.docker.compose.project"}}|{{.Image}}|{{.Names}}' | awk -F'|' '$2 != "solace" && $2 != "solace-drill" && ($2 ~ /^solace-/ || $3 ~ /^solace\/[^:]*:gate-/ || $4 ~ /^solace-e2e-/) {print $4}') ||
++        die "docker does not answer, so nobody knows whether an earlier release gate left something that runs"
++    [ -z "$left" ] || die "an earlier release gate left containers that still run, and they and the product do not fit into the memory together:
++$left
++Remove them (docs/runbooks/deploy.md, \"When a gate was cut off\", the last block), then repeat this command"
++}
++
 +NOW= # what runs, and what to do next, when first-start is broken off
 +broken_off() {
 +    trap '' INT TERM HUP QUIT
@@ -3744,6 +3754,7 @@ index 0000000..ff0308c
 +    [ -s "/run/secrets/$NAME/key-ids.json" ] && [ -s "/run/secrets/$NAME/server.key" ] || die "the secrets are not rendered: run unlock first"
 +    [ "$(setting ENVIRONMENT)" = "$NAME" ] || die "ENVIRONMENT in /etc/solace/$NAME.env is not $NAME"
 +    refuse_a_running_stack
++    refuse_what_a_gate_left
 +    target=$(setting BACKUP_TARGET_DIR)
 +    if [ "$target" = /mnt/solace-backup/postgres ]; then
 +        install -d -m 0700 /mnt/solace-backup/postgres || die "the directory of the backups cannot be made"
@@ -6871,10 +6882,10 @@ index 46996ad..94d6586 100644
  
  A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The same is true for an event that is in Kafka while notification-service is stopped or stands still. An unsent event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index a8f0e86..6ea0e29 100644
+index a8f0e86..e5360a8 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
-@@ -9,7 +9,9 @@ The start command in section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md) an
+@@ -9,13 +9,17 @@ The start command in section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md) an
  are for a stack that does not run. For one that runs, after a render too, first
  [stop the services in order](#stop-the-services-in-order): the command alone can lose a crisis.
  
@@ -6885,7 +6896,16 @@ index a8f0e86..6ea0e29 100644
  
  ```bash
  aws ssm start-session --target "$INSTANCE" --profile "$PROFILE" --region us-east-1
-@@ -28,11 +30,40 @@ a second, empty project next to the live one.
+ ```
+ 
+-Every `docker compose` command below runs as root in `/opt/solace`, with these two set:
++Every `docker compose` command below runs as root in `/opt/solace`, with these two set. **On a production host write `production.env` in place of
++`staging.env`**, here and in every block of this page: that host has no other settings file. When compose answers `couldn't find env file`, the
++name is the wrong one, and nothing was done.
+ 
+ ```bash
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+@@ -28,11 +32,42 @@ a second, empty project next to the live one.
  
  ## Bring-up
  
@@ -6901,7 +6921,8 @@ index a8f0e86..6ea0e29 100644
 +
 +### Prove that the watcher works
 +
-+Once on every AWS host, before real users come (DEPLOY.md, step 12). The three alarms must say `OK` and their mails must be on. On the host, as root:
++Once on every AWS host, before real users come (DEPLOY.md, step 12). The three alarms must say `OK` and their mails must be on. On the host, as root
++(**on a production host with `production.env` in place of `staging.env`**):
 +
 +```bash
 +cd /opt/solace
@@ -6912,7 +6933,8 @@ index a8f0e86..6ea0e29 100644
 +
 +**From now on no technical alert reaches anybody**; the crisis pages go their own way. Wait for the mail about `solace-staging-watch-alert-path`, which takes
 +about 15 to 25 minutes. One about `solace-staging-watch-mail-relay` can come with it, because the check of the mails asks Alertmanager too. Then start it
-+again, **also when no mail came** in 30 minutes, and also when you have to go in between:
++again, **also when no mail came** in 30 minutes, and also when you have to go in between
++(on a production host again with `production.env` in place of `staging.env`):
 +
 +```bash
 +cd /opt/solace
@@ -6927,7 +6949,7 @@ index a8f0e86..6ea0e29 100644
  
  ## Stop the services in order
  
-@@ -42,7 +73,8 @@ service finds in those seconds cannot be stored. The service holds it in memory
+@@ -42,7 +77,8 @@ service finds in those seconds cannot be stored. The service holds it in memory
  line goes with the container: nobody is paged, and nothing shows that a person was missed.
  
  From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
@@ -6937,7 +6959,7 @@ index a8f0e86..6ea0e29 100644
  
  1. Set the two exports from the top of this page, in the shell that you go on with: without them compose does not know autoheal, Loki
     and Alloy. The database, the broker and the log pipeline must work, because the services store and report what they still hold:
-@@ -53,19 +85,29 @@ first, and choose a quiet hour.
+@@ -53,19 +89,29 @@ first, and choose a quiet hour.
     ```
  
     Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
@@ -6971,7 +6993,7 @@ index a8f0e86..6ea0e29 100644
     docker compose stop notification-service
     docker compose stop user-service
     docker compose ps -a --format 'table {{.Service}}\t{{.Status}}'
-@@ -80,13 +122,21 @@ first, and choose a quiet hour.
+@@ -80,13 +126,21 @@ first, and choose a quiet hour.
       Start nothing. Repeat the last three commands of step 2, in the same shell, until the logs can be read. If they cannot, search
       for the same words in Loki ([Finding logs](alerting.md#finding-logs)), and tell the clinical lead that somebody may have been
       missed.
@@ -6994,7 +7016,7 @@ index a8f0e86..6ea0e29 100644
     - `diagnosis_unread_crises_lost` or `orchestrator_crisis_watches_lost`: the page went its own way, but a conversation forgets that
       its user was in a crisis. The line names nobody. Tell the clinical lead the service, the time and the `count`, and go on.
     - Any other line: no page is lost. Write it down and go on.
-@@ -110,7 +160,7 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -110,7 +164,7 @@ read by compose only. While the services are recreated nobody is paged, so tell
     cd /opt/solace
     docker compose images
     export SOLACE_IMAGE_TAG=<PRESENT_TAG>
@@ -7003,7 +7025,7 @@ index a8f0e86..6ea0e29 100644
     ```
  
  2. Ship the new code (DEPLOY.md section 5): the release before stays in `/opt/solace.old`. Render the secrets again if the
-@@ -135,12 +185,13 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -135,12 +189,13 @@ read by compose only. While the services are recreated nobody is paged, so tell
  
     ```bash
     cd /opt/solace
@@ -7019,7 +7041,7 @@ index a8f0e86..6ea0e29 100644
     this: `therapy-service` before `orchestrator-service`, or both together, and `memory-service` together with
     `orchestrator-service`. A therapy service of an older release does not take the orchestrator's reports of a risk (one
     warning, `therapy_risk_reports_unknown`), and an older orchestrator asks memory for no summary of the chat before.
-@@ -168,7 +219,9 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -168,7 +223,9 @@ read by compose only. While the services are recreated nobody is paged, so tell
     test ! -e /opt/solace.old && mv /opt/solace /opt/solace.old && mv /opt/solace.failed /opt/solace
     ```
  
@@ -7030,7 +7052,7 @@ index a8f0e86..6ea0e29 100644
  
  ## Rollback
  
-@@ -192,14 +245,25 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -192,14 +249,25 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     what was taken away since then: erased accounts, old passwords and second factors, the old on-call list. The older release must
     have the commands that correct this. When there is no `/opt/solace.old/scripts/restore_list.py`, do not go back to it: correct
     the new release instead, with a further migration ([Upgrade](#upgrade)).
@@ -7059,7 +7081,7 @@ index a8f0e86..6ea0e29 100644
       || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
     ```
  
-@@ -208,7 +272,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -208,7 +276,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     ```bash
     cd /opt/solace
     export SOLACE_IMAGE_TAG=<NEW_TAG>
@@ -7068,7 +7090,7 @@ index a8f0e86..6ea0e29 100644
     ```
  
  3. Stop, and put the release before back. Never remove the volumes: they hold the database.
-@@ -231,7 +295,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -231,7 +299,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     cd /opt/solace
     export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
     docker compose stop
@@ -7077,7 +7099,7 @@ index a8f0e86..6ea0e29 100644
     ```
  
     Without `--target-time` the restore goes on to the last change, also with `--backup-id`, and so applies the migration again.
-@@ -239,20 +303,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -239,20 +307,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     last: database passwords, old crisis events, revoked tokens, old passwords and second factors, the on-call list, erased
     accounts. It starts the older release in the order that this needs, Caddy last, so skip step 5. If the restore refuses, the same page
     explains its message.
@@ -7108,7 +7130,7 @@ index a8f0e86..6ea0e29 100644
  start only its database, ask it, and take the backup and the list of step 2 now, before step 4 or 5:
  
  ```bash
-@@ -261,13 +331,18 @@ export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
+@@ -261,13 +335,18 @@ export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
  docker compose up -d --wait postgres
  docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
  grep "^SCHEMA_HEAD" /opt/solace/src/solace_infrastructure/database/schema_check.py
@@ -7129,7 +7151,7 @@ index a8f0e86..6ea0e29 100644
  The same revision in both: go on with step 5. Two different revisions: go on with step 4. If Postgres does not
  start with the release before either, the release is not the cause: `docker compose logs postgres` names it. Never remove the
  volume.
-@@ -285,16 +360,57 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
+@@ -285,16 +364,62 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
  profile: every suite twice, both green with equal counts.
  
  **Prerequisite, an owner step:** the owner has attached `solace-staging-deployer-policy.json` to the existing IAM user
@@ -7166,12 +7188,17 @@ index a8f0e86..6ea0e29 100644
 +At its end the gate removes its stack, its images and its files from the host, also when it fails or its time is over. It cannot do that when the host started again
 +in the middle or somebody cancelled the command in the AWS console. And when the workstation slept or lost its network, the gate may still run, although
 +the window says `GATE FAILED`. While one runs, no other gate starts, and `first-start` does not start the product. The next gate removes what an
-+earlier one left. When an image cannot be removed, it goes on all the same; when a container cannot, it stops and names it. To look, on the host, as root
-+(`first-start` holds the same lock while it works):
++earlier one left. When an image cannot be removed, it goes on all the same; when a container cannot, it stops and names it.
++
++**Remove what is left before you start the product**, also when no gate runs any more: after a reboot the containers of the gate come back by themselves, and the
++host has no memory for them and the product. `first-start` stops and names them. To look, on the host, as root (`first-start` holds the same lock while it works):
 +
 +```bash
 +flock -n /run/solace-release-gate.lock true && echo "no gate runs" || echo "a gate still runs"
++docker ps --format '{{.ID}}|{{.Label "com.docker.compose.project"}}|{{.Image}}|{{.Names}}' | awk -F'|' '$2 != "solace" && $2 != "solace-drill" && ($2 ~ /^solace-/ || $3 ~ /^solace\/[^:]*:gate-/ || $4 ~ /^solace-e2e-/) {print $4}'
 +```
++
++Every line after the first is a container of a gate.
 +
 +A gate that still runs and that nobody waits for is ended with the next command. It then uploads what it has and cleans up by itself, which takes some
 +minutes. Look again with the first one:
@@ -7193,7 +7220,7 @@ index a8f0e86..6ea0e29 100644
 +rm -rf /opt/solace-release /tmp/????????????????????????????????????????.zip
 +```
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 0aa58de..e12265b 100644
+index 0aa58de..ab0e8d1 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -25,7 +25,10 @@ are not used; `docker-compose.prod.yml` lists them. An `ALERTMANAGER_SMTP_USERNA
@@ -7415,9 +7442,12 @@ index 0aa58de..e12265b 100644
  
  ### Rotate a secret
  
-@@ -413,11 +487,11 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+@@ -411,13 +485,13 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+   && new_value ENCRYPTION_MASTER_KEY
+ ```
  
- Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
+-Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
++Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env` (`production.env` on a production host), for the same start.
  
 -Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
 -with all of the stack's files (DEPLOY.md, sections 5 and 6). During a restore, do not run this line; go back to the
@@ -7516,7 +7546,7 @@ index c51b403..6d354bd 100644
  }
  
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index f8c1178..dab8467 100644
+index f8c1178..17335da 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
 @@ -5,18 +5,85 @@ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral
@@ -8241,7 +8271,7 @@ index f8c1178..dab8467 100644
  ```bash
  INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
    --profile "$PROFILE" --region us-east-1 \
-@@ -569,17 +643,23 @@ replacement of the host:
+@@ -569,20 +643,27 @@ replacement of the host:
  aws cloudwatch describe-alarms --alarm-name-prefix solace-staging- --profile "$PROFILE" --region us-east-1 \
    --query "MetricAlarms[].[AlarmName,StateValue]" --output text
  ```
@@ -8268,8 +8298,13 @@ index f8c1178..dab8467 100644
 +By hand, on the workstation, in the repository root. `TREE` is the id of the commit or of the checkpoint's tree. The tree must hold the encrypted file
  `deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
  the deploy key of `deploy/secrets/.sops.yaml`, to every custodian of `deploy/secrets/escrow-recipients.txt` and to nobody else; **while the owner has not filled that list, it fails and nothing can be
- shipped** ("Escrow" in the same runbook).
-@@ -621,6 +701,17 @@ another name would start an empty database. `/opt/solace.old` is the release bef
+-shipped** ("Escrow" in the same runbook).
++shipped** ("Escrow" in the same runbook). For a production host write `production` in place of `staging` in the line `FILE=` and after `--env`, and
++nowhere else: the stack is called `solace-staging` there too.
+ 
+ ```bash
+ TREE=<TREE_ID>
+@@ -621,6 +702,18 @@ another name would start an empty database. `/opt/solace.old` is the release bef
  
  ## 6. Bring up the stack
  
@@ -8282,12 +8317,13 @@ index f8c1178..dab8467 100644
 +bash /opt/solace/deploy/host/solace-host.sh check
 +```
 +
-+The sections below say what it does, and are the way by hand.
++The sections below say what it does, and are the way by hand. The script finds the name of the environment itself. In the blocks below, **on a production host
++write `production` in place of `staging`**, in every line.
 +
  ### 6.1 Settings
  
  `/etc/solace/staging.env` holds the settings that are no secret (`/etc/solace/production.env` on a production host).
-@@ -725,9 +816,11 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -725,9 +818,11 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
    ```
    Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
    `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
@@ -8302,7 +8338,7 @@ index f8c1178..dab8467 100644
  
  ### 6.5 Start
  
-@@ -735,25 +828,39 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -735,25 +830,39 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
  cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
@@ -8324,7 +8360,7 @@ index f8c1178..dab8467 100644
  database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
 -runs, so go on:
 +runs, so go on. A release gate must not run on the host either: `first-start` looks for one, and by hand you look yourself
-+([When a gate was cut off](../../docs/runbooks/deploy.md#when-a-gate-was-cut-off), the first block).
++([When a gate was cut off](../../docs/runbooks/deploy.md#when-a-gate-was-cut-off), the first block), and remove what an earlier one left.
  
  ```bash
  cd /opt/solace
@@ -8347,18 +8383,21 @@ index f8c1178..dab8467 100644
  
  **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
  their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
-@@ -790,7 +897,9 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
+@@ -790,8 +899,11 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
  
  ## 8. Teardown (when verification is done)
  
 -First stop everything, on the host. The backup agent ships its last files, and a volume that is still mounted cannot be detached.
+-Without the two exports compose does not know the backup agent and leaves it running, without an error:
 +First silence the watcher (section 3.1): the heartbeat ends with the stack. When people use the stack,
 +[stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order) and read what they said. Then stop everything, on the host. The backup agent ships its last
 +files, and a volume that is still mounted cannot be detached.
- Without the two exports compose does not know the backup agent and leaves it running, without an error:
++Without the two exports compose does not know the backup agent and leaves it running, without an error. On a production host write `production.env` in place of
++`staging.env`:
  ```bash
  cd /opt/solace
-@@ -802,17 +911,31 @@ docker compose logs --tail 10 pg-backup
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+@@ -802,17 +914,31 @@ docker compose logs --tail 10 pg-backup
  `pg-backup` must be listed as `Exited (0)`, and its last lines must end with `the spool is empty` and hold no `error:`. Otherwise the last
  changes are not in the bucket: find the cause, start `postgres` and `pg-backup` again (`docker compose up -d postgres pg-backup`) and repeat the stop.
  
@@ -8398,7 +8437,7 @@ index f8c1178..dab8467 100644
  Deleting the stack terminates the instance with its root disk (and the local copy of the backups on it), and removes the
  `solace-staging-role` / instance profile / security group, the address, the DNS records and the alarms. These stay:
  
-@@ -920,7 +1043,7 @@ BUCKET=solace-staging-unexpected
+@@ -920,7 +1046,7 @@ BUCKET=solace-staging-unexpected
  aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
  ```
  
@@ -8407,7 +8446,7 @@ index f8c1178..dab8467 100644
  ```bash
  aws ec2 describe-snapshots --owner-ids self --profile "$ADMIN" --region us-east-1 --output table \
    --query "Snapshots[].[SnapshotId,VolumeId,StartTime]"
-@@ -930,17 +1053,27 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
+@@ -930,17 +1056,27 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
    aws kms get-key-policy --key-id "$key" --policy-name default --profile "$ADMIN" --region us-east-1 --output text
  done
  aws cloudwatch describe-alarms --profile "$ADMIN" --region us-east-1 --output table \
@@ -35526,10 +35565,10 @@ index d7e28fc..3993498 100644
  @pytest.mark.integration
 diff --git a/tests/deploy/test_ws03_f10_gate_and_product.py b/tests/deploy/test_ws03_f10_gate_and_product.py
 new file mode 100644
-index 0000000..e1e1f73
+index 0000000..8b9df58
 --- /dev/null
 +++ b/tests/deploy/test_ws03_f10_gate_and_product.py
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,134 @@
 +"""WS-03.F10: the host has memory for one strict stack, so the release gate and the product keep each other out, in both directions.
 +
 +A gate can still run when the workstation has long said GATE FAILED. The gate asks for the product in tests/e2e/test_release_gate.py."""
@@ -35554,7 +35593,8 @@ index 0000000..e1e1f73
 +
 +def _held(path):
 +    """Somebody holds the lock of the gate, as every program that the gate has started does."""
-+    holder = subprocess.Popen(["flock", "-n", str(path), "sleep", "60"], start_new_session=True)  # noqa: S603, S607
++    # it waits for the lock: the look below holds it for a moment, and with -n the holder would then give up
++    holder = subprocess.Popen(["flock", str(path), "sleep", "60"], start_new_session=True)  # noqa: S603, S607
 +    end = time.monotonic() + 10
 +    while subprocess.run(["flock", "-n", str(path), "true"], check=False).returncode == 0:  # noqa: S603, S607
 +        assert time.monotonic() < end
@@ -35602,12 +35642,73 @@ index 0000000..e1e1f73
 +    start = guide.split("\n### 6.5 Start\n", 1)[1].split("\n### ", 1)[0]
 +    first = start.split("docker compose up -d", 1)[0]
 +    assert "deploy.md#when-a-gate-was-cut-off" in first
++
++
++# --- what a gate leaves behind when the host starts again in the middle --------------------------------------------
++
++#: id, compose project, image, name: as the listing of release_gate.CLEAN_UP asks for them
++OF_A_GATE = ("a1|solace-e2e-a|solace/safety-service:gate-0123456|solace-e2e-a-safety-service-1", "a2|solace-e2e-ap|apache/kafka:4|solace-e2e-ap-kafka-1",
++             "a3|solace-deploytest-7|postgres:16|solace-deploytest-7-postgres-1", "a4||solace/pg-backup:gate-0123456|quiet_name", "a5||redis:7|solace-e2e-redis")
++OF_THE_PRODUCT = ("b1|solace|solace/safety-service:r7|solace-safety-service-1", "b2|solace-drill|solace/pg-backup:solace-drill|solace-drill-postgres-1",
++                  "b3|solace|solace/user-service:gate-0123456|solace-user-service-1", "b4||solace/sops-tools|quiet_tools", "b5|other|redis:7|other-redis-1")
++LISTING = "^docker ps --format"
++
++
++def _part_about_a_cut_off_gate():
++    text = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
++    return text.split("\n### When a gate was cut off\n", 1)[1].split("\n## ", 1)[0]
++
++
++@pytest.mark.parametrize("left", OF_A_GATE, ids=lambda line: line.split("|")[3])
++def test_the_product_does_not_start_beside_what_a_gate_left(host, left):
++    """After a reboot nobody holds the lock, and the containers of the gate come back by themselves (restart: unless-stopped)."""
++    done = host.answer(LISTING, "\n".join([*OF_THE_PRODUCT, left]) + "\n").run("first-start")
++    assert done.returncode == 1 and "STOP: an earlier release gate left containers" in done.stderr and "When a gate was cut off" in done.stderr
++    assert left.split("|")[3] in done.stderr and not [line for line in OF_THE_PRODUCT if line.split("|")[3] in done.stderr]
++    assert not [call for call in host.calls("docker") if re.search(r"compose (?:up|build)|\brm\b", call)]
++
++
++def test_the_product_starts_beside_what_is_not_of_a_gate(host):
++    done = host.answer(LISTING, "\n".join(OF_THE_PRODUCT) + "\n").run("first-start")
++    assert done.returncode == 0, done.stderr
++    assert [call for call in host.calls("docker") if re.search(LISTING, call)]
++
++
++def test_nothing_starts_when_docker_does_not_say_what_a_gate_left(host):
++    done = host.answer(LISTING, code=1).run("first-start")
++    assert done.returncode == 1 and "docker does not answer" in done.stderr
++    assert not [call for call in host.calls("docker") if re.search(r"compose (?:up|build)", call)]
++
++
++def test_a_running_product_gets_its_heartbeat_also_beside_what_a_gate_left(host):
++    """Nothing is started then, and the users are on it: somebody outside has to watch it."""
++    host.answer(LISTING, OF_A_GATE[0] + "\n").answer("^docker compose ps -a -q ", "0123\n")
++    done = host.run("first-start")
++    assert done.returncode == 1 and "the stack runs" in done.stderr
++    assert [call for call in host.calls("systemctl") if "solace-heartbeat.timer" in call]
++
++
++def test_the_host_looks_for_what_the_gate_removes():
++    script = (REPO / "deploy/host/solace-host.sh").read_text(encoding="utf-8")
++    listing = re.search(r"docker ps --format (\'.*?\' \| awk -F\'\|\' \'.*?) \{print \$4\}\'", script)[1]
++    assert [line for line in release_gate.CLEAN_UP if listing in line]
++
++
++def test_the_page_shows_what_is_left_and_removes_it_before_the_product_starts(host):
++    part = _part_about_a_cut_off_gate()
++    look, = (b for b in re.findall(r"^```bash\n(.*?)^```$", part, re.M | re.S) if "{print $4}" in b)
++    env = host.answer(LISTING, "\n".join([*OF_THE_PRODUCT, *OF_A_GATE]) + "\n").env()
++    shown = subprocess.run(["bash"], input=look.replace("/run/", f"{host.root}/run/"), text=True, capture_output=True,  # noqa: S603, S607
++                           timeout=30, check=True, env=env).stdout.splitlines()
++    assert shown == ["no gate runs", *(line.split("|")[3] for line in OF_A_GATE)]
++    words = " ".join(part.split())
++    assert "Remove what is left before you start the product" in words and words.index("Remove what is left before") < words.index("pkill")
 diff --git a/tests/deploy/test_ws03_f10_one_text.py b/tests/deploy/test_ws03_f10_one_text.py
 new file mode 100644
-index 0000000..447b4c3
+index 0000000..28e295c
 --- /dev/null
 +++ b/tests/deploy/test_ws03_f10_one_text.py
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,326 @@
 +"""WS-03.F10: the documents, the owner's tool, the host script and the gate name the same commands, files, sections and order.
 +
 +A person who is no engineer copies what a page or a screen shows. So every command in the documents is parsed by the real tool, and
@@ -35893,6 +35994,30 @@ index 0000000..447b4c3
 +    assert missing == []
 +
 +
++#: the sentence that makes a block for staging one for production
++FOR_PRODUCTION = re.compile(r"`production(?:\.env)?` in place of `staging|use `production` everywhere")
++
++
++@pytest.mark.parametrize("name", [GUIDE, "docs/runbooks/deploy.md", "docs/runbooks/secrets.md"])
++def test_every_block_with_a_file_of_staging_can_be_typed_for_production(name):
++    """The host of the pilot has only /etc/solace/production.env. The words stand before the block, in its section or at the top of the page."""
++    top, *sections = re.split(r"\n(?=## )", _read(name))
++    seen, silent = 0, []
++    for part in (top, *sections):
++        for found in re.finditer(r"^ *```bash\n(.*?)^ *```$", part, re.M | re.S):
++            if re.search(r"/etc/solace/staging\.env|/run/secrets/staging|--env staging|\bstaging\.sops\.yaml|/keys/staging", found[1]):
++                seen += 1
++                if not FOR_PRODUCTION.search(_flat("" if part is top else top) + " " + _flat(part[:found.start()])):
++                    silent.append((part.splitlines()[0], found[1][:70]))
++    assert seen and silent == []
++
++
++def test_the_name_of_the_stack_stays_when_the_files_are_those_of_production():
++    """`solace-staging` is the stack of the pilot too, so nobody may change every `staging` of the block that ships."""
++    ship = _flat(_read(GUIDE).split("\n## 5. ", 1)[1].split("TREE=<TREE_ID>", 1)[0])
++    assert "the stack is called `solace-staging` there too" in ship
++
++
 +def test_the_proof_of_the_watcher_has_its_commands_and_the_way_back():
 +    guide = _read(GUIDE)
 +    part = _read("docs/runbooks/deploy.md").split("\n### Prove that the watcher works\n", 1)[1].split("\n## ", 1)[0]
@@ -35901,6 +36026,9 @@ index 0000000..447b4c3
 +    for block, action in ((stop, "docker compose stop alertmanager"), (start, "docker compose start alertmanager")):
 +        lines = block.splitlines()
 +        assert lines[0] == "cd /opt/solace" and lines[1:3] == exports and lines[3] == action
++    # each block has its own words, because a person comes back half an hour later for the second one
++    before, between = part.split(stop, 1)[0], part.split(stop, 1)[1].split(start, 1)[0]
++    assert all(FOR_PRODUCTION.search(_flat(text)) for text in (before, between))
 +    words = _flat(part)
 +    assert "also when no mail came" in words and "25 minutes" in words and "`status`" in words and "OK" in words.split("start alertmanager", 1)[1]
 +    _, order = _order()
@@ -43884,7 +44012,7 @@ index 0000000..2b1fd4b
 +        assert path.read_text(encoding="utf-8").isascii(), path.name
 diff --git a/tests/scripts/test_aws_walk.py b/tests/scripts/test_aws_walk.py
 new file mode 100644
-index 0000000..1b9c914
+index 0000000..8b8a6b3
 --- /dev/null
 +++ b/tests/scripts/test_aws_walk.py
 @@ -0,0 +1,440 @@
@@ -44303,7 +44431,7 @@ index 0000000..1b9c914
 +    stacks._say_after(app, stacks.STACKS["host"], replace=True, restarts=False, update=True)
 +    line, = (one for one in filled.text.splitlines() if "ship --rev" in one)
 +    assert f"ship --rev {last or 'COMMIT'} --apply" in line and ("rolled back" in line) and "failed" in line
-+    assert (f"the one before it was {before}" in line) == bool(before)
++    assert re.findall(r"the one before it was (\w+)", line) == ([before] if before else [])
 +    assert last or "git log" in line
 +
 +def test_a_new_host_is_sent_the_commit_that_the_old_one_had(filled):

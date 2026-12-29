@@ -4942,7 +4942,7 @@ index 222f7c3..f6ade5d 100644
  ### 11.11 How to change the lexicon
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..fa191bd 100644
+index b5e6572..eb9c562 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -128,6 +128,18 @@ the level of the plan is.
@@ -5091,7 +5091,7 @@ index b5e6572..fa191bd 100644
  - **A consent that was withdrawn after the restored time is granted again.** The runbook
    names the people, and no command records the withdrawal for them: they have to repeat
    it in the app. Until then a crisis page can show the contact details of somebody who had
-@@ -350,17 +426,49 @@ the logs.
+@@ -350,17 +426,50 @@ the logs.
  ### 4.2 Logs: Loki on the same host
  
  With `docker-compose.observability.yml`, Alloy sends the logs of the services
@@ -5136,10 +5136,11 @@ index b5e6572..fa191bd 100644
 +share the data volume. Most have a cap, and the caps fit the volume. Postgres
 +and its WAL have none, and neither have the Kafka topics of the crises, the
 +erasures and the audit (`solace.safety`, `solace.users`, `solace.audit`): a cap
-+deletes events that nobody has read. They keep 7 days, whatever the size;
-+nothing is written to `solace.audit`. A topic from before this release has no
-+cap either, only its 7 days. When the disk is full, no crisis is stored, Prometheus is blind although it runs, and Docker does not
-+start again by itself what ended. CloudWatch mails at 80, 90 and 95 percent,
++deletes events that nobody has read. The first two keep 7 days, whatever the
++size. `solace.audit` has no limit of age either, and nothing is written to it.
++Another topic from before this release has no cap, only its 7 days. When the
++disk is full, no crisis is stored, Prometheus is blind although it runs, and
++Docker does not start again by itself what ended. CloudWatch mails at 80, 90 and 95 percent,
 +and [After a full disk](runbooks/alerting.md#after-a-full-disk) has the way
 +back. More than 6 GB of log lines within one day pass the cap of Loki, which
 +keeps 24 hours at least.
@@ -5646,7 +5647,7 @@ index 479b1e2..9a7c521 100644
 -- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 +- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and the stack of the host (D-25, D-31); it needs no secret, so no age key either - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c279ea3..7493a5d 100644
+index c279ea3..91e724a 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
@@ -5676,10 +5677,10 @@ index c279ea3..7493a5d 100644
 +`docker compose ps` shows what Docker wrote down last. After a full disk that can be wrong for good: it says `Up (healthy)` for a database or a broker that has ended, and `docker compose up -d` then says `Running` and starts nothing. So ask for the state itself, before you trust the list, and before you stop a service that may hold a crisis in memory:
 +
 +```bash
-+for S in postgres redis zookeeper kafka loki; do echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $(docker compose ps -a -q "$S"))"; done
++for S in postgres redis zookeeper kafka loki; do ID=$(docker compose ps -a -q "$S") && [ -z "$ID" ] && echo "$S no container" || echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $ID)"; done
 +```
 +
-+Ask for any other service in the same way: put its name into the list. Each line must say `running`, and `healthy` if it has a health check. `exited healthy` means that it is dead: the second word is old. Was the disk full? Then go on with [After a full disk](#after-a-full-disk). Otherwise read its log, and start one that says `exited` with `docker compose restart <service>`, never with `up -d`. A line with no state means that Docker did not answer, not that the service is dead: ask again, and restart nothing before you know.
++Ask for any other service in the same way: put its name into the list. Each line must say `running`, and `healthy` if it has a health check. `exited healthy` means that it is dead: the second word is old. Was the disk full? Then go on with [After a full disk](#after-a-full-disk). Otherwise read its log, and start one that says `exited` with `docker compose restart <service>`, never with `up -d`. A line with no state means that Docker did not answer, not that the service is dead: ask again, and restart nothing before you know. `no container` means that Docker did answer: nobody has created that one, so it holds nothing. Step 2 of [After a full disk](#after-a-full-disk) creates it.
 +
  ### Is it still happening
  
@@ -6042,7 +6043,7 @@ index c279ea3..7493a5d 100644
  
  **Escalate** to the on-call clinical lead, and to the platform owner if more lines follow.
  
-@@ -652,32 +805,106 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -652,32 +805,111 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  **Escalate** to the platform owner at once: people in need cannot chat.
  
@@ -6090,7 +6091,7 @@ index c279ea3..7493a5d 100644
 -1. On the host: `df -h`. How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
 -2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees old images safely.
 +1. On the host: `df -h`. **More than 98% full, or a service that cannot write? Go to [After a full disk](#after-a-full-disk) at once.** How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
-+2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees images without a tag. Those of older releases have one: remove them as in the last step of [Upgrade](deploy.md#upgrade). Prometheus, Loki, the logs of the containers and the build cache have a cap, so what grows beside them is Postgres, its WAL or Kafka. Of Kafka look at the volume `kafka_data` too: its topics `solace.safety`, `solace.users` and `solace.audit` have no cap on their size, because a cap deletes events that nobody has read. The first two keep everything for 7 days, and nothing is written to the third. A topic from before this release has no cap either, only its 7 days. The largest ones, in MB: `docker compose exec kafka sh -c 'du -sm /var/lib/kafka/data/*-[0-9]* | sort -n | tail'`. One that grows fast has a sender in a loop: find it in the logs. If the disk fills meanwhile, make the volume larger.
++2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees images without a tag. Those of older releases have one: remove them as in the last step of [Upgrade](deploy.md#upgrade). Prometheus, Loki, the logs of the containers and the build cache have a cap, so what grows beside them is Postgres, its WAL or Kafka. Of Kafka look at the volume `kafka_data` too: its topics `solace.safety`, `solace.users` and `solace.audit` have no cap on their size, because a cap deletes events that nobody has read. The first two keep everything for 7 days. `solace.audit` has no limit of age either, and nothing is written to it. A topic from before this release has no cap either, only its 7 days. The largest ones, in MB: `docker compose exec kafka sh -c 'du -sm /var/lib/kafka/data/*-[0-9]* | sort -n | tail'`. One that grows fast has a sender in a loop: find it in the logs. If the disk fills meanwhile, make the volume larger.
  3. The volume `pg_wal_spool` grows after a crash of the backup agent, and while its target is full: all WAL waits there until it is shipped. See [WalArchiveStale](#walarchivestale).
  4. The disk of `BACKUP_TARGET_DIR`: old backups go by themselves after `BACKUP_RETENTION_DAYS`. Make the volume larger instead of deleting files by hand.
  
@@ -6103,25 +6104,30 @@ index c279ea3..7493a5d 100644
 +
 +**Tell the on-call clinical lead first:** while the disk is full no crisis is stored, and nobody is paged. **Do not stop, restart or redeploy safety-service, orchestrator-service, therapy-service or diagnosis-service:** what they could not store is in their memory only.
 +
-+A database or a broker that ended on the full disk does not come back when there is space again. Its restart needed the disk too, and Docker gave up. This makes room (the reserve is a file of 2 GB that is there to be deleted), stops autoheal, which could restart one of these four, and then starts what has certainly ended: first the stores, then the two services that page. It leaves alone what runs, and also a service of which Docker does not say that it has ended: that one may still hold a crisis:
++A database or a broker that ended on the full disk does not come back when there is space again. Its restart needed the disk too, and Docker gave up. This makes room (the reserve is a file of 2 GB that is there to be deleted), stops autoheal, which could restart one of these four, and then starts what has certainly ended: first the stores, then the two services that page. It waits only for the stores: a page that goes out before user-service is ready goes to the fallback mailbox, and the clinicians are tried again. It leaves alone what runs, and also a service of which Docker does not say that it has ended: that one may still hold a crisis:
 +
 +```bash
 +cd /opt/solace
 +rm -f /var/lib/docker/solace-reserve
 +df -h /var/lib/docker
 +docker compose stop autoheal
-+state() { docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $(docker compose ps -a -q "$1") || echo "no answer"; }
++state() {
++  ID=$(docker compose ps -a -q "$1") || { echo "no answer"; return; }
++  [ -n "$ID" ] || { echo "no container"; return; }
++  SAID=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $ID) && echo "$SAID" || echo "no answer"
++}
 +FIRST="postgres redis zookeeper kafka user-service notification-service loki alloy"
 +for S in $(printf '%s\n' $FIRST $(docker compose config --services) | awk '!seen[$0]++'); do
 +  STATE=$(state "$S")
 +  case "$S $STATE" in
++    *" no container") echo "$S has no container: create it as step 2 says"; continue ;;
 +    "migrate "* | *" running "*) continue ;;
 +    *" exited "* | *" dead "* | *" created "* | *" restarting "*) ;;
 +    *) echo "$S: Docker says '$STATE'. LEFT ALONE, it may still run"; continue ;;
 +  esac
 +  echo "$S does not run: starting it"
 +  docker compose restart "$S"
-+  case "$S" in postgres | redis | zookeeper | kafka | user-service) ;; *) continue ;; esac      # nobody waits for the others
++  case "$S" in postgres | redis | zookeeper | kafka) ;; *) continue ;; esac      # nobody waits for the others
 +  for TRY in $(seq 60); do
 +    case "$(state "$S")" in "running healthy" | "running ") break ;; esac
 +    sleep 5
@@ -6131,7 +6137,7 @@ index c279ea3..7493a5d 100644
 +```
 +
 +1. Is there no reserve, and `df` still shows no space? Remove the images of older releases ([Upgrade](deploy.md#upgrade), last step), or make the volume larger, and run the block again.
-+2. In the list at the end every service must say `running`, and `healthy` if it has a health check; `migrate` says `exited`. `running starting` needs a few minutes more: repeat the last line of the block. `no answer`, or `LEFT ALONE` above: Docker did not say whether the service runs. Do not restart it: wait a minute, and run the block again. `paused`: `docker compose unpause <service>` lets it go on with what it holds. For any other one: `docker compose logs --tail 50 <service>`, repair it, and run the block again. Do not use `docker compose up -d`: it believes that the dead one runs.
++2. In the list at the end every service must say `running`, and `healthy` if it has a health check; `migrate` says `exited`. `running starting` needs a few minutes more: repeat the last line of the block. `no answer`, or `LEFT ALONE` above: Docker did not say whether the service runs. Do not restart it: wait a minute, and run the block again. **`no container`:** Docker did answer, and there is nothing to wait for. That service was never created, for example because the disk became full during a start, and it holds nothing. Set `SOLACE_IMAGE_TAG` to the tag of the release (`docker compose images` shows it) and create this one alone: `docker compose up -d --no-deps --no-build <service>`. Are several missing? Take them in the order of `FIRST` in the block, and wait until Postgres and Kafka say `running healthy` before you create a service. `migrate` comes right after Postgres, also when it says `created`: `docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' $(docker compose ps -a -q migrate)` must say `exited 0` before you go on. Then run the block again. `paused`: `docker compose unpause <service>` lets it go on with what it holds. For any other one: `docker compose logs --tail 50 <service>`, repair it, and run the block again. Do not use `docker compose up -d` for one that has ended, only for `no container`: it believes that the dead one runs.
 +3. Did the block start one of the four services above? Then it had ended, and what it held is lost. For all four, whether they ran or not, do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures) for the time since the disk was full. Prometheus knows nothing of that time, so read the containers:
 +
 +   ```bash
@@ -6157,7 +6163,7 @@ index c279ea3..7493a5d 100644
  
  **Escalate** to the platform owner if it is not back within an hour.
  
-@@ -690,10 +917,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -690,10 +922,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  **First checks**
  
  1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown, and the backup may be fine. Work on that first.
@@ -6171,7 +6177,7 @@ index c279ea3..7493a5d 100644
  
  On the first start of a new environment the alert can fire until the first backup is finished.
  
-@@ -705,12 +932,26 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -705,12 +937,26 @@ On the first start of a new environment the alert can fire until the first backu
  
  **First checks**
  
@@ -6199,7 +6205,7 @@ index c279ea3..7493a5d 100644
  ## AuditWriteFailures
  
  **Meaning.** Within about the last hour, the service in the mail could not write at least one row of the audit trail. What the user did was carried out, so the trail (D-10) now has a gap that nothing fills later. Metric: `solace_audit_write_failures_total`. The service name `unconfigured` means that a service writes no rows at all, because its audit trail was not set up at the start.
-@@ -718,7 +959,7 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -718,7 +964,7 @@ On the first start of a new environment the alert can fire until the first backu
  **First checks**
  
  1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="AuditWriteFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
@@ -6208,7 +6214,7 @@ index c279ea3..7493a5d 100644
  3. The log of the service: `audit_write_failed` has the kind of event and of error. Note the times and the number of rows for the security owner.
  4. `unconfigured`: search all service logs for `audit_unconfigured`, and check the last deploy.
  
-@@ -740,7 +981,7 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -740,7 +986,7 @@ On the first start of a new environment the alert can fire until the first backu
     ```
  
     Exit code 0 and `"ok": true` mean that the rows that are there fit together. The last line on stderr has the reason and `tip_seq`.
@@ -6931,7 +6937,7 @@ index 46996ad..94d6586 100644
  
  A service stores its crisis event in its outbox and sends it to Kafka from there. While Kafka is down or the topic is missing, notification-service knows nothing about it: **no alert is open, nobody is paged, and the list of the open alerts is empty.** The same is true for an event that is in Kafka while notification-service is stopped or stands still. An unsent event waits in `event_outbox` first ([CrisisOutboxBacklog](alerting.md#crisisoutboxbacklog)). After about 10 failed tries, a few minutes, it is a dead letter of the group `outbox:<service>` ([DLQUnresolved](alerting.md#dlqunresolved)), and later goes back into the outbox by itself. So look at both lists, `dead-letters` above and this one:
 diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
-index a8f0e86..549bcf7 100644
+index a8f0e86..c3493df 100644
 --- a/docs/runbooks/deploy.md
 +++ b/docs/runbooks/deploy.md
 @@ -9,7 +9,9 @@ The start command in section 3 of [STAGING-BRINGUP.md](../STAGING-BRINGUP.md) an
@@ -6961,7 +6967,7 @@ index a8f0e86..549bcf7 100644
  
  ## Stop the services in order
  
-@@ -42,30 +47,42 @@ service finds in those seconds cannot be stored. The service holds it in memory
+@@ -42,30 +47,43 @@ service finds in those seconds cannot be stored. The service holds it in memory
  line goes with the container: nobody is paged, and nothing shows that a person was missed.
  
  From the first stop until every service is healthy again, nobody can write and nobody is paged. Tell the on-call clinical lead
@@ -6975,13 +6981,14 @@ index a8f0e86..549bcf7 100644
     ```bash
     cd /opt/solace
 -   docker compose ps postgres kafka loki alloy
-+   for S in postgres kafka loki alloy; do echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $(docker compose ps -a -q "$S"))"; done
++   for S in postgres kafka loki alloy; do ID=$(docker compose ps -a -q "$S") && [ -z "$ID" ] && echo "$S no container" || echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $ID)"; done
     ```
  
 -   Postgres and Kafka must be `healthy`, Loki and Alloy `Up`. With anything else go no further: repair that first
 -   ([alerting](alerting.md#crisiseventpublishfailures), step 5).
 +   Postgres and Kafka must be `running healthy`, Loki and Alloy `running`. Do not use `docker compose ps` for this: after a full disk it
-+   can call a dead database healthy ([alerting](alerting.md#does-it-really-run)). `exited healthy` is dead. With anything else go no further: repair that first
++   can call a dead database healthy ([alerting](alerting.md#does-it-really-run)). `exited healthy` is dead, and
++   `no container` was never created ([After a full disk](alerting.md#after-a-full-disk), step 2). With anything else go no further: repair that first
 +   ([alerting](alerting.md#crisiseventpublishfailures), step 5). **Unless the repair needs this stop** (a rollback, a restore, a
 +   corrected release, secret or setting): then leave out this step, do steps 2 and 3 all the same, and then
 +   [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures), because a service that cannot store or send holds
@@ -7011,7 +7018,7 @@ index a8f0e86..549bcf7 100644
     docker compose stop notification-service
     docker compose stop user-service
     docker compose ps -a --format 'table {{.Service}}\t{{.Status}}'
-@@ -80,13 +97,21 @@ first, and choose a quiet hour.
+@@ -80,13 +98,21 @@ first, and choose a quiet hour.
       Start nothing. Repeat the last three commands of step 2, in the same shell, until the logs can be read. If they cannot, search
       for the same words in Loki ([Finding logs](alerting.md#finding-logs)), and tell the clinical lead that somebody may have been
       missed.
@@ -7034,7 +7041,7 @@ index a8f0e86..549bcf7 100644
     - `diagnosis_unread_crises_lost` or `orchestrator_crisis_watches_lost`: the page went its own way, but a conversation forgets that
       its user was in a crisis. The line names nobody. Tell the clinical lead the service, the time and the `count`, and go on.
     - Any other line: no page is lost. Write it down and go on.
-@@ -110,7 +135,7 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -110,7 +136,7 @@ read by compose only. While the services are recreated nobody is paged, so tell
     cd /opt/solace
     docker compose images
     export SOLACE_IMAGE_TAG=<PRESENT_TAG>
@@ -7043,7 +7050,7 @@ index a8f0e86..549bcf7 100644
     ```
  
  2. Ship the new code (DEPLOY.md section 5): the release before stays in `/opt/solace.old`. Render the secrets again if the
-@@ -135,12 +160,13 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -135,12 +161,13 @@ read by compose only. While the services are recreated nobody is paged, so tell
  
     ```bash
     cd /opt/solace
@@ -7059,7 +7066,7 @@ index a8f0e86..549bcf7 100644
     this: `therapy-service` before `orchestrator-service`, or both together, and `memory-service` together with
     `orchestrator-service`. A therapy service of an older release does not take the orchestrator's reports of a risk (one
     warning, `therapy_risk_reports_unknown`), and an older orchestrator asks memory for no summary of the chat before.
-@@ -168,7 +194,24 @@ read by compose only. While the services are recreated nobody is paged, so tell
+@@ -168,7 +195,24 @@ read by compose only. While the services are recreated nobody is paged, so tell
     test ! -e /opt/solace.old && mv /opt/solace /opt/solace.old && mv /opt/solace.failed /opt/solace
     ```
  
@@ -7085,7 +7092,7 @@ index a8f0e86..549bcf7 100644
  
  ## Rollback
  
-@@ -192,14 +235,25 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -192,14 +236,25 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     what was taken away since then: erased accounts, old passwords and second factors, the old on-call list. The older release must
     have the commands that correct this. When there is no `/opt/solace.old/scripts/restore_list.py`, do not go back to it: correct
     the new release instead, with a further migration ([Upgrade](#upgrade)).
@@ -7114,7 +7121,7 @@ index a8f0e86..549bcf7 100644
       || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
     ```
  
-@@ -208,7 +262,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -208,7 +263,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     ```bash
     cd /opt/solace
     export SOLACE_IMAGE_TAG=<NEW_TAG>
@@ -7123,7 +7130,7 @@ index a8f0e86..549bcf7 100644
     ```
  
  3. Stop, and put the release before back. Never remove the volumes: they hold the database.
-@@ -231,7 +285,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -231,7 +286,7 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     cd /opt/solace
     export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
     docker compose stop
@@ -7132,7 +7139,7 @@ index a8f0e86..549bcf7 100644
     ```
  
     Without `--target-time` the restore goes on to the last change, also with `--backup-id`, and so applies the migration again.
-@@ -239,20 +293,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -239,20 +294,26 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
     last: database passwords, old crisis events, revoked tokens, old passwords and second factors, the on-call list, erased
     accounts. It starts the older release in the order that this needs, Caddy last, so skip step 5. If the restore refuses, the same page
     explains its message.
@@ -7163,7 +7170,7 @@ index a8f0e86..549bcf7 100644
  start only its database, ask it, and take the backup and the list of step 2 now, before step 4 or 5:
  
  ```bash
-@@ -261,13 +321,18 @@ export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
+@@ -261,13 +322,18 @@ export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>
  docker compose up -d --wait postgres
  docker compose exec -T postgres psql -U postgres -d solace -tAc "SELECT version_num FROM alembic_version"
  grep "^SCHEMA_HEAD" /opt/solace/src/solace_infrastructure/database/schema_check.py
@@ -7184,7 +7191,7 @@ index a8f0e86..549bcf7 100644
  The same revision in both: go on with step 5. Two different revisions: go on with step 4. If Postgres does not
  start with the release before either, the release is not the cause: `docker compose logs postgres` names it. Never remove the
  volume.
-@@ -285,9 +350,9 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
+@@ -285,9 +351,9 @@ The release gate runs on the AWS staging host from `solace-staging.yaml`, reache
  profile: every suite twice, both green with equal counts.
  
  **Prerequisite, an owner step:** the owner has attached `solace-staging-deployer-policy.json` to the existing IAM user
@@ -35291,10 +35298,10 @@ index d7e28fc..3993498 100644
  @pytest.mark.integration
 diff --git a/tests/deploy/test_ws03_f11_full_disk.py b/tests/deploy/test_ws03_f11_full_disk.py
 new file mode 100644
-index 0000000..e1a0b1e
+index 0000000..abdc5ca
 --- /dev/null
 +++ b/tests/deploy/test_ws03_f11_full_disk.py
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,542 @@
 +"""WS-03.F11: a full data volume on the one host. Prevent it (every store beside Postgres has a cap, and the caps fit), keep
 +room to act (a reserve file), tell somebody (alarms that do not live on that disk), and find the way back (one block of the
 +runbook, run here on a small volume that is filled on purpose)."""
@@ -35358,7 +35365,7 @@ index 0000000..e1a0b1e
 +
 +def _kafka(_strict):
 +    capped = [c for c in TOPIC_CONFIGS.values() if c.retention_bytes is not None]
-+    # those of the crises, the erasures and the empty audit topic keep all of their seven days: small events, few of them
++    # those of the crises and the erasures keep all of their seven days: small events, few of them. Nothing writes to the audit topic
 +    return sum(c.partitions * (c.retention_bytes + c.segment_bytes) for c in capped) + GB
 +
 +
@@ -35441,6 +35448,9 @@ index 0000000..e1a0b1e
 +        assert (f"`{config.name}`" in text) == (config.retention_bytes is None), topic
 +    text = " ".join(text.split())
 +    assert "from before this release" in text and "7 days" in text and "Every store beside Postgres has a cap" not in text
++    # and which of them never expires: somebody who sizes the disk must not count on its age
++    for config in TOPIC_CONFIGS.values():
++        assert bool(re.search(rf"`{re.escape(config.name)}` has no limit of age either, and nothing is written to it", text)) == (config.retention_ms < 0)
 +
 +
 +def test_the_runbook_looks_at_kafka_too_and_deletes_nothing_from_it():
@@ -35527,6 +35537,8 @@ index 0000000..e1a0b1e
 +    assert "docker inspect" in _blocks(asks)[0] and "`up -d`" in asks and "Up (healthy)" in asks
 +    # one that has ended says `exited`; without an answer nobody knows, so nothing is restarted on that
 +    assert "no state" in asks and "`exited`" in asks
++    # what was never created is neither: there Docker did answer, and asking again helps nobody
++    assert "`no container`" in asks and "(#after-a-full-disk)" in asks
 +    # of any service: also the one that pages can be dead and listed as healthy
 +    lines = [line for line in ALERTING.replace(asks, "").splitlines() if re.search(r"docker compose ps(?! -a -q)", line)]
 +    assert len(lines) >= 10 and [line[:90] for line in lines if "(#does-it-really-run)" not in line and line != "docker compose ps alertmanager"] == []
@@ -35537,6 +35549,27 @@ index 0000000..e1a0b1e
 +                          "BackupStale": 1, "solace-staging-watch-alert-path": 1}.items():
 +        assert _section(ALERTING, f"## {alert}").count("(#does-it-really-run)") == checks, alert
 +    assert "(alerting.md#does-it-really-run)" in (REPO / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
++
++
++NOT_ALL_THERE = r"""cd() { :; }
++docker() { case "$*" in
++    "compose ps -a -q postgres") ;;
++    "compose ps -a -q kafka") echo "Cannot connect to the Docker daemon" >&2; return 1 ;;
++    "compose ps -a -q "*) echo "id-${!#}" ;;
++    "inspect "*id-loki) echo; echo "Error: No such object" >&2; return 1 ;;
++    "inspect "*id-*) echo "running " ;;
++    *) echo "docker inspect requires at least 1 argument" >&2; return 1 ;;
++esac; }
++"""
++
++
++@pytest.mark.parametrize("text", [_section(ALERTING, "### Does it really run"), _section(DEPLOY_RUNBOOK, "## Stop the services in order")],
++                         ids=["alerting", "deploy"])
++def test_the_check_tells_a_service_without_a_container_from_a_docker_without_an_answer(text):
++    out = subprocess.run(["bash", "-c", NOT_ALL_THERE + _blocks(text)[0]], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
++    lines = [line.strip() for line in out.stdout.splitlines()]
++    assert "postgres no container" in lines and {"kafka", "loki"} <= set(lines), lines
++    assert "`no container`" in text
 +
 +
 +GATE = "docker inspect"
@@ -35666,6 +35699,27 @@ index 0000000..e1a0b1e
 +    assert set(APP_SERVICES) <= {line.split()[0] for line in shown.splitlines() if line.strip()}      # the list at the end
 +
 +
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_way_back_and_the_real_docker_agree_on_what_is_missing(small):
++    """One service without a container, and one container that Docker does not find: the stand-in below says the same."""
++    small.bash("docker compose rm -sf notification-service")
++    before = small.states()
++    lost = """docker() { case "$*" in "compose ps -a -q safety-service") echo ws03f11-no-such-container ;; *) command docker "$@" ;; esac; }
++cd() { :; }
++rm() { :; }
++"""
++    shown = small.bash(lost + _way_back().replace("df -h /var/lib/docker", ":")).splitlines()
++    assert "notification-service no container" in shown and "safety-service no answer" in shown, shown
++    assert "safety-service: Docker says 'no answer'. LEFT ALONE, it may still run" in shown, shown
++    # and the command of the runbook creates that one, and touches no other
++    small.bash(CREATE.replace("<service>", "notification-service"))
++    after = small.states()
++    assert after.pop("notification-service")[0] == "running"
++    del before["autoheal"], after["autoheal"]
++    assert after == before
++
++
 +FAKE_DOCKER = r"""cd() { :; }
 +rm() { :; }
 +df() { :; }
@@ -35676,8 +35730,9 @@ index 0000000..e1a0b1e
 +}
 +docker() { case "$*" in
 +    "compose config --services") printf '%s\n' $ALL ;;
-+    "compose ps -a -q "*) [ "$(next "$DIR/${!#}.id")" = there ] && echo "id-${!#}" ;;
-+    "inspect --format "*" id-"*) SAID=$(next "$DIR/${!##id-}.state"); [ "$SAID" != error ] && echo "$SAID" ;;
++    "compose ps -a -q "*) case "$(next "$DIR/${!#}.id")" in there) echo "id-${!#}" ;; never) ;; *) return 1 ;; esac ;;
++    "inspect --format "*" id-"*) SAID=$(next "$DIR/${!##id-}.state")      # the real one prints an empty line before it fails
++        if [ "$SAID" = error ]; then echo; return 1; fi; echo "$SAID" ;;
 +    "inspect "*) echo '"docker inspect" requires at least 1 argument' >&2; return 1 ;;
 +    "compose restart "*) echo "restarted ${!#}"; [ ! -f "$DIR/${!#}.after" ] || command mv "$DIR/${!#}.after" "$DIR/${!#}.state" ;;
 +    "compose stop autoheal") ;;
@@ -35687,8 +35742,10 @@ index 0000000..e1a0b1e
 +
 +
 +def _walk(tmp_path, states, *, after=None, ids=None):
-+    """What the block says when Docker answers ``states`` (one after the other, the last one for ever; ``error``: no answer)."""
-+    for kind, answers in (("state", states), ("after", after or {}), ("id", dict.fromkeys(states, ["there"]) | (ids or {}))):
++    """What the block says when Docker answers ``states`` (one after the other, the last one for ever; ``error``: no answer).
++
++    ``ids``: what it says to the question for the container: ``there``, ``never`` (it has none) or ``error``."""
++    for kind, answers in (("state", states), ("after", after or {}), ("id", {name: ["there"] for name in states} | (ids or {}))):
 +        for name, lines in answers.items():
 +            (tmp_path / f"{name}.{kind}").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
 +    out = subprocess.run(["bash", "-c", FAKE_DOCKER + _way_back()], capture_output=True, text=True, timeout=120, check=False,  # noqa: S603, S607
@@ -35724,13 +35781,36 @@ index 0000000..e1a0b1e
 +    lines = _walk(tmp_path, _stack(safety_service=answer, postgres=DOWN), after={"postgres": UP})
 +    assert _restarted(lines) == ["postgres"], lines
 +    said, = (line for line in lines if line.startswith("safety-service:"))
-+    assert "LEFT ALONE" in said
++    assert "LEFT ALONE" in said and (answer != ["error"] or "'no answer'" in said)
 +    assert {"error": "safety-service no answer"}.get(answer[0], f"safety-service {answer[0]}") in lines[lines.index(said) + 1:]
 +
 +
-+def test_the_way_back_restarts_nothing_when_docker_does_not_find_the_container(tmp_path):
-+    lines = _walk(tmp_path, _stack(safety_service=UP), ids={"safety-service": ["gone"]})
++def test_the_way_back_restarts_nothing_when_docker_does_not_say_which_container(tmp_path):
++    lines = _walk(tmp_path, _stack(safety_service=UP), ids={"safety-service": ["error"]})
 +    assert _restarted(lines) == [] and "safety-service no answer" in lines, lines
++    said, = (line for line in lines if line.startswith("safety-service:"))
++    assert "'no answer'" in said and "LEFT ALONE" in said
++
++
++@pytest.mark.parametrize("missing", ["postgres", "notification-service", "safety-service", "migrate"])
++def test_the_way_back_names_what_was_never_created(tmp_path, missing):
++    """It holds nothing and will not come by waiting: to run the block again and again helps nobody."""
++    lines = _walk(tmp_path, _stack(analytics_service=DOWN), ids={missing: ["never"]}, after={"analytics-service": UP})
++    assert _restarted(lines) == ["analytics-service"] and f"{missing} no container" in lines, lines
++    said, = (line for line in lines if line.startswith(f"{missing} has no container"))
++    assert "LEFT ALONE" not in said and "may still run" not in " ".join(lines) and "step 2" in said
++
++
++CREATE = "docker compose up -d --no-deps --no-build <service>"
++
++
++def test_the_runbook_says_how_to_create_what_is_missing():
++    second, = (line for line in _section(ALERTING, "### After a full disk").splitlines() if line.startswith("2. "))
++    missing, = re.findall(r"\*\*`no container`.*?(?= `paused`)", second)
++    assert CREATE in missing and "`SOLACE_IMAGE_TAG`" in missing and "`docker compose images`" in missing
++    assert missing.index("Postgres") < missing.index("`migrate`") < missing.index("run the block again")
++    # only for such a one: of one that has ended it still believes that it runs
++    assert "no container`" in second.split("Do not use `docker compose up -d`", 1)[1]
 +
 +
 +@pytest.mark.parametrize("answer", ["exited healthy", "exited ", "dead ", "created ", "restarting unhealthy"])
@@ -35754,9 +35834,10 @@ index 0000000..e1a0b1e
 +    assert sorted(_restarted(lines)) == sorted(set(_stack()) - {"migrate"})
 +
 +
-+@pytest.mark.parametrize("broken", ["loki", "alloy", "notification-service", "analytics-service"])
++@pytest.mark.parametrize("broken", ["user-service", "loki", "alloy", "notification-service", "analytics-service"])
 +def test_what_nobody_needs_to_start_holds_up_nobody(tmp_path, broken):
-+    """A Loki with a damaged file must not hold back the page for five minutes, nor a service that people write to."""
++    """A Loki with a damaged file must not hold back the page for five minutes, nor a service that people write to. Without
++    user-service the pager still tells the fallback mailbox, and tries the clinicians again."""
 +    down = {broken.replace("-", "_"): ["restarting unhealthy"], "notification_service": DOWN, "safety_service": DOWN}
 +    lines = _walk(tmp_path, _stack(**down | {broken.replace("-", "_"): ["restarting unhealthy"]}),
 +                  after={"notification-service": UP, "safety-service": UP} if broken != "notification-service" else {"safety-service": UP})

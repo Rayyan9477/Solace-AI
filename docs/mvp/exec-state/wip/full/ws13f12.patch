@@ -5237,7 +5237,7 @@ index e139d6e..d0a8111 100644
 +**A person says that no mail came.** They got the same answer as everybody. Compare the address with your file, letter by letter, and
 +admit the right one; then they register again.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index 46996ad..034ef38 100644
+index 46996ad..0a62994 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
@@ -5274,8 +5274,8 @@ index 46996ad..034ef38 100644
  
  - With a login at hand, leave out the link and start with step 3. It acknowledges the alert too.
 -- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert.
-+- **The sign-in page** says in words what went wrong. When it says "Treat the alert as not acknowledged", press again: that does no harm. It signs you out after 5 minutes without a touch and when you close or reload it. Sign in and press **Take over in my name** to see the patient id again. When you open its address again, also in the same tab, it asks for the alert anew. When it says "This can be old", it got no answer: press the first button.
-+- An alert that is not in the list there can be resolved, have another id, or be about you. Compare the id with the mail, choose the level that the mail shows, and press **Acknowledge**: the answer says which it is.
++- **The sign-in page** says in words what went wrong. When it says "Treat the alert as not acknowledged", press again: that does no harm. It signs you out after 5 minutes without a touch and when you close or reload it. Sign in and press **Take over in my name** to see the patient id again. When you open its address again, also in the same tab, it asks for the alert anew. When it says "This can be old", it got no answer: do what the alert says below that.
++- An alert that is not in the list there can be resolved, have another id, be about you, or have been acknowledged a moment ago. Compare the id with the mail, choose the level that the mail shows, and press **Acknowledge**: the answer says which it is.
 +- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page. If there was an update after the link was used, you now get it too. Do it before anybody resolves the alert.
  - **After a rise, do step 3 again, with the new level, also when you did it before.** The alert is open again and needs a new acknowledgement. When that comes by link or by an admin, the alert names nobody any more: your access to the record ends, and the updates no longer go to you, until you do step 3 again. When another clinician does step 3 before you, the access is theirs.
  - If the record is closed to you, first do step 3 again. If that is accepted and the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
@@ -10239,10 +10239,10 @@ index 1aae103..a3b9271 100644
  def render_unavailable_page() -> str:
 diff --git a/services/notification-service/src/domain/alert_page.html b/services/notification-service/src/domain/alert_page.html
 new file mode 100644
-index 0000000..c66dcb6
+index 0000000..bbdb3c2
 --- /dev/null
 +++ b/services/notification-service/src/domain/alert_page.html
-@@ -0,0 +1,742 @@
+@@ -0,0 +1,801 @@
 +<!DOCTYPE html>
 +<html lang="en">
 +<head>
@@ -10308,7 +10308,7 @@ index 0000000..c66dcb6
 +</head>
 +<body>
 +<header>
-+<h1 id="title">Crisis alerts</h1>
++<h1 id="title" tabindex="-1">Crisis alerts</h1>
 +<button type="button" id="sign-out" hidden>Sign out</button>
 +</header>
 +<main>
@@ -10372,8 +10372,8 @@ index 0000000..c66dcb6
 +const SHORT_LIST_PAUSE = 3 * SECOND;
 +const ALERT_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 +const CAN_CHANGE = ["open", "acknowledged", "unsure"];
-+const OLD = ["warn", "This can be old: the page has no newer answer about this alert.",
-+             "The alert can be open again now, at a higher level. Press the first button: the answer says how it is."];
++const OLD = "This can be old: the page has no newer answer about this alert.";
++const SOMEBODY = "Somebody has acknowledged this alert. If it was you, press the first button: it puts the alert in your name, opens the patient record to you and shows the patient id.";
 +const USE_THE_LINK = "Use the link in the mail to acknowledge: it needs no login.";
 +
 +let session = null;  // {token, endsAt, listedAt, withAcknowledged, listFailed}
@@ -10383,6 +10383,7 @@ index 0000000..c66dcb6
 +let busy = false;
 +let listing = null;  // the list that the page asks for now
 +let urgent = null;  // a press that broke the list off
++let listSaid = false;  // the notice above the alerts is about a list that failed
 +let unfinished = false;  // a list was broken off, so it has to be asked for again
 +let address = "";  // the fragment that was read last
 +let moved = false;  // the address changed while a request ran
@@ -10407,6 +10408,7 @@ index 0000000..c66dcb6
 +
 +function tell(kind, ...lines) {
 +  const notice = byId("notice");
++  listSaid = false;
 +  notice.className = `told ${kind}`;
 +  notice.hidden = lines.length === 0;
 +  notice.replaceChildren(...lines.map((line) => make("p", {textContent: line})));
@@ -10606,8 +10608,12 @@ index 0000000..c66dcb6
 +// --- The list ---
 +
 +async function lookAgain() {
-+  if (Date.now() - session.listedAt >= LIST_PAUSE) await list();
-+  else say("Wait a moment. The list is only a few seconds old.");
++  if (Date.now() - session.listedAt < LIST_PAUSE) {
++    say("Wait a moment. The list is only a few seconds old.");
++    return;
++  }
++  await list();
++  if (document.activeElement === byId("look-again")) document.querySelector("article h2")?.focus();
 +}
 +
 +function wait(milliseconds, signal) {
@@ -10634,11 +10640,14 @@ index 0000000..c66dcb6
 +      if (run.signal.aborted) return;
 +    }
 +    session.listedAt = Date.now();
-+    // What is not open any more is looked for among the acknowledged alerts, so that the page never has to guess.
-+    const wanted = new Set([...alerts.values()].filter((one) => isOurs(one) && [...CAN_CHANGE, "gone"].includes(one.status)).map((one) => one.id));
++    // What is not open any more is looked for among the acknowledged alerts, so that the page never has to guess. An alert that
++    // rose between these two answers is in neither of them, so what is missing then is looked for among the open ones once more.
++    const wanted = new Set([...alerts.values()].filter((one) => (isOurs(one) || withAcknowledged) && [...CAN_CHANGE, "gone"].includes(one.status))
++      .map((one) => one.id));
 +    if (target) wanted.add(target);
-+    for (const status of ["open", "acknowledged"]) {
-+      if (status === "acknowledged" && !withAcknowledged && [...wanted].every((id) => seen.has(id))) break;
++    for (const [turn, status] of ["open", "acknowledged", "open"].entries()) {
++      if (turn > 0 && !(turn === 1 && withAcknowledged) && [...wanted].every((id) => seen.has(id))) break;
++      if (turn === 2) session.listedAt += SHORT_LIST_PAUSE / 2;  // three requests count as one list and a half
 +      const answer = await ask("GET", `${ALERTS}?status=${status}`, null, run.signal);
 +      if (run.signal.aborted || visit !== mine || isOver(answer, "")) return;
 +      if (answer.status !== 200 || !Array.isArray(answer.data.alerts)) {
@@ -10660,18 +10669,26 @@ index 0000000..c66dcb6
 +    if (problem) {
 +      seen.set(id, {...known, old: known.old || (isOurs(known) && !(Date.now() - known.answeredAt < LIST_PAUSE))});
 +    } else if (isOurs(known)) {
-+      seen.set(id, !CAN_CHANGE.includes(known.status) ? known : {id, status: "gone", patient: known.patient,
-+        told: ["warn", "This alert is not in the list any more.", "It was probably resolved."]});
++      seen.set(id, !CAN_CHANGE.includes(known.status) ? {...known, old: false} : {id, status: "gone", patient: known.patient,
++        told: ["warn", "This alert is not in the list any more.", "It was probably resolved, or somebody acknowledged it a moment ago."]});
 +    }
++  }
++  // The card of an alert holds this object, so it stays the same one.
++  for (const [id, known] of alerts) {
++    if (!seen.has(id)) continue;
++    const fresh = seen.get(id);
++    for (const name of Object.keys(known)) delete known[name];
++    seen.set(id, Object.assign(known, fresh));
 +  }
 +  alerts = seen;
 +  session.listFailed = problem !== null;
 +  if (problem) {
 +    tell("bad", problem.status === 429 ? "Too many requests. Wait a minute, then look again." : "The list did not load. Look again in a moment.",
 +         "What you see here can be incomplete or old.");
++    listSaid = true;
 +  } else {
 +    session.withAcknowledged = withAcknowledged;
-+    tell("");
++    if (listSaid) tell("");  // any other notice answers something that the clinician did
 +  }
 +  draw();
 +}
@@ -10682,30 +10699,55 @@ index 0000000..c66dcb6
 +  const alert = {id, level: String(found.max_level), status, openedAt: found.opened_at, acknowledgedAt: found.acknowledged_at,
 +                 categories: found.categories};
 +  if (known?.status === "unsure" && known.level === alert.level) {
-+    alert.told = known.told;
++    if (status === "open") alert.told = known.told;
++    else if (known.changed) alert.told = ["bad", known.changed, SOMEBODY];  // what it said to do next was for an open alert
 +  } else if (known?.status === "acknowledged" && status === "acknowledged"
 +             && Date.parse(known.acknowledgedAt) === Date.parse(alert.acknowledgedAt)) {
-+    Object.assign(alert, {patient: known.patient, told: known.told, closing: known.closing, crisisAt: known.crisisAt});
++    Object.assign(alert, {patient: known.patient, told: known.told, closing: known.closing, crisisAt: known.crisisAt, looked: known.looked});
 +  }
 +  return alert;
 +}
 +
 +// `asking`: the answer about the alert of the address is still to come.
++// The page also draws by itself, while the clinician types, chooses or reads. So a card that says the same stays as it is,
++// and the focus moves only when it was in a card that changed, or nowhere yet.
 +function draw(asking = false) {
-+  const held = asking ? target : [...cards].find(([, made]) => made.contains(document.activeElement))?.[0];
++  const at = document.activeElement ?? document.body;
++  const [first, before] = [cards.size === 0, cards];
 +  cards = new Map();
 +  if (target && !asking && !alerts.has(target)) alerts.set(target, {id: target, level: null, status: "unlisted"});
 +  for (const [id, alert] of alerts) {
-+    if (alert.status !== "unlisted" || id === target) cards.set(id, card(alert));
++    if (alert.status === "unlisted" && id !== target) continue;
++    const fresh = card(alert);
++    cards.set(id, before.get(id)?.isEqualNode(fresh) ? before.get(id) : fresh);
 +  }
 +  const others = [...cards].filter(([id]) => id !== target).map(([, made]) => made);
-+  byId("chosen").replaceChildren(...(cards.has(target) ? [cards.get(target)] : []));
++  fill(byId("chosen"), cards.has(target) ? [cards.get(target)] : []);
 +  byId("others-title").textContent = others.length ? (target ? `Other alerts: ${others.length}` : `Alerts: ${others.length}`)
 +    : target || session.listFailed ? "" : "The list has no open alert.";
-+  byId("others").replaceChildren(...others);
++  fill(byId("others"), others);
 +  byId("show-acknowledged").hidden = session.withAcknowledged;
-+  if (cards.has(held)) point(cards.get(held));
-+  else if (!asking) document.querySelector("article h2")?.focus();
++  const held = asking ? target : [...before].find(([, made]) => made.contains(at))?.[0];
++  if (cards.has(held)) {
++    if (asking || document.activeElement !== at) point(cards.get(held));
++  } else if (asking) {
++    byId("title").focus();
++  } else if (at === document.body ? first : !inUse(at)) {
++    document.querySelector("article h2")?.focus();
++  }
++}
++
++// Leaves what is in its place already, so that it keeps its focus, a choice and a selected text.
++function fill(place, wanted) {
++  for (const made of [...place.children]) if (!wanted.includes(made)) made.remove();
++  wanted.forEach((made, at) => {
++    if (place.children[at] !== made) place.insertBefore(made, place.children[at] ?? null);
++  });
++}
++
++// Something that the clinician types into or is about to press.
++function inUse(at) {
++  return at.matches("input, button, summary") && at.getClientRects().length > 0;
 +}
 +
 +function point(made) {
@@ -10713,10 +10755,12 @@ index 0000000..c66dcb6
 +}
 +
 +function redraw(alert) {
-+  const fresh = card(alert);
++  const [fresh, at] = [card(alert), document.activeElement ?? document.body];
++  const elsewhere = inUse(at) && !cards.get(alert.id).contains(at);
 +  cards.get(alert.id).replaceWith(fresh);
 +  cards.set(alert.id, fresh);
-+  point(fresh);
++  if (elsewhere) say(`Alert ${shortOf(alert.id)}: ${alert.told?.[1] ?? ""}`);
++  else point(fresh);
 +}
 +
 +// --- One alert ---
@@ -10750,14 +10794,20 @@ index 0000000..c66dcb6
 +  if (alert.patient) fact("Patient id", make("span", {className: "id", textContent: alert.patient}));
 +  fact("Alert id", make("span", {className: "id", textContent: alert.id}));
 +  made.append(facts);
-+  const old = alert.old && !alert.closing && CAN_CHANGE.includes(alert.status);
-+  for (const told of [old && alert.told?.[0] === "good" ? null : alert.told, old ? OLD : null]) {
++  const old = alert.old && [...CAN_CHANGE, "gone", "unlisted"].includes(alert.status);
++  for (const told of [old && alert.told?.[0] === "good" ? null : alert.told, old ? ["warn", OLD, ...whenOld(alert)] : null]) {
 +    if (!told) continue;
 +    const [kind, ...lines] = told;
 +    made.append(make("div", {className: `told ${kind}`, tabIndex: -1}, ...lines.map((line) => make("p", {textContent: line}))));
 +  }
 +  made.append(...choices(alert));
 +  return made;
++}
++
++function whenOld(alert) {
++  if (!CAN_CHANGE.includes(alert.status)) return [];  // the card says already what to do with a newer mail
++  if (alert.closing) return ["If the alert changed, the service refuses, and the answer says how it is."];
++  return ["The alert can be open again now, at a higher level. Press the first button: the answer says how it is."];
 +}
 +
 +function button(text, work, main = false) {
@@ -10778,15 +10828,19 @@ index 0000000..c66dcb6
 +  }
 +  if (alert.status === "acknowledged" && alert.patient && !alert.old) return [buttons(resolve)];
 +  if (alert.status === "acknowledged") {
-+    return [...(alert.told ? [] : [make("p", {textContent: "Somebody has acknowledged this alert. If it was you, press the first button: it puts the alert in your name, opens the patient record to you and shows the patient id."})]),
-+            buttons(button("Take over in my name", () => acknowledge(alert, alert.level), !alert.told || alert.old), resolve)];
++    return [...(alert.told || alert.patient ? [] : [make("p", {textContent: SOMEBODY})]),
++            buttons(button("Take over in my name", () => acknowledge(alert, alert.level), alert.told?.[0] !== "warn" || alert.old), resolve)];
 +  }
 +  if (alert.status === "unlisted" || alert.status === "gone") return unlisted(alert, buttons);
 +  return [];
 +}
 +
 +function unlisted(alert, buttons) {
-+  const radio = (level) => make("label", {}, make("input", {type: "radio", name: `level-${alert.id}`, value: level}), level);
++  const radio = (level) => {
++    const made = make("input", {type: "radio", name: `level-${alert.id}`, value: level, checked: alert.chosen === level});
++    made.addEventListener("change", () => { alert.chosen = level; });
++    return make("label", {}, made, level);
++  };
 +  const levels = make("fieldset", {}, make("legend", {textContent: "Level in the mail"}), radio("CRITICAL"), radio("HIGH"));
 +  const why = session.listFailed ? "The list did not load, so this page does not know the level."
 +    : "This alert is not in the list. It may be resolved, its id may be wrong, or it may be about you.";
@@ -10794,9 +10848,8 @@ index 0000000..c66dcb6
 +  return [make("p", {textContent: gone ? "If you got a newer mail about it, acknowledge it here: choose the level that the mail shows."
 +    : `${why} You can acknowledge it all the same: choose the level that the mail shows.`}), levels,
 +          buttons(button("Acknowledge", async () => {
-+            const level = levels.querySelector("input:checked")?.value;
-+            if (level) {
-+              await acknowledge(alert, level);
++            if (alert.chosen) {
++              await acknowledge(alert, alert.chosen);
 +            } else {
 +              alert.told = ["bad", "Choose the level first."];
 +              redraw(alert);
@@ -10805,11 +10858,12 @@ index 0000000..c66dcb6
 +}
 +
 +function closing(alert, buttons) {
-+  const tick = make("input", {type: "checkbox"});
++  const tick = make("input", {type: "checkbox", checked: Boolean(alert.looked)});
++  tick.addEventListener("change", () => { alert.looked = tick.checked; });
 +  const confirm = alert.crisisAt ? [make("label", {className: "tick"}, tick, "I have looked at the patient after this crisis")] : [];
 +  return [...confirm, buttons(
 +    button("Yes, resolve", async () => {
-+      if (alert.crisisAt && !tick.checked) {
++      if (alert.crisisAt && !alert.looked) {
 +        alert.told = ["bad", "Tick the box first. Look at the patient before you do.", `There was another crisis on ${timeOf(alert.crisisAt)}.`];
 +        redraw(alert);
 +      } else {
@@ -10839,9 +10893,10 @@ index 0000000..c66dcb6
 +      : ["warn", "The alert is acknowledged, but not in your name.",
 +         "Another clinician was first, you are an admin, or the service could not look the patient up. A clinician can press once more. If the record stays closed, ask who has the alert."]});
 +  } else if (answer.code === "ALERT_LEVEL_CHANGED" && answer.level) {
-+    Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), told: ["bad",
-+      `The alert is not acknowledged by you. Its level is ${answer.level} now.`, "Check the patient again. Then acknowledge it at this level."]});
++    const changed = `The alert is not acknowledged by you. Its level is ${answer.level} now.`;
++    Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), changed, told: ["bad", changed, "Check the patient again. Then acknowledge it at this level."]});
 +  } else {
++    alert.changed = null;
 +    alert.told = refusal(alert, answer, "The alert is not acknowledged.", "Treat the alert as not acknowledged.");
 +  }
 +  redraw(alert);
@@ -10856,11 +10911,11 @@ index 0000000..c66dcb6
 +  if (answer.status === 200 && answer.data.status === "resolved") {
 +    Object.assign(alert, {status: "resolved", closing: false, crisisAt: null, told: ["good", "The alert is resolved.", "Nobody gets another page or update about it."]});
 +  } else if (answer.code === "ALERT_NEWER_CRISIS" && answer.crisisAt) {
-+    Object.assign(alert, {crisisAt: answer.crisisAt, told: ["bad", `The alert is not resolved. There was another crisis on ${timeOf(answer.crisisAt)}, after the acknowledgement.`,
++    Object.assign(alert, {crisisAt: answer.crisisAt, looked: false, old: false, answeredAt: Date.now(), told: ["bad", `The alert is not resolved. There was another crisis on ${timeOf(answer.crisisAt)}, after the acknowledgement.`,
 +      "Look at the patient. Then confirm it here."]});
 +  } else if (answer.code === "ALERT_LEVEL_CHANGED" && answer.level) {
-+    Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), told: ["bad",
-+      `The alert is not resolved. Its level is ${answer.level} now.`, answer.message || "Check the patient, then look again."]});
++    const changed = `The alert is not resolved. Its level is ${answer.level} now.`;
++    Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), changed, told: ["bad", changed, answer.message || "Check the patient, then look again."]});
 +  } else if (answer.code === "ALERT_NEWER_CRISIS" && answer.level) {
 +    Object.assign(alert, {...AT_ANOTHER_LEVEL, status: "open", level: String(answer.level), told: ["bad",
 +      `The alert is not resolved. Nobody has acknowledged its latest crisis, at level ${answer.level}.`,
@@ -10900,8 +10955,12 @@ index 0000000..c66dcb6
 +async function goToAddress() {
 +  moved = false;
 +  const good = readAddress();
++  if (session && !listSaid) tell("");
 +  if (session && target) {  // also for an alert that the page knows: it may have changed
-+    if (alerts.has(target)) alerts.get(target).old = true;
++    const known = alerts.get(target);
++    if (known) Object.assign(known, {old: true, chosen: null});
++    // The clinician starts anew. Only a newer crisis stays, with its box: the list does not tell it.
++    if (known?.closing && !known.crisisAt) Object.assign(known, {closing: false, told: null});
 +    draw(true);
 +    await list({pause: SHORT_LIST_PAUSE});
 +  } else if (session) {
@@ -11824,10 +11883,10 @@ index 77702c9..dd618ef 100644
  # The readiness check that reports whether this service consumes the safety events at all. Whether that consumer
 diff --git a/services/notification-service/tests/alert_page_browser.js b/services/notification-service/tests/alert_page_browser.js
 new file mode 100644
-index 0000000..62daa5d
+index 0000000..20c6518
 --- /dev/null
 +++ b/services/notification-service/tests/alert_page_browser.js
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,1227 @@
 +// WS-13.F12: what a clinician does on the page of the alerts, in Chromium.
 +//
 +//   node alert_page_browser.js <scenario> <site> <stage>
@@ -12336,6 +12395,321 @@ index 0000000..62daa5d
 +  await me.card(alert).waitFor();
 +  assert.equal(await me.button("Show acknowledged alerts").count(), 0);
 +});
++
++scenario("back to an alert that was about to be resolved", async (me) => {
++  const [first, second] = [await tell("open"), await tell("open")];
++  const card = me.card(first);
++  await me.page.clock.install();
++  await me.open(first.id);
++  await me.signIn();
++  await takeOver(me, first);
++  await card.getByRole("button", {name: "Resolve the alert"}).click();
++  await me.open(second.id);
++  await me.page.getByRole("heading", {name: `Crisis alert ${ref(second)}`}).waitFor();
++  await me.page.clock.runFor(4000);
++  await quiet(me);
++  await tell("fault", {path: ALERTS, mode: "500"});
++  await me.page.clock.runFor(11_000);
++  await me.button("Look again").click();
++  await me.sees("The list did not load");
++  await card.getByText("This can be old").waitFor();  // in the middle of the confirmation too, which stays
++  await card.getByText("the service refuses, and the answer says how it is").waitFor();
++  await card.getByRole("button", {name: "Yes, resolve"}).waitFor();
++  await tell("rise", {id: first.id});
++  await me.open(first.id);  // a newer mail: the clinician starts anew
++  await card.getByText("This can be old").waitFor();
++  await me.doesNotSee("Resolve this alert?");
++  assert.equal(await card.getByRole("button", {name: "Yes, resolve"}).count(), 0);
++  await me.page.clock.runFor(4000);
++  await quiet(me);
++  await card.getByText("This can be old").waitFor();
++  await me.doesNotSee("Somebody has acknowledged this alert");  // it was the clinician, whose patient id is here
++  await shot(me.page, "old-before-resolve");
++  await card.getByRole("button", {name: "Take over in my name"}).click();
++  await card.getByText("Its level is CRITICAL now").waitFor();
++}, {viewport: PHONE});
++
++scenario("back to an alert with a newer crisis while the list does not load", async (me) => {
++  const alert = await tell("open");
++  const card = me.card(alert);
++  await me.open(alert.id);
++  await me.signIn();
++  await takeOver(me, alert);
++  await tell("again", {id: alert.id});
++  await tell("fault", {path: ALERTS, mode: "hang"});
++  await me.open(alert.id);
++  await card.getByText("This can be old").waitFor();
++  await card.getByRole("button", {name: "Resolve the alert"}).click();
++  await card.getByRole("button", {name: "Yes, resolve"}).click();
++  await card.getByText("There was another crisis").waitFor();
++  await me.doesNotSee("This can be old");  // this answer is new
++  await me.open(alert.id);
++  await card.getByText("This can be old").waitFor();
++  await card.getByText("There was another crisis").waitFor();  // the list does not tell it, so it stays
++  await card.getByRole("checkbox").check();
++  await card.getByRole("button", {name: "Yes, resolve"}).click();
++  await card.getByText("The alert is resolved").waitFor();
++});
++
++scenario("an alert that left the list is old too when its address comes again", async (me) => {
++  const alert = await tell("open");
++  const card = me.card(alert);
++  await me.open(alert.id);
++  await me.signIn();
++  await takeOver(me, alert);
++  await tell("resolve", {id: alert.id, by: "second@test.invalid"});
++  await me.open(alert.id);
++  await card.getByText("This alert is not in the list any more").waitFor();
++  await card.getByRole("radio", {name: "HIGH"}).check();
++  await tell("fault", {path: ALERTS, mode: "500"});
++  await me.open(alert.id);
++  await card.getByText("This can be old").waitFor();
++  assert.equal(await card.getByRole("radio", {name: "HIGH"}).isChecked(), false);  // the newer mail can show another level
++  await me.sees("The list did not load");
++  await card.getByText("This can be old").waitFor();
++  await tell("fault", {path: ALERTS, mode: null});
++  await me.open(alert.id);
++  await card.getByText("This can be old").waitFor({state: "hidden"});
++  await card.getByText("This alert is not in the list any more").waitFor();
++});
++
++// --- The page looks by itself while the clinician does something -------------------------------------------------------------
++
++/** Makes the page ask for the list by itself: `alert` was acknowledged by a colleague and is pressed here. */
++async function pressSecond(me, alert) {
++  await tell("acknowledge", {id: alert.id, by: "second@test.invalid"});
++  await me.card(alert).getByRole("button", {name: "Acknowledge at level HIGH"}).click();
++  await me.card(alert).getByText("not in your name").waitFor();
++  await me.page.locator("body[data-busy=list]").waitFor();
++}
++const lists = async () => (await asked(ALERTS)).length;
++
++scenario("an id is typed while the page looks", async (me) => {
++  const [first, second] = [await tell("open"), await tell("open")];
++  const field = me.page.getByLabel("Alert id");
++  await me.open(first.id);
++  await me.signIn();
++  await me.card(first).getByRole("button", {name: "Acknowledge at level HIGH"}).waitFor();
++  await pressSecond(me, first);
++  const before = await lists();
++  await me.page.getByText("Another alert, by its id").click();
++  await field.click();
++  await me.page.keyboard.type(second.id.slice(0, 20));
++  await quiet(me);
++  assert.ok(await lists() > before, "the page did not look");
++  await me.card(first).getByText(/^Acknowledged .* UTC/).waitFor();
++  await me.page.keyboard.type(second.id.slice(20));
++  assert.equal(await field.inputValue(), second.id);
++  // The same while the answer to a press is on its way: the clinician hears it, and the field keeps the keys.
++  let release;
++  await me.page.route(/acknowledge$/, async (route) => {
++    await new Promise((go) => { release = go; });
++    await route.continue();
++  });
++  await me.card(second).getByRole("button", {name: "Acknowledge at level HIGH"}).click();
++  await field.fill("");
++  await me.page.keyboard.type(second.id.slice(0, 20));
++  release();
++  await me.card(second).getByText(DONE).waitFor();
++  await me.page.getByRole("status").getByText(`Alert ${ref(second)}: ${DONE}`).waitFor();
++  await me.page.keyboard.type(second.id.slice(20));
++  assert.equal(await field.inputValue(), second.id);
++  await me.page.keyboard.press("Enter");  // now it is the clinician who asks, so the focus goes to the alert
++  await me.page.getByRole("heading", {name: `Crisis alert ${ref(second)}`}).waitFor();
++  assert.ok(await me.card(second).evaluate((card) => card.contains(document.activeElement)));
++});
++
++scenario("a wrong id is said also when the page looks at that moment", async (me) => {
++  const alert = await tell("open");
++  await me.open(alert.id);
++  await me.signIn();
++  await me.card(alert).getByRole("button", {name: "Acknowledge at level HIGH"}).waitFor();
++  await pressSecond(me, alert);
++  await me.page.getByText("Another alert, by its id").click();
++  await me.page.getByLabel("Alert id").fill("bce3ebbf");
++  await me.button("Show").click();
++  await me.sees("This is no alert id");
++  const before = await lists();
++  await until(async () => await lists() > before, "the page did not look");
++  await quiet(me);
++  await me.page.getByText("This is no alert id").waitFor({timeout: 500});
++  await me.open("not-an-id");  // the notice about the id is replaced, and goes with a good address
++  await me.sees("no valid alert id");
++  await me.open(alert.id);
++  await me.page.getByText("no valid alert id").waitFor({state: "hidden"});
++});
++
++scenario("an unknown alert is asked for by its id with the keyboard", async (me) => {
++  const other = await tell("open");
++  const unknown = {id: "00000000-0000-4000-8000-000000000009"};
++  await me.open();
++  await me.signIn();
++  await me.card(other).waitFor();
++  await me.page.getByText("Another alert, by its id").click();
++  await me.page.getByLabel("Alert id").fill(unknown.id);
++  await me.page.keyboard.press("Enter");
++  await me.card(unknown).waitFor();
++  assert.ok(await me.card(unknown).evaluate((card) => card.contains(document.activeElement)));
++});
++
++scenario("a level is chosen while the page looks", async (me) => {
++  const other = await tell("open");
++  const unknown = {id: "00000000-0000-4000-8000-000000000009"};
++  const radio = me.card(unknown).getByRole("radio", {name: "CRITICAL"});
++  await me.open(unknown.id);
++  await me.signIn();
++  await radio.waitFor();
++  await pressSecond(me, other);
++  const before = await lists();
++  await radio.check();
++  await quiet(me);
++  assert.ok(await lists() > before, "the page did not look");
++  assert.ok(await radio.isChecked());
++  assert.ok(await radio.evaluate((one) => one === document.activeElement));
++  // Also when the card changes meanwhile, because the list fails.
++  await tell("rise", {id: other.id});
++  await me.card(other).getByRole("button", {name: "Take over in my name"}).click();
++  await me.card(other).getByText("Its level is CRITICAL now").waitFor();
++  await tell("fault", {path: ALERTS, mode: "500"});
++  await me.sees("The list did not load");
++  await me.card(unknown).getByText("The list did not load, so this page does not know the level").waitFor();
++  assert.ok(await radio.isChecked());
++  await me.card(unknown).getByRole("button", {name: "Acknowledge", exact: true}).click();
++  await until(async () => (await asked("/acknowledge")).at(-1).path.includes(unknown.id), "it was not sent");
++  assert.deepEqual((await asked("/acknowledge")).at(-1).body, {level: "CRITICAL"});
++});
++
++scenario("the box is ticked while the page looks", async (me) => {
++  const [alert, other] = [await tell("open"), await tell("open")];
++  const card = me.card(alert);
++  const tick = card.getByRole("checkbox", {name: "I have looked at the patient after this crisis"});
++  await me.open(alert.id);
++  await me.signIn();
++  await takeOver(me, alert);
++  await tell("again", {id: alert.id});
++  await card.getByRole("button", {name: "Resolve the alert"}).click();
++  await card.getByRole("button", {name: "Yes, resolve"}).click();
++  await card.getByText("There was another crisis").waitFor();
++  await pressSecond(me, other);
++  const before = await lists();
++  await tick.check();
++  await me.page.evaluate((text) => {  // and the clinician copies the id of the patient
++    const id = [...document.querySelectorAll(".id")].find((one) => one.textContent === text);
++    getSelection().selectAllChildren(id);
++  }, alert.patient);
++  await quiet(me);
++  assert.ok(await lists() > before, "the page did not look");
++  assert.ok(await tick.isChecked());
++  assert.ok(await tick.evaluate((one) => one === document.activeElement));
++  assert.equal(await me.page.evaluate(() => getSelection().toString()), alert.patient);
++  // A crisis after the one that was looked at needs another look, also when the box was ticked.
++  await tell("again", {id: alert.id});
++  await card.getByRole("button", {name: "Yes, resolve"}).click();
++  await until(async () => (await asked("/resolve")).length === 2, "it was not sent");
++  await card.getByRole("checkbox", {checked: false}).waitFor();
++  await tick.check();
++  await card.getByRole("button", {name: "Yes, resolve"}).click();
++  await card.getByText("The alert is resolved").waitFor();
++});
++
++// --- A rise between the two answers of one list -----------------------------------------------------------------------------
++
++/** The next question for the acknowledged alerts waits until `change` is done. */
++async function betweenTheAnswers(me, change) {
++  await me.page.route(/status=acknowledged/, async (route) => {
++    await change();
++    await route.continue();
++  }, {times: 1});
++}
++
++scenario("the alert rises between the two answers of a list", async (me) => {
++  const [mine, linked, shown] = [await tell("open"), await tell("open"), await tell("open")];
++  await me.page.clock.install();
++  await me.open(mine.id);
++  await me.signIn();
++  await takeOver(me, mine);
++  await me.page.clock.runFor(4000);
++  await betweenTheAnswers(me, () => tell("rise", {id: mine.id}));
++  await me.open(mine.id);
++  await me.card(mine).getByRole("button", {name: "Acknowledge at level CRITICAL"}).waitFor();
++  await me.card(mine).getByText(NOBODY).waitFor();
++  await me.doesNotSee(/probably resolved|It may be resolved/);
++  // The first look at an alert that somebody acknowledged with the link.
++  await tell("acknowledge", {id: linked.id, by: "second@test.invalid"});
++  await tell("acknowledge", {id: shown.id, by: "second@test.invalid"});
++  await me.button("Sign out").click();
++  await betweenTheAnswers(me, () => tell("rise", {id: linked.id}));
++  await me.open(linked.id);
++  await me.signIn();
++  await me.card(linked).getByRole("button", {name: "Acknowledge at level CRITICAL"}).waitFor();
++  await me.doesNotSee(/probably resolved|It may be resolved/);
++  // An alert that the page only shows does not vanish either.
++  await me.page.clock.runFor(4000);
++  await me.button("Show acknowledged alerts").click();
++  await me.card(shown).waitFor();
++  await me.page.clock.runFor(16_000);
++  await betweenTheAnswers(me, () => tell("rise", {id: shown.id}));
++  await me.button("Look again").click();
++  await me.card(shown).getByRole("button", {name: "Acknowledge at level CRITICAL"}).waitFor();
++});
++
++scenario("an alert that is in no list costs no more requests", async (me) => {
++  const alert = await tell("open");
++  await me.page.clock.install();
++  await me.open(alert.id);
++  await me.signIn();
++  await takeOver(me, alert);
++  await tell("resolve", {id: alert.id, by: "second@test.invalid"});
++  await me.page.clock.runFor(4000);
++  await me.open(alert.id);
++  await me.card(alert).getByText("This alert is not in the list any more").waitFor();
++  await me.card(alert).getByText("somebody acknowledged it a moment ago").waitFor();  // the page does not know which
++  await quiet(me);
++  const before = await lists();
++  await me.page.clock.pauseAt(await me.page.evaluate(() => Date.now() + 10));
++  await me.open(alert.id);
++  await me.page.clock.runFor(4000);  // three requests are followed by a longer pause than two
++  assert.equal(await lists(), before);
++  await me.page.clock.runFor(1000);
++  await until(async () => await lists() === before + 3, "the page did not look again");
++});
++
++scenario("what to do next fits what the list says", async (me) => {
++  const [linked, lost] = [await tell("open"), await tell("open")];
++  await me.open(linked.id);
++  await me.signIn();
++  const use = async (alert) => {
++    const {path} = await tell("link", {id: alert.id});
++    assert.equal((await fetch(site + path, {method: "POST", body: new URLSearchParams({level: "CRITICAL"})})).status, 200);
++  };
++  const isMain = (alert, name) => me.card(alert).getByRole("button", {name}).evaluate((one) => one.className === "main");
++  await me.card(linked).getByRole("button", {name: "Acknowledge at level HIGH"}).waitFor();
++  await tell("rise", {id: linked.id});
++  await use(linked);
++  await me.card(linked).getByRole("button", {name: "Acknowledge at level HIGH"}).click();
++  await me.card(linked).getByText("The alert is not acknowledged by you. Its level is CRITICAL now.").waitFor();
++  await me.card(linked).getByText(/^Acknowledged .* UTC/).waitFor();
++  await me.doesNotSee("Then acknowledge it at this level");
++  await me.card(linked).getByText("Somebody has acknowledged this alert. If it was you, press the first button").waitFor();
++  assert.ok(await isMain(linked, "Take over in my name"));
++  await shot(me.page, "linked");
++  // The answer to a press is lost, and the page finds the alert acknowledged.
++  await tell("rise", {id: lost.id});
++  await tell("fault", {path: ALERTS, mode: "hang"});
++  await me.card(lost).getByRole("button", {name: "Acknowledge at level HIGH"}).click();
++  await me.card(lost).getByText("Its level is CRITICAL now").waitFor();
++  await tell("fault", {path: `${lost.id}/acknowledge`, mode: "lose"});
++  await me.card(lost).getByRole("button", {name: "Acknowledge at level CRITICAL"}).click();
++  await me.card(lost).getByText("Treat the alert as not acknowledged").waitFor();
++  await tell("fault", {path: ALERTS, mode: null});
++  await me.open(lost.id);
++  await me.card(lost).getByText(/^Acknowledged .* UTC/).waitFor();
++  await me.doesNotSee("Treat the alert as not acknowledged");
++  assert.equal(await me.card(lost).getByText("The alert is not acknowledged by you").count(), 0);  // perhaps it is
++  assert.ok(await isMain(lost, "Take over in my name"));
++  await tell("fault", {path: `${lost.id}/acknowledge`, mode: null});
++  await takeOver(me, lost, "Take over in my name");
++}, {viewport: PHONE});
 +
 +// --- The sign-in -----------------------------------------------------------------------------------------------------------
 +
