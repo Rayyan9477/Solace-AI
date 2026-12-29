@@ -1,0 +1,2097 @@
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+index 60e7948..5a8c68f 100644
+--- a/.github/dependabot.yml
++++ b/.github/dependabot.yml
+@@ -2,7 +2,7 @@
+ # and CI's supply-chain job (scripts/ci/supply_chain.py) gates it.
+ #
+ # Dependabot does not see these pins; a person raises them by hand: the Trivy image in that script, sops and age in
+-# deploy/sops/tools.json, and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
++# deploy/sops/tools.json (which has to say what go.mod next to it says), and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
+ version: 2
+ updates:
+   # Only the .in files: Dependabot neither reads nor compiles a *.lock file, and those are what CI and the images
+@@ -36,6 +36,14 @@ updates:
+     schedule:
+       interval: weekly
+ 
++  # sops, age and gosu, which our images build from source with fixed modules (WS-01.F6)
++  - package-ecosystem: gomod
++    directories:
++      - /deploy/sops
++      - /deploy/backup/gosu
++    schedule:
++      interval: weekly
++
+   # the third-party images of the compose files, pinned by digest
+   - package-ecosystem: docker-compose
+     directory: /
+diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
+index 16496d5..3b17070 100644
+--- a/deploy/backup/Dockerfile
++++ b/deploy/backup/Dockerfile
+@@ -7,9 +7,18 @@
+ # version. It holds no key and no address: docker-compose.backup.yml gives it both. Runbook: docs/runbooks/backup-restore.md.
+ # Pinned by digest: the value of POSTGRES_IMAGE in scripts/db/images.py, which docker-compose.yml also runs.
+ ARG POSTGRES_IMAGE=postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
++
++# WS-01.F6: gosu (which the base also calls su-exec) is built again, because the one of the base holds a Go with known flaws.
++# go.sum has the hash of every module, and the build fails on another one.
++FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS gosu
++COPY deploy/backup/gosu/go.mod deploy/backup/gosu/go.sum /build/
++WORKDIR /build
++RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ github.com/tianon/gosu && go clean -cache -modcache
++
+ FROM ${POSTGRES_IMAGE}
+-# a local test base may already hold both
+-RUN command -v gpg && command -v aws || apk add --no-cache gnupg aws-cli
++COPY --from=gosu /out/gosu /usr/local/bin/gosu
++# The upgrade brings the fixes of Alpine that the base does not have yet. A local test base may already hold both programs.
++RUN command -v gpg && command -v aws || { apk upgrade --no-cache && apk add --no-cache gnupg aws-cli; }
+ COPY deploy/backup/solace-backup.sh /usr/local/bin/solace-backup
+ COPY deploy/backup/solace-restore.sh /usr/local/bin/solace-restore
+ COPY deploy/backup/solace-backup-cli.sh /usr/local/bin/solace-backup-cli
+diff --git a/deploy/backup/gosu/go.mod b/deploy/backup/gosu/go.mod
+new file mode 100644
+index 0000000..4615fb1
+--- /dev/null
++++ b/deploy/backup/gosu/go.mod
+@@ -0,0 +1,11 @@
++module solace.local/gosu
++
++go 1.27.5
++
++tool github.com/tianon/gosu
++
++require (
++	github.com/moby/sys/user v0.4.1 // indirect
++	github.com/tianon/gosu v0.0.0-20261025094355-29b939aa5bd4 // indirect
++	golang.org/x/sys v0.1.0 // indirect
++)
+diff --git a/deploy/backup/gosu/go.sum b/deploy/backup/gosu/go.sum
+new file mode 100644
+index 0000000..abe1fe9
+--- /dev/null
++++ b/deploy/backup/gosu/go.sum
+@@ -0,0 +1,6 @@
++github.com/moby/sys/user v0.4.1 h1:RgjRlaDKi/Xmyrz4t8lyzXT6v2ooFeO/7xtchmhVWE0=
++github.com/moby/sys/user v0.4.1/go.mod h1:E9QsW5WRe1kUAf7kW8hXKwu1uhsZEAdPLYHYSDudF4Y=
++github.com/tianon/gosu v0.0.0-20261025094355-29b939aa5bd4 h1:1SHWv8GcArm5ipwzlVf6Xp4e9mAvzBVlfrkxJTCh4jc=
++github.com/tianon/gosu v0.0.0-20261025094355-29b939aa5bd4/go.mod h1:qhSq4lQUHixsrEUdDELVut2bDulrl360vkDJwY9iaSM=
++golang.org/x/sys v0.1.0 h1:kunALQeHf1/185U1i0GOB/fy1IPRDDpuoOOqRReG57U=
++golang.org/x/sys v0.1.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+diff --git a/deploy/sops/Dockerfile b/deploy/sops/Dockerfile
+index eb92f5b..6fcfbc2 100644
+--- a/deploy/sops/Dockerfile
++++ b/deploy/sops/Dockerfile
+@@ -5,10 +5,22 @@
+ #
+ # It holds no repository code, no SOPS file and no key. Mount the repository read-only at /src, run it with
+ # --network none, and mount the age key file read-only only for a render. Commands: docs/runbooks/secrets.md.
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30
+-COPY deploy/sops/tools.json deploy/sops/install_tools.sh deploy/sops/requirements.txt /opt/sops-tools/
+-RUN sed -i 's/\r$//' /opt/sops-tools/install_tools.sh \
+- && sh /opt/sops-tools/install_tools.sh /opt/sops-tools/tools.json /usr/local/bin \
++#
++# WS-01.F6: sops and age are built here, because the programs of their releases hold a Go and modules with known flaws.
++# go.mod has the versions (sops and age as in tools.json); go.sum has the hash of every module, and the build fails on
++# another one. A new version: `go get <module>@<version>` in this directory with the Go below, then `go mod verify`.
++FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS tools
++COPY deploy/sops/go.mod deploy/sops/go.sum /build/
++WORKDIR /build
++RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ \
++      github.com/getsops/sops/v3/cmd/sops filippo.io/age/cmd/age filippo.io/age/cmd/age-keygen \
++ && go clean -cache -modcache
++
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
++COPY --from=tools /out/ /usr/local/bin/
++COPY deploy/sops/requirements.txt /opt/sops-tools/
++# nothing in here installs a Debian package or opens an SQLite file, so apt and SQLite do not ship with their holes
++RUN dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2 \
+  && pip install --no-cache-dir --no-deps --require-hashes --only-binary :all: -r /opt/sops-tools/requirements.txt
+ ENV PYTHONPATH=/src PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ WORKDIR /src
+diff --git a/deploy/sops/go.mod b/deploy/sops/go.mod
+new file mode 100644
+index 0000000..033d4a4
+--- /dev/null
++++ b/deploy/sops/go.mod
+@@ -0,0 +1,137 @@
++module solace.local/sops-tools
++
++go 1.27.5
++
++tool (
++	filippo.io/age/cmd/age
++	filippo.io/age/cmd/age-keygen
++	github.com/getsops/sops/v3/cmd/sops
++)
++
++require (
++	cel.dev/expr v0.25.2 // indirect
++	cloud.google.com/go v0.123.0 // indirect
++	cloud.google.com/go/auth v0.22.0 // indirect
++	cloud.google.com/go/auth/oauth2adapt v0.2.8 // indirect
++	cloud.google.com/go/compute/metadata v0.9.0 // indirect
++	cloud.google.com/go/iam v1.12.0 // indirect
++	cloud.google.com/go/kms v1.32.0 // indirect
++	cloud.google.com/go/longrunning v1.2.0 // indirect
++	cloud.google.com/go/monitoring v1.30.0 // indirect
++	cloud.google.com/go/storage v1.63.1 // indirect
++	filippo.io/age v1.4.0 // indirect
++	filippo.io/edwards25519 v1.2.0 // indirect
++	filippo.io/hpke v0.4.0 // indirect
++	filippo.io/nistec v0.0.4 // indirect
++	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.22.0 // indirect
++	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.14.0 // indirect
++	github.com/Azure/azure-sdk-for-go/sdk/internal v1.12.0 // indirect
++	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys v1.5.0 // indirect
++	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/internal v1.2.0 // indirect
++	github.com/AzureAD/microsoft-authentication-library-for-go v1.7.2 // indirect
++	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.34.0 // indirect
++	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.58.0 // indirect
++	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.58.0 // indirect
++	github.com/ProtonMail/go-crypto v1.4.1 // indirect
++	github.com/aws/aws-sdk-go-v2 v1.42.1 // indirect
++	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.14 // indirect
++	github.com/aws/aws-sdk-go-v2/config v1.32.30 // indirect
++	github.com/aws/aws-sdk-go-v2/credentials v1.19.29 // indirect
++	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.30 // indirect
++	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.22.34 // indirect
++	github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.30 // indirect
++	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.30 // indirect
++	github.com/aws/aws-sdk-go-v2/internal/v4a v1.4.31 // indirect
++	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.13 // indirect
++	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.9.23 // indirect
++	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.13.30 // indirect
++	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.19.31 // indirect
++	github.com/aws/aws-sdk-go-v2/service/kms v1.54.1 // indirect
++	github.com/aws/aws-sdk-go-v2/service/s3 v1.105.2 // indirect
++	github.com/aws/aws-sdk-go-v2/service/signin v1.4.1 // indirect
++	github.com/aws/aws-sdk-go-v2/service/sso v1.32.1 // indirect
++	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.37.1 // indirect
++	github.com/aws/aws-sdk-go-v2/service/sts v1.44.1 // indirect
++	github.com/aws/smithy-go v1.27.4 // indirect
++	github.com/blang/semver v3.5.1+incompatible // indirect
++	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
++	github.com/cespare/xxhash/v2 v2.3.0 // indirect
++	github.com/cloudflare/circl v1.6.4 // indirect
++	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect
++	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
++	github.com/envoyproxy/go-control-plane/envoy v1.37.0 // indirect
++	github.com/envoyproxy/protoc-gen-validate v1.3.3 // indirect
++	github.com/fatih/color v1.19.0 // indirect
++	github.com/felixge/httpsnoop v1.1.0 // indirect
++	github.com/getsops/gopgagent v0.0.0-20241224165529-7044f28e491e // indirect
++	github.com/getsops/sops/v3 v3.13.3 // indirect
++	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
++	github.com/go-logr/logr v1.4.3 // indirect
++	github.com/go-logr/stdr v1.2.2 // indirect
++	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
++	github.com/goccy/go-yaml v1.19.2 // indirect
++	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
++	github.com/google/go-cmp v0.7.0 // indirect
++	github.com/google/s2a-go v0.1.9 // indirect
++	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 // indirect
++	github.com/google/uuid v1.6.0 // indirect
++	github.com/googleapis/enterprise-certificate-proxy v0.3.18 // indirect
++	github.com/googleapis/gax-go/v2 v2.23.0 // indirect
++	github.com/goware/prefixer v0.0.0-20160118172347-395022866408 // indirect
++	github.com/hashicorp/errwrap v1.1.0 // indirect
++	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
++	github.com/hashicorp/go-multierror v1.1.1 // indirect
++	github.com/hashicorp/go-retryablehttp v0.7.8 // indirect
++	github.com/hashicorp/go-rootcerts v1.0.2 // indirect
++	github.com/hashicorp/go-secure-stdlib/parseutil v0.2.0 // indirect
++	github.com/hashicorp/go-secure-stdlib/strutil v0.1.2 // indirect
++	github.com/hashicorp/go-sockaddr v1.0.7 // indirect
++	github.com/hashicorp/hcl v1.0.1-vault-7 // indirect
++	github.com/hashicorp/vault/api v1.23.0 // indirect
++	github.com/huaweicloud/huaweicloud-sdk-go-v3 v0.1.207 // indirect
++	github.com/json-iterator/go v1.1.13-0.20220915233716-71ac16282d12 // indirect
++	github.com/kylelemons/godebug v1.1.0 // indirect
++	github.com/lib/pq v1.12.3 // indirect
++	github.com/mattn/go-colorable v0.1.15 // indirect
++	github.com/mattn/go-isatty v0.0.23 // indirect
++	github.com/mitchellh/go-homedir v1.1.0 // indirect
++	github.com/mitchellh/go-wordwrap v1.0.1 // indirect
++	github.com/mitchellh/mapstructure v1.5.0 // indirect
++	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
++	github.com/modern-go/reflect2 v1.0.2 // indirect
++	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
++	github.com/pkg/errors v0.9.1 // indirect
++	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
++	github.com/russross/blackfriday/v2 v2.1.0 // indirect
++	github.com/ryanuber/go-glob v1.0.0 // indirect
++	github.com/sirupsen/logrus v1.9.4 // indirect
++	github.com/spiffe/go-spiffe/v2 v2.8.1 // indirect
++	github.com/tjfoc/gmsm v1.4.1 // indirect
++	github.com/urfave/cli v1.22.17 // indirect
++	go.mongodb.org/mongo-driver v1.17.9 // indirect
++	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
++	go.opentelemetry.io/contrib/detectors/gcp v1.44.0 // indirect
++	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.69.0 // indirect
++	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 // indirect
++	go.opentelemetry.io/otel v1.44.0 // indirect
++	go.opentelemetry.io/otel/metric v1.44.0 // indirect
++	go.opentelemetry.io/otel/sdk v1.44.0 // indirect
++	go.opentelemetry.io/otel/sdk/metric v1.44.0 // indirect
++	go.opentelemetry.io/otel/trace v1.44.0 // indirect
++	go.yaml.in/yaml/v3 v3.0.4 // indirect
++	golang.org/x/crypto v0.60.0 // indirect
++	golang.org/x/net v0.64.0 // indirect
++	golang.org/x/oauth2 v0.36.0 // indirect
++	golang.org/x/sync v0.25.0 // indirect
++	golang.org/x/sys v0.50.0 // indirect
++	golang.org/x/term v0.48.0 // indirect
++	golang.org/x/text v0.44.0 // indirect
++	golang.org/x/time v0.15.0 // indirect
++	google.golang.org/api v0.289.0 // indirect
++	google.golang.org/genproto v0.0.0-20260720171339-e059f2f05d78 // indirect
++	google.golang.org/genproto/googleapis/api v0.0.0-20260720171339-e059f2f05d78 // indirect
++	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720171339-e059f2f05d78 // indirect
++	google.golang.org/grpc v1.83.2 // indirect
++	google.golang.org/protobuf v1.36.11 // indirect
++	gopkg.in/ini.v1 v1.67.3 // indirect
++)
+diff --git a/deploy/sops/go.sum b/deploy/sops/go.sum
+new file mode 100644
+index 0000000..c122e05
+--- /dev/null
++++ b/deploy/sops/go.sum
+@@ -0,0 +1,393 @@
++cel.dev/expr v0.25.2 h1:K6j46C81hXtZQfuX60cVWQFBJahKSE2gfRbNuvr5bFs=
++cel.dev/expr v0.25.2/go.mod h1:hrXvqGP6G6gyx8UAHSHJ5RGk//1Oj5nXQ2NI02Nrsg4=
++cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMTw=
++cloud.google.com/go v0.123.0 h1:2NAUJwPR47q+E35uaJeYoNhuNEM9kM8SjgRgdeOJUSE=
++cloud.google.com/go v0.123.0/go.mod h1:xBoMV08QcqUGuPW65Qfm1o9Y4zKZBpGS+7bImXLTAZU=
++cloud.google.com/go/auth v0.22.0 h1:Xp9wAKkLoeaYb5pYZZoQGz4E9sdPxIbzS3gywZE3ciQ=
++cloud.google.com/go/auth v0.22.0/go.mod h1:M9o2Oz+YI2jAfxewJgb1vyI3vceHF+eohmxyzmrl+9s=
++cloud.google.com/go/auth/oauth2adapt v0.2.8 h1:keo8NaayQZ6wimpNSmW5OPc283g65QNIiLpZnkHRbnc=
++cloud.google.com/go/auth/oauth2adapt v0.2.8/go.mod h1:XQ9y31RkqZCcwJWNSx2Xvric3RrU88hAYYbjDWYDL+c=
++cloud.google.com/go/compute/metadata v0.9.0 h1:pDUj4QMoPejqq20dK0Pg2N4yG9zIkYGdBtwLoEkH9Zs=
++cloud.google.com/go/compute/metadata v0.9.0/go.mod h1:E0bWwX5wTnLPedCKqk3pJmVgCBSM6qQI1yTBdEb3C10=
++cloud.google.com/go/iam v1.12.0 h1:Aki3bX9aHUDKPHfnRJfDcTdVedvy6quGBQcTqx3DRXk=
++cloud.google.com/go/iam v1.12.0/go.mod h1:FEZ4lXpADAC2AIpQY7LANNjjwyQ2jK439CI2VaD+sLY=
++cloud.google.com/go/kms v1.32.0 h1:s+rEluaaZKhLVjrIWG7uNBsnWbiitElzNzFGyp6+nIg=
++cloud.google.com/go/kms v1.32.0/go.mod h1:CSGvW6GnMQbY+1nOHcIzhMtHSbExXlOmCKjWtYVjcpA=
++cloud.google.com/go/longrunning v1.2.0 h1:WjYH3YHBGCxGJP9M4dWGHBfXr/cFIjMkNgWcJj7/iMM=
++cloud.google.com/go/longrunning v1.2.0/go.mod h1:5KMQALFGOCtFoi2xSOA1u3H7WKlhmckgiyFw7+LGQp0=
++cloud.google.com/go/monitoring v1.30.0 h1:r/d+JUbyKmJ8b07iznuKfzVzrIXTWxHQ3lBRm3x2LlY=
++cloud.google.com/go/monitoring v1.30.0/go.mod h1:htlUR0QWVMrjFzZmN4LGnMAve9xB/eduwjmINxVZ8RM=
++cloud.google.com/go/storage v1.63.1 h1:CYXILV9G4CH0C18IQ9+V0h4XiqD2LhKnMLO0o7uJWNs=
++cloud.google.com/go/storage v1.63.1/go.mod h1:lWyAtwvDZHdL3k68WVKbESP6bmWaV23ZJJ/JEVw/ZaQ=
++filippo.io/age v1.4.0 h1:1WiolPTPrUqRHJEnqIBkUs31omwmDJTLFwVln7MHorI=
++filippo.io/age v1.4.0/go.mod h1:TH/Yr2sSRhCKbaH4XPxpUV0Us8Gv6txYUpiZQWz8Evk=
++filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
++filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
++filippo.io/hpke v0.4.0 h1:p575VVQ6ted4pL+it6M00V/f2qTZITO0zgmdKCkd5+A=
++filippo.io/hpke v0.4.0/go.mod h1:EmAN849/P3qdeK+PCMkDpDm83vRHM5cDipBJ8xbQLVY=
++filippo.io/nistec v0.0.4 h1:F14ZHT5htWlMnQVPndX9ro9arf56cBhQxq4LnDI491s=
++filippo.io/nistec v0.0.4/go.mod h1:PK/lw8I1gQT4hUML4QGaqljwdDaFcMyFKSXN7kjrtKI=
++github.com/Azure/azure-sdk-for-go/sdk/azcore v1.22.0 h1:aokoqcHvaGjiM3VpjKDfMMnF/8epJ+Q1HLJ7CudztqE=
++github.com/Azure/azure-sdk-for-go/sdk/azcore v1.22.0/go.mod h1:/WYEx9pcM9Y+Dd/APJaNlSvVSvzl54rrMdZT5+Oi2LM=
++github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.14.0 h1:CU4+EJeJi3TKYWEcYuSdWsjzw0nVsK/H0MSQOiPcymU=
++github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.14.0/go.mod h1:q0+UTSRvShwUCrR/s5HtyInYphN7Wvxb7snFM3u+SLA=
++github.com/Azure/azure-sdk-for-go/sdk/internal v1.12.0 h1:fhqpLE3UEXi9lPaBRpQ6XuRW0nU7hgg4zlmZZa+a9q4=
++github.com/Azure/azure-sdk-for-go/sdk/internal v1.12.0/go.mod h1:7dCRMLwisfRH3dBupKeNCioWYUZ4SS09Z14H+7i8ZoY=
++github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys v1.5.0 h1:MaKvxE6D0KkjOg6Wd9M00iqP5PR0kUxCfiezes4JweM=
++github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys v1.5.0/go.mod h1:i2h9fsTFKZorh8RdV2IcSUf/Qj98GlTkrTvUbX/s8as=
++github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/internal v1.2.0 h1:nCYfgcSyHZXJI8J0IWE5MsCGlb2xp9fJiXyxWgmOFg4=
++github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/internal v1.2.0/go.mod h1:ucUjca2JtSZboY8IoUqyQyuuXvwbMBVwFOm0vdQPNhA=
++github.com/AzureAD/microsoft-authentication-library-for-go v1.7.2 h1:RHK7bS+HQMslb1sZpAokUt+zTVmue0hKSs2C791hhzU=
++github.com/AzureAD/microsoft-authentication-library-for-go v1.7.2/go.mod h1:HKpQxkWaGLJ+D/5H8QRpyQXA1eKjxkFlOMwck5+33Jk=
++github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
++github.com/BurntSushi/toml v1.5.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
++github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.34.0 h1:yzIYdwuro811Z27D3T80Wkd3rqZzb0K43nner7Eh1yE=
++github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.34.0/go.mod h1:pJTkW8hEUIIi3Pf65lPZOnn4Y81yCllX6IWk2jNXdkM=
++github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.58.0 h1:ZYGajzJNcirVZpT1rltgf9iM+j9zZ4v8V9DrF+xKRJ8=
++github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.58.0/go.mod h1:PDQyYBOzGtQgvshQI//UiXyzuMHCz0ndyu+4W8X82vM=
++github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.58.0 h1:SBZzZCiPmDrUV7NSCWY54OnKikO/oTydPCvyEyYaDDE=
++github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.58.0/go.mod h1:YqwkQPrWSC7+byyc1VlKbWLBF5JsW5IoL6xUkemYSXk=
++github.com/ProtonMail/go-crypto v1.4.1 h1:9RfcZHqEQUvP8RzecWEUafnZVtEvrBVL9BiF67IQOfM=
++github.com/ProtonMail/go-crypto v1.4.1/go.mod h1:e1OaTyu5SYVrO9gKOEhTc+5UcXtTUa+P3uLudwcgPqo=
++github.com/aws/aws-sdk-go-v2 v1.42.1 h1:9eOTgu1z/dVtYpNZ3/8/XbbaX0x/BqE3HUzAzs6K0ek=
++github.com/aws/aws-sdk-go-v2 v1.42.1/go.mod h1:5pKeft2eJj+gElQ38Jqg4ibCqh+/AK33/0X3hip7IjM=
++github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.14 h1:3IZY0XAJquT3aHzbkHfPzy4ACPcEjVG0x87KOwtpqGY=
++github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.14/go.mod h1:zwM6veDkhGgQFqkBy+uT28AAYpLu+uFMlPl+rCg/73E=
++github.com/aws/aws-sdk-go-v2/config v1.32.30 h1:XwsEzpTJfQYJbFicz/QMLwAZdyeNVVoOEkbF7R3gPJk=
++github.com/aws/aws-sdk-go-v2/config v1.32.30/go.mod h1:Ud32SuMc+/9BGxfpSVld7HrE2o05JwKmXY4M3jOQNZU=
++github.com/aws/aws-sdk-go-v2/credentials v1.19.29 h1:WHZGssHH887cO0ox07SIQZsFx3MKD4ps6w0xUEmnKYQ=
++github.com/aws/aws-sdk-go-v2/credentials v1.19.29/go.mod h1:Mhl0xR6zjguiuj00XRx2wMx22sAltk7oya39sT7fdg8=
++github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.30 h1:/hi1JADLEW9YYryEz1w4GQu0EtP23pP553Cf9KgsDV4=
++github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.30/go.mod h1:/3AOgy4K17Dm4ucMZVC/MJkzy5kmfKUcINRHZyo0koQ=
++github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.22.34 h1:Pn7OsMwBLbkZ6OnCxWHAjf0L/22H8cnhxZC0uPwtMtg=
++github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.22.34/go.mod h1:eToXR/Gk1uqpn04eSmdgVXwfS0WvH8aG4eBFr8ygbpU=
++github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.30 h1:xM/Is9cKMHa8Jj8zkvWhvrFkZsXJV9E+BB4g0HW0duQ=
++github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.30/go.mod h1:WueJeNDZvK1fMYEWJIkcivBfEzUkTpBhzlrUKKY8EuA=
++github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.30 h1:jn46zC9LdsVR/ZpMIJqMqb8hHv31BlLx3ulVqNspUOk=
++github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.30/go.mod h1:1hTMsAgbdS/AtUi4bw8+gUuh1pceo+eXRLfpSuSQj3M=
++github.com/aws/aws-sdk-go-v2/internal/v4a v1.4.31 h1:3GUprIsfmGcC5SACIyB0e7E0BM1O1b3Erl5CePYIAeQ=
++github.com/aws/aws-sdk-go-v2/internal/v4a v1.4.31/go.mod h1:7PuV1yl5e2xnUbm+RqvVg5i2iBM8EyijZNoI9wsOoOc=
++github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.13 h1:mbRIur/BiHK6SKPjoBIXSE/hJ6g6JGRLuxQy1jGjlN4=
++github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.13/go.mod h1:ITg9em2KbJx1s0y4aqRX5OYWG6HBZ5TVR//OdpEZ2CQ=
++github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.9.23 h1:9Fjh6fi/U5JEStVZijmaMpUwE/gvBJj7x2B/PjbO9To=
++github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.9.23/go.mod h1:iMoT2f1tClxrWAAnKCXjZQ6LOmfLrMG14wmnWpM+F14=
++github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.13.30 h1:/Z5jmNrKsSD7EmDjzAPsm/3L9IuOkzaynklJZ1qX7S4=
++github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.13.30/go.mod h1:lEzEZnOosE7zi8Z6royW1cFJTD9fpab4Ul1SBrllewk=
++github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.19.31 h1:uao4A3QZ5UmB326V6KF+qRpv9Tjz7IlnlnTbbANntlU=
++github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.19.31/go.mod h1:I/1+z0VwL1GhQyLgkoHDlygpUZ+iTAwOQ/NsftiUL2I=
++github.com/aws/aws-sdk-go-v2/service/kms v1.54.1 h1:aeJAJyvWS3gQ679pJbz8ZdOh3MViD1zvEdoZMVEawbg=
++github.com/aws/aws-sdk-go-v2/service/kms v1.54.1/go.mod h1:0RXNc6Yf3AvSMldGD6Lcch96Ojlw2TtGnHsqfD/L4u8=
++github.com/aws/aws-sdk-go-v2/service/s3 v1.105.2 h1:5C00eQYpTrgQXnp6V3P6P7zPElna3AXvlukbANE6nJI=
++github.com/aws/aws-sdk-go-v2/service/s3 v1.105.2/go.mod h1:zdmCoFO/dSI7GlrwsPqFJI+WlFnSU4Tc8TJnlXrM1Do=
++github.com/aws/aws-sdk-go-v2/service/signin v1.4.1 h1:V7ZZ300WPXGjvkyore5DGe0ljVPOxCXie/thWdtSBXE=
++github.com/aws/aws-sdk-go-v2/service/signin v1.4.1/go.mod h1:mxC0nT/C8wMMS97DemZPzvUZxvIt+2Iq+eS3JdFZGgg=
++github.com/aws/aws-sdk-go-v2/service/sso v1.32.1 h1:gYFYh4iLLcAOJRLNPY2aD2g9DIhKn4eof8UkIrr1rTk=
++github.com/aws/aws-sdk-go-v2/service/sso v1.32.1/go.mod h1:u8af9Nqkmqnr96f7v9nHqzZT9XBwbXEkTiqT4ROuJSE=
++github.com/aws/aws-sdk-go-v2/service/ssooidc v1.37.1 h1:arjT9Cm3/WYbGmD5TUZHk4UQn4Lle1fUNZs5FC6CtF0=
++github.com/aws/aws-sdk-go-v2/service/ssooidc v1.37.1/go.mod h1:DMPWJBjYs6+3+f/qhBFEFPPlQ6NlhWjai3dJNvipJ84=
++github.com/aws/aws-sdk-go-v2/service/sts v1.44.1 h1:RvfHDg+xvAeZ+5741vUEjpOVtYSIm93W2zhx10Xtydw=
++github.com/aws/aws-sdk-go-v2/service/sts v1.44.1/go.mod h1:9gdl4RrflIdpDb2TlXshWgR1F9TeCkvqDx77Vpr4Z/Q=
++github.com/aws/smithy-go v1.27.4 h1:JQcphmBN4f0q/sPqXqROIItRNV/hy10cgu7CsFy616M=
++github.com/aws/smithy-go v1.27.4/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
++github.com/blang/semver v3.5.1+incompatible h1:cQNTCjp13qL8KC3Nbxr/y2Bqb63oX6wdnnjpJbkM4JQ=
++github.com/blang/semver v3.5.1+incompatible/go.mod h1:kRBLl5iJ+tD4TcOOxsy/0fnwebNt5EWlYSAyrTnjyyk=
++github.com/cenkalti/backoff/v4 v4.3.0 h1:MyRJ/UdXutAwSAT+s3wNd7MfTIcy71VQueUuFK343L8=
++github.com/cenkalti/backoff/v4 v4.3.0/go.mod h1:Y3VNntkOUPxTVeUxJ/G5vcM//AlwfmyYozVcomhLiZE=
++github.com/census-instrumentation/opencensus-proto v0.2.1/go.mod h1:f6KPmirojxKA12rnyqOA5BBL4O983OfeGPqjHWSTneU=
++github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
++github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
++github.com/client9/misspell v0.3.4/go.mod h1:qj6jICC3Q7zFZvVWo7KLAzC3yx5G7kyvSDkc90ppPyw=
++github.com/cloudflare/circl v1.6.4 h1:pOXuDTCEYyzydgUpQ0CQz3LsinKjiSk6nNP5Lt5K64U=
++github.com/cloudflare/circl v1.6.4/go.mod h1:YxarevkLlbaHuWsxG6vmYNWBEsSp4pnp7j+4VljMavY=
++github.com/cncf/udpa/go v0.0.0-20191209042840-269d4d468f6f/go.mod h1:M8M6+tZqaGXZJjfX53e64911xZQV5JYwmTeXPW+k8Sc=
++github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 h1:aBangftG7EVZoUb69Os8IaYg++6uMOdKK83QtkkvJik=
++github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2/go.mod h1:qwXFYgsP6T7XnJtbKlf1HP8AjxZZyzxMmc+Lq5GjlU4=
++github.com/cpuguy83/go-md2man/v2 v2.0.7 h1:zbFlGlXEAKlwXpmvle3d8Oe3YnkKIK4xSRTd3sHPnBo=
++github.com/cpuguy83/go-md2man/v2 v2.0.7/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
++github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
++github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1mIlRU8Am5FuJP05cCM98=
++github.com/envoyproxy/go-control-plane v0.14.0 h1:hbG2kr4RuFj222B6+7T83thSPqLjwBIfQawTkC++2HA=
++github.com/envoyproxy/go-control-plane/envoy v1.37.0 h1:u3riX6BoYRfF4Dr7dwSOroNfdSbEPe9Yyl09/B6wBrQ=
++github.com/envoyproxy/go-control-plane/envoy v1.37.0/go.mod h1:DReE9MMrmecPy+YvQOAOHNYMALuowAnbjjEMkkWOi6A=
++github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
++github.com/envoyproxy/protoc-gen-validate v1.3.3 h1:MVQghNeW+LZcmXe7SY1V36Z+WFMDjpqGAGacLe2T0ds=
++github.com/envoyproxy/protoc-gen-validate v1.3.3/go.mod h1:TsndJ/ngyIdQRhMcVVGDDHINPLWB7C82oDArY51KfB0=
++github.com/fatih/color v1.10.0/go.mod h1:ELkj/draVOlAH/xkhN6mQ50Qd0MPOk5AAr3maGEBuJM=
++github.com/fatih/color v1.19.0 h1:Zp3PiM21/9Ld6FzSKyL5c/BULoe/ONr9KlbYVOfG8+w=
++github.com/fatih/color v1.19.0/go.mod h1:zNk67I0ZUT1bEGsSGyCZYZNrHuTkJJB+r6Q9VuMi0LE=
++github.com/felixge/httpsnoop v1.1.0 h1:3YtUj32ZZkqZtt3sZZsClsymw/QDuVfpNhoA31zeORc=
++github.com/felixge/httpsnoop v1.1.0/go.mod h1:Zqxgdd+1Rkcz8euOqdr7lqgCRJztwr5hp9vDSi5UZCE=
++github.com/getsops/gopgagent v0.0.0-20241224165529-7044f28e491e h1:y/1nzrdF+RPds4lfoEpNhjfmzlgZtPqyO3jMzrqDQws=
++github.com/getsops/gopgagent v0.0.0-20241224165529-7044f28e491e/go.mod h1:awFzISqLJoZLm+i9QQ4SgMNHDqljH6jWV0B36V5MrUM=
++github.com/getsops/sops/v3 v3.13.3 h1:saYczbT88kD1saNChe1cAbFQe5mrRhTIfEw3TaEcmK0=
++github.com/getsops/sops/v3 v3.13.3/go.mod h1:3mUuUtKnJ63IzIvU4LQoDXdp0ZvorY5s2hEc7UVNfx8=
++github.com/go-jose/go-jose/v4 v4.1.6 h1:sNRkftxFJxwsILiQukqp5z83QBSmntVwmgRY7AqBDO4=
++github.com/go-jose/go-jose/v4 v4.1.6/go.mod h1:x4oUasVrzR7071A4TnHLGSPpNOm2a21K9Kf04k1rs08=
++github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
++github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=
++github.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
++github.com/go-logr/stdr v1.2.2 h1:hSWxHoqTgW2S2qGc0LTAI563KZ5YKYRhT3MFKZMbjag=
++github.com/go-logr/stdr v1.2.2/go.mod h1:mMo/vtBO5dYbehREoey6XUKy/eSumjCCveDpRre4VKE=
++github.com/go-playground/assert/v2 v2.0.1/go.mod h1:VDjEfimB/XKnb+ZQfWdccd7VUvScMdVu0Titje2rxJ4=
++github.com/go-playground/locales v0.13.0/go.mod h1:taPMhCMXrRLJO55olJkUXHZBHCxTMfnGwq/HNwmWNS8=
++github.com/go-playground/universal-translator v0.17.0/go.mod h1:UkSxE5sNxxRwHyU+Scu5vgOQjsIJAF8j9muTVoKLVtA=
++github.com/go-playground/validator/v10 v10.4.1/go.mod h1:nlOn6nFhuKACm19sB/8EGNn9GlaMV7XkbRSipzJ0Ii4=
++github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPEgAXnvj1Ro=
++github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
++github.com/goccy/go-yaml v1.9.8/go.mod h1:JubOolP3gh0HpiBc4BLRD4YmjEjHAmIIB2aaXKkTfoE=
++github.com/goccy/go-yaml v1.19.2 h1:PmFC1S6h8ljIz6gMRBopkjP1TVT7xuwrButHID66PoM=
++github.com/goccy/go-yaml v1.19.2/go.mod h1:XBurs7gK8ATbW4ZPGKgcbrY1Br56PdM69F7LkFRi1kA=
++github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
++github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
++github.com/golang/glog v0.0.0-20160126235308-23def4e6c14b/go.mod h1:SBH7ygxi8pfUlaOkMMuAQtPIUF8ecWP5IEl/CR7VP2Q=
++github.com/golang/mock v1.1.1/go.mod h1:oTYuIxOrZwtPieC+H1uAHpcLFnEyAGVDL/k47Jfbm0A=
++github.com/golang/protobuf v1.2.0/go.mod h1:6lQm79b+lXiMfvg/cZm0SGofjICqVBUtrP5yJMmIC1U=
++github.com/golang/protobuf v1.3.2/go.mod h1:6lQm79b+lXiMfvg/cZm0SGofjICqVBUtrP5yJMmIC1U=
++github.com/golang/protobuf v1.3.3/go.mod h1:vzj43D7+SQXF/4pzW/hwtAqwc6iTitCiVSaWz5lYuqw=
++github.com/golang/protobuf v1.4.0-rc.1/go.mod h1:ceaxUfeHdC40wWswd/P6IGgMaK3YpKi5j83Wpe3EHw8=
++github.com/golang/protobuf v1.4.0-rc.1.0.20200221234624-67d41d38c208/go.mod h1:xKAWHe0F5eneWXFV3EuXVDTCmh+JuBKY0li0aMyXATA=
++github.com/golang/protobuf v1.4.0-rc.2/go.mod h1:LlEzMj4AhA7rCAGe4KMBDvJI+AwstrUpVNzEA03Pprs=
++github.com/golang/protobuf v1.4.0-rc.4.0.20200313231945-b860323f09d0/go.mod h1:WU3c8KckQ9AFe+yFwt9sWVRKCVIyN9cPHBJSNnbL67w=
++github.com/golang/protobuf v1.4.0/go.mod h1:jodUvKwWbYaEsadDk5Fwe5c77LiNKVO9IDvqG2KuDX0=
++github.com/golang/protobuf v1.4.2/go.mod h1:oDoupMAO8OvCJWAcko0GGGIgR6R6ocIYbsSw735rRwI=
++github.com/golang/snappy v0.0.1/go.mod h1:/XxbfmMg8lxefKM7IXC3fBNl/7bRcc72aCRzEWrmP2Q=
++github.com/google/go-cmp v0.2.0/go.mod h1:oXzfMopK8JAjlY9xF4vHSVASa0yLyX7SntLO5aqRK0M=
++github.com/google/go-cmp v0.3.0/go.mod h1:8QqcDgzrUqlUb/G2PQTWiueGozuR1884gddMywk6iLU=
++github.com/google/go-cmp v0.3.1/go.mod h1:8QqcDgzrUqlUb/G2PQTWiueGozuR1884gddMywk6iLU=
++github.com/google/go-cmp v0.4.0/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=
++github.com/google/go-cmp v0.5.2/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=
++github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
++github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
++github.com/google/gofuzz v1.0.0/go.mod h1:dBl0BpW6vV/+mYPU4Po3pmUjxk6FQPldtuIdl/M65Eg=
++github.com/google/s2a-go v0.1.9 h1:LGD7gtMgezd8a/Xak7mEWL0PjoTQFvpRudN895yqKW0=
++github.com/google/s2a-go v0.1.9/go.mod h1:YA0Ei2ZQL3acow2O62kdp9UlnvMmU7kA6Eutn0dXayM=
++github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 h1:El6M4kTTCOh6aBiKaUGG7oYTSPP8MxqL4YI3kZKwcP4=
++github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510/go.mod h1:pupxD2MaaD3pAXIBCelhxNneeOaAeabZDe5s4K6zSpQ=
++github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
++github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
++github.com/googleapis/enterprise-certificate-proxy v0.3.18 h1:hvVi34VucdrV1IIsiWuqYM8kutw/92MxNEFxCJZEh0k=
++github.com/googleapis/enterprise-certificate-proxy v0.3.18/go.mod h1:rSEsBUemEBZEexP2y6jPp16LUmUbjmSbcPMQizR0o4k=
++github.com/googleapis/gax-go/v2 v2.23.0 h1:Tchl7qkvE7Ip3y+ztvNufYFvkfqTe7NfLTYGIdJRLuE=
++github.com/googleapis/gax-go/v2 v2.23.0/go.mod h1:rBQKOVJCdb8IFEzg+FCwlt1LP/xMDGuqUXhUG+XMXEg=
++github.com/goware/prefixer v0.0.0-20160118172347-395022866408 h1:Y9iQJfEqnN3/Nce9cOegemcy/9Ai5k3huT6E80F3zaw=
++github.com/goware/prefixer v0.0.0-20160118172347-395022866408/go.mod h1:PE1ycukgRPJ7bJ9a1fdfQ9j8i/cEcRAoLZzbxYpNB/s=
++github.com/hashicorp/errwrap v1.0.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=
++github.com/hashicorp/errwrap v1.1.0 h1:OxrOeh75EUXMY8TBjag2fzXGZ40LB6IKw45YeGUDY2I=
++github.com/hashicorp/errwrap v1.1.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=
++github.com/hashicorp/go-cleanhttp v0.5.2 h1:035FKYIWjmULyFRBKPs8TBQoi0x6d9G4xc9neXJWAZQ=
++github.com/hashicorp/go-cleanhttp v0.5.2/go.mod h1:kO/YDlP8L1346E6Sodw+PrpBSV4/SoxCXGY6BqNFT48=
++github.com/hashicorp/go-multierror v1.1.1 h1:H5DkEtf6CXdFp0N0Em5UCwQpXMWke8IA0+lD48awMYo=
++github.com/hashicorp/go-multierror v1.1.1/go.mod h1:iw975J/qwKPdAO1clOe2L8331t/9/fmwbPZ6JB6eMoM=
++github.com/hashicorp/go-retryablehttp v0.7.8 h1:ylXZWnqa7Lhqpk0L1P1LzDtGcCR0rPVUrx/c8Unxc48=
++github.com/hashicorp/go-retryablehttp v0.7.8/go.mod h1:rjiScheydd+CxvumBsIrFKlx3iS0jrZ7LvzFGFmuKbw=
++github.com/hashicorp/go-rootcerts v1.0.2 h1:jzhAVGtqPKbwpyCPELlgNWhE1znq+qwJtW5Oi2viEzc=
++github.com/hashicorp/go-rootcerts v1.0.2/go.mod h1:pqUvnprVnM5bf7AOirdbb01K4ccR319Vf4pU3K5EGc8=
++github.com/hashicorp/go-secure-stdlib/parseutil v0.2.0 h1:U+kC2dOhMFQctRfhK0gRctKAPTloZdMU5ZJxaesJ/VM=
++github.com/hashicorp/go-secure-stdlib/parseutil v0.2.0/go.mod h1:Ll013mhdmsVDuoIXVfBtvgGJsXDYkTw1kooNcoCXuE0=
++github.com/hashicorp/go-secure-stdlib/strutil v0.1.2 h1:kes8mmyCpxJsI7FTwtzRqEy9CdjCtrXrXGuOpxEA7Ts=
++github.com/hashicorp/go-secure-stdlib/strutil v0.1.2/go.mod h1:Gou2R9+il93BqX25LAKCLuM+y9U2T4hlwvT1yprcna4=
++github.com/hashicorp/go-sockaddr v1.0.7 h1:G+pTkSO01HpR5qCxg7lxfsFEZaG+C0VssTy/9dbT+Fw=
++github.com/hashicorp/go-sockaddr v1.0.7/go.mod h1:FZQbEYa1pxkQ7WLpyXJ6cbjpT8q0YgQaK/JakXqGyWw=
++github.com/hashicorp/hcl v1.0.1-vault-7 h1:ag5OxFVy3QYTFTJODRzTKVZ6xvdfLLCA1cy/Y6xGI0I=
++github.com/hashicorp/hcl v1.0.1-vault-7/go.mod h1:XYhtn6ijBSAj6n4YqAaf7RBPS4I06AItNorpy+MoQNM=
++github.com/hashicorp/vault/api v1.23.0 h1:gXgluBsSECfRWTSW9niY2jwg2e9mMJc4WoHNv4g3h6A=
++github.com/hashicorp/vault/api v1.23.0/go.mod h1:zransKiB9ftp+kgY8ydjnvCU7Wk8i9L0DYWpXeMj9ko=
++github.com/huaweicloud/huaweicloud-sdk-go-v3 v0.1.207 h1:lgMtpjpIWPw0gbCAko23dRKl66ZPUmeAOidjKFkub2E=
++github.com/huaweicloud/huaweicloud-sdk-go-v3 v0.1.207/go.mod h1:M+yna96Fx9o5GbIUnF3OvVvQGjgfVSyeJbV9Yb1z/wI=
++github.com/json-iterator/go v1.1.13-0.20220915233716-71ac16282d12 h1:9Nu54bhS/H/Kgo2/7xNSUuC5G28VR8ljfrLKU2G4IjU=
++github.com/json-iterator/go v1.1.13-0.20220915233716-71ac16282d12/go.mod h1:TBzl5BIHNXfS9+C35ZyJaklL7mLDbgUkcgXzSLa8Tk0=
++github.com/klauspost/compress v1.13.6/go.mod h1:/3/Vjq9QcHkK5uEr5lBEmyoZ1iFhe47etQ6QUkpK6sk=
++github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0SNc=
++github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
++github.com/leodido/go-urn v1.2.0/go.mod h1:+8+nEpDfqqsY+g338gtMEUOtuK+4dEMhiQEgxpxOKII=
++github.com/lib/pq v1.12.3 h1:tTWxr2YLKwIvK90ZXEw8GP7UFHtcbTtty8zsI+YjrfQ=
++github.com/lib/pq v1.12.3/go.mod h1:/p+8NSbOcwzAEI7wiMXFlgydTwcgTr3OSKMsD2BitpA=
++github.com/mattn/go-colorable v0.1.8/go.mod h1:u6P/XSegPjTcexA+o6vUJrdnUu04hMope9wVRipJSqc=
++github.com/mattn/go-colorable v0.1.15 h1:+u9SLTRGnXv73cEsnsmoZBom+dMU88B2M0aDcWy0/jY=
++github.com/mattn/go-colorable v0.1.15/go.mod h1:6LmQG8QLFO4G5z1gPvYEzlUgJ2wF+stgPZH1UqBm1s8=
++github.com/mattn/go-isatty v0.0.12/go.mod h1:cbi8OIDigv2wuxKPP5vlRcQ1OAZbq2CE4Kysco4FUpU=
++github.com/mattn/go-isatty v0.0.23 h1:cYwCQTQf3HB6xUC+BtyCLZNr7IzbOmoZbmssVNzSyiQ=
++github.com/mattn/go-isatty v0.0.23/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
++github.com/mitchellh/go-homedir v1.1.0 h1:lukF9ziXFxDFPkA1vsr5zpc1XuPDn/wFntq5mG+4E0Y=
++github.com/mitchellh/go-homedir v1.1.0/go.mod h1:SfyaCUpYCn1Vlf4IUYiD9fPX4A5wJrkLzIz1N1q0pr0=
++github.com/mitchellh/go-wordwrap v1.0.1 h1:TLuKupo69TCn6TQSyGxwI1EblZZEsQ0vMlAFQflz0v0=
++github.com/mitchellh/go-wordwrap v1.0.1/go.mod h1:R62XHJLzvMFRBbcrT7m7WgmE1eOyTSsCt+hzestvNj0=
++github.com/mitchellh/mapstructure v1.5.0 h1:jeMsZIYE/09sWLaz43PL7Gy6RuMjD2eJVyuac5Z2hdY=
++github.com/mitchellh/mapstructure v1.5.0/go.mod h1:bFUtVrKA4DC2yAKiSyO/QUcy7e+RRV2QTWOzhPopBRo=
++github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
++github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd h1:TRLaZ9cD/w8PVh93nsPXa1VrQ6jlwL5oN8l14QlcNfg=
++github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
++github.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9Gz0M=
++github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
++github.com/montanaflynn/stats v0.0.0-20171201202039-1bf9dbcd8cbe/go.mod h1:wL8QJuTMNUDYhXwkmfOly8iTdp5TEcJFWZD2D7SIkUc=
++github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c h1:+mdjkGKdHQG3305AYmdv1U2eRNDiU2ErMBj1gwrq8eQ=
++github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c/go.mod h1:7rwL4CYBLnjLxUqIJNnCWiEdr3bn6IUYi15bNlnbCCU=
++github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
++github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
++github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 h1:GFCKgmp0tecUJ0sJuv4pzYCqS9+RGSn52M3FUwPs+uo=
++github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10/go.mod h1:t/avpk3KcrXxUnYOhZhMXJlSEyie6gQbtLq5NM3loB8=
++github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
++github.com/prometheus/client_model v0.0.0-20190812154241-14fe0d1b01d4/go.mod h1:xMI15A0UPsDsEKsMN9yxemIoYk6Tm2C1GtYGdfGttqA=
++github.com/russross/blackfriday/v2 v2.1.0 h1:JIOH55/0cWyOuilr9/qlrm0BSXldqnqwMsf35Ld67mk=
++github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
++github.com/ryanuber/go-glob v1.0.0 h1:iQh3xXAumdQ+4Ufa5b25cRpC5TYKlno6hsv6Cb3pkBk=
++github.com/ryanuber/go-glob v1.0.0/go.mod h1:807d1WSdnB0XRJzKNil9Om6lcp/3a0v4qIHxIXzX/Yc=
++github.com/shopspring/decimal v1.4.0/go.mod h1:gawqmDU56v4yIKSwfBSFip1HdCCXN8/+DMd9qYNcwME=
++github.com/sirupsen/logrus v1.9.4 h1:TsZE7l11zFCLZnZ+teH4Umoq5BhEIfIzfRDZ1Uzql2w=
++github.com/sirupsen/logrus v1.9.4/go.mod h1:ftWc9WdOfJ0a92nsE2jF5u5ZwH8Bv2zdeOC42RjbV2g=
++github.com/spiffe/go-spiffe/v2 v2.8.1 h1:eXZMLsu+3MLEPJyGJkolqtVrteZfQdUpOWj6LTiDl/E=
++github.com/spiffe/go-spiffe/v2 v2.8.1/go.mod h1:47Q0Q9/AqGha8QLHp+kxpH4Wca7X7EnOtlIJy3mxZ3U=
++github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
++github.com/stretchr/objx v0.4.0/go.mod h1:YvHI0jy2hoMjB+UWwv71VJQ9isScKT/TqJzVSSt89Yw=
++github.com/stretchr/objx v0.5.0/go.mod h1:Yh+to48EsGEfYuaHDzXPcE3xhTkx73EhmCGUpEOglKo=
++github.com/stretchr/objx v0.5.2/go.mod h1:FRsXN1f5AsAjCGJKqEizvkpNtU+EGNCLh3NxZ/8L+MA=
++github.com/stretchr/testify v1.4.0/go.mod h1:j7eGeouHqKxXV5pUuKE4zz7dFj8WfuZ+81PSLYec5m4=
++github.com/stretchr/testify v1.7.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
++github.com/stretchr/testify v1.8.0/go.mod h1:yNjHg4UonilssWZ8iaSj1OCr/vHnekPRkoO+kdMU+MU=
++github.com/stretchr/testify v1.8.2/go.mod h1:w2LPCIKwWwSfY2zedu0+kehJoqGctiVI29o6fzry7u4=
++github.com/stretchr/testify v1.8.4/go.mod h1:sz/lmYIOXD/1dqDmKjjqLyZ2RngseejIcXlSw2iwfAo=
++github.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
++github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
++github.com/tjfoc/gmsm v1.4.1 h1:aMe1GlZb+0bLjn+cKTPEvvn9oUEBlJitaZiiBwsbgho=
++github.com/tjfoc/gmsm v1.4.1/go.mod h1:j4INPkHWMrhJb38G+J6W4Tw0AbuN8Thu3PbdVYhVcTE=
++github.com/urfave/cli v1.22.17 h1:SYzXoiPfQjHBbkYxbew5prZHS1TOLT3ierW8SYLqtVQ=
++github.com/urfave/cli v1.22.17/go.mod h1:b0ht0aqgH/6pBYzzxURyrM4xXNgsoT/n2ZzwQiEhNVo=
++github.com/xdg-go/pbkdf2 v1.0.0/go.mod h1:jrpuAogTd400dnrH08LKmI/xc1MbPOebTwRqcT5RDeI=
++github.com/xdg-go/scram v1.1.2/go.mod h1:RT/sEzTbU5y00aCK8UOx6R7YryM0iF1N2MOmC3kKLN4=
++github.com/xdg-go/stringprep v1.0.4/go.mod h1:mPGuuIYwz7CmR2bT9j4GbQqutWS1zV24gijq1dTyGkM=
++github.com/youmark/pkcs8 v0.0.0-20181117223130-1be2e3e5546d/go.mod h1:rHwXgn7JulP+udvsHwJoVG1YGAP6VLg4y9I5dyZdqmA=
++github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
++go.mongodb.org/mongo-driver v1.13.1/go.mod h1:wcDf1JBCXy2mOW0bWHwO/IOYqdca1MPCwDtFu/Z9+eo=
++go.mongodb.org/mongo-driver v1.17.9 h1:IexDdCuuNJ3BHrELgBlyaH9p60JXAvdzWR128q+U5tU=
++go.mongodb.org/mongo-driver v1.17.9/go.mod h1:LlOhpH5NUEfhxcAwG0UEkMqwYcc4JU18gtCdGudk/tQ=
++go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
++go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
++go.opentelemetry.io/contrib/detectors/gcp v1.44.0 h1:NmLfL734pJhM0JKaYd2Y28+nY9dPRWYAAbxhRCrKXPw=
++go.opentelemetry.io/contrib/detectors/gcp v1.44.0/go.mod h1:tNAsgd8avTGke1+MndXlU5Cru4PQ9Ai/cCNWQv/ZJ/s=
++go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.69.0 h1:2yEATaop1/a1I4psnSLgWVPLWwCzkqWakgJy7xTDVy0=
++go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.69.0/go.mod h1:D7J12YRapIekYyPWgGPlA/23pRmpSEZC5xJC/TTLI9U=
++go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 h1:8tvICD4vSTOOsNrsI4Ljf6C+6UKvpTEH5XY3JMoyPoo=
++go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0/go.mod h1:z9+yiacE0IHRqM4qFfkbt/JYlmYXgss8GY/jXoNuPJI=
++go.opentelemetry.io/otel v1.44.0 h1:JjwHmHpA4iZ3wBxluu2fbbE7j4kqlE8jXyAyPXH7HqU=
++go.opentelemetry.io/otel v1.44.0/go.mod h1:BMgjTHL9WPRlRjL2oZCBTL4whCGtXch2H4BhOPIAyYc=
++go.opentelemetry.io/otel/metric v1.44.0 h1:1w0gILTcHdr3YI+ixLyjemwrVnsMURbTZFrSYCdDdmc=
++go.opentelemetry.io/otel/metric v1.44.0/go.mod h1:8O7hanEPBNgEMmybD3s2VBKcgWOCsA6tzHBPODAiquo=
++go.opentelemetry.io/otel/sdk v1.44.0 h1:nHYwb9lK+fJPU/dnT6s7W7Z8itMWyqrnVfbheVYrZ58=
++go.opentelemetry.io/otel/sdk v1.44.0/go.mod h1:Osuydd3Se74nqjAKxid74N5eC+jfEqfTegHRnq58oK0=
++go.opentelemetry.io/otel/sdk/metric v1.44.0 h1:3LlKgI+VjbVsjNRFZJZAJ30WjXC5VkNRks6si09iEfI=
++go.opentelemetry.io/otel/sdk/metric v1.44.0/go.mod h1:5B5pMARnXxKhltooO4xUuCBorl65a4EpnTalObqOigA=
++go.opentelemetry.io/otel/trace v1.44.0 h1:jxF5CsGYCe74MCRx2X4g7WsY/VBKRqqpNvXlX/6gtIk=
++go.opentelemetry.io/otel/trace v1.44.0/go.mod h1:oLl1jrMQAVo6v3GAggN+1VH9VIz9iUSvW53sW1Q8PIE=
++go.yaml.in/yaml/v3 v3.0.4 h1:tfq32ie2Jv2UxXFdLJdh3jXuOzWiL1fo0bu/FbuKpbc=
++go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
++golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
++golang.org/x/crypto v0.0.0-20200622213623-75b288015ac9/go.mod h1:LzIPMQfyMNhhGPhUkYOs5KpL4U8rLKemX1yGLhDgUto=
++golang.org/x/crypto v0.0.0-20201012173705-84dcc777aaee/go.mod h1:LzIPMQfyMNhhGPhUkYOs5KpL4U8rLKemX1yGLhDgUto=
++golang.org/x/crypto v0.0.0-20210921155107-089bfa567519/go.mod h1:GvvjBRRGRdwPK5ydBHafDWAxML/pGHZbMvKqRZ5+Abc=
++golang.org/x/crypto v0.0.0-20220622213112-05595931fe9d/go.mod h1:IxCIyHEi3zRg3s0A5j5BB6A9Jmi73HwBIUl50j+osU4=
++golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=
++golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=
++golang.org/x/exp v0.0.0-20190121172915-509febef88a4/go.mod h1:CJ0aWSM057203Lf6IL+f9T1iT9GByDxfZKAQTCR3kQA=
++golang.org/x/lint v0.0.0-20181026193005-c67002cb31c3/go.mod h1:UVdnD1Gm6xHRNCYTkRU2/jEulfH38KcIWyp/GAMgvoE=
++golang.org/x/lint v0.0.0-20190227174305-5b3e6a55c961/go.mod h1:wehouNa3lNwaWXcvxsM5YxQ5yQlVC4a0KAMCusXpPoU=
++golang.org/x/lint v0.0.0-20190313153728-d0100b6bd8b3/go.mod h1:6SW0HCj/g11FgYtHlgUYUwCkIfeOF89ocIRzGO/8vkc=
++golang.org/x/mod v0.6.0-dev.0.20220419223038-86c51ed26bb4/go.mod h1:jJ57K6gSWd91VN4djpZkiMVwK6gcyfeH4XE8wZrZaV4=
++golang.org/x/net v0.0.0-20180724234803-3673e40ba225/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
++golang.org/x/net v0.0.0-20180826012351-8a410e7b638d/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
++golang.org/x/net v0.0.0-20190213061140-3a22650c66bd/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
++golang.org/x/net v0.0.0-20190311183353-d8887717615a/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=
++golang.org/x/net v0.0.0-20190404232315-eb5bcb51f2a3/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=
++golang.org/x/net v0.0.0-20190620200207-3b0461eec859/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=
++golang.org/x/net v0.0.0-20201010224723-4f7140c49acb/go.mod h1:sp8m0HH+o8qH0wwXwYZr8TS3Oi6o0r6Gce1SSxlDquU=
++golang.org/x/net v0.0.0-20210226172049-e18ecbb05110/go.mod h1:m0MpNAwzfU5UDzcl9v0D8zg8gWTRqZa9RBIspLL5mdg=
++golang.org/x/net v0.0.0-20211112202133-69e39bad7dc2/go.mod h1:9nx3DQGgdP8bBQD5qxJ1jj9UTztislL4KSBs9R2vV5Y=
++golang.org/x/net v0.0.0-20220722155237-a158d28d115b/go.mod h1:XRhObCWvk6IyKnWLug+ECip1KBveYUHfp+8e9klMJ9c=
++golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=
++golang.org/x/net v0.64.0/go.mod h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=
++golang.org/x/oauth2 v0.0.0-20180821212333-d2e6202438be/go.mod h1:N/0e6XlmueqKjAGxoOufVs8QHGRruUQn6yWY3a++T0U=
++golang.org/x/oauth2 v0.36.0 h1:peZ/1z27fi9hUOFCAZaHyrpWG5lwe0RJEEEeH0ThlIs=
++golang.org/x/oauth2 v0.36.0/go.mod h1:YDBUJMTkDnJS+A4BP4eZBjCqtokkg1hODuPjwiGPO7Q=
++golang.org/x/sync v0.0.0-20180314180146-1d60e4601c6f/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
++golang.org/x/sync v0.0.0-20181108010431-42b317875d0f/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
++golang.org/x/sync v0.0.0-20190423024810-112230192c58/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
++golang.org/x/sync v0.0.0-20220722155255-886fb9371eb4/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
++golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
++golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
++golang.org/x/sys v0.0.0-20180830151530-49385e6e1522/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
++golang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
++golang.org/x/sys v0.0.0-20190412213103-97732733099d/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20200116001909-b77594299b42/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20200223170610-d5e6a3e2c0ae/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20200930185726-fdedc70b468f/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20201119102817-f84b799fce68/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20210423082822-04245dca01da/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
++golang.org/x/sys v0.0.0-20210615035016-665e8c7367d1/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.0.0-20220406163625-3f8b81556e12/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.0.0-20220520151302-bc2c85ada10a/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.0.0-20220722155257-8c9f86f7a55f/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.1.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
++golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
++golang.org/x/term v0.0.0-20201126162022-7de9c90e9dd1/go.mod h1:bj7SfCRtBDWHUb9snDiAeCFNEtKQo2Wmx5Cou7ajbmo=
++golang.org/x/term v0.0.0-20210927222741-03fcf44c2211/go.mod h1:jbD1KX2456YbFQfuXm/mYQcufACuNUgVhRMnK/tPxf8=
++golang.org/x/term v0.48.0 h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=
++golang.org/x/term v0.48.0/go.mod h1:BRDLHCZr2SUjIeBHHpRyQeC9xzSAVbzY2rvKgafnHf4=
++golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
++golang.org/x/text v0.3.2/go.mod h1:bEr9sfX3Q8Zfm5fL9x+3itogRgK3+ptLWKqgva+5dAk=
++golang.org/x/text v0.3.3/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
++golang.org/x/text v0.3.6/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
++golang.org/x/text v0.3.7/go.mod h1:u+2+/6zg+i71rQMx5EYifcz6MCKuco9NR6JIITiCfzQ=
++golang.org/x/text v0.3.8/go.mod h1:E6s5w1FMmriuDzIBO73fBruAKo1PCIq6d2Q6DHfQ8WQ=
++golang.org/x/text v0.7.0/go.mod h1:mrYo+phRRbMaCq/xk9113O4dZlRixOauAjOtrjsXDZ8=
++golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
++golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=
++golang.org/x/time v0.15.0 h1:bbrp8t3bGUeFOx08pvsMYRTCVSMk89u4tKbNOZbp88U=
++golang.org/x/time v0.15.0/go.mod h1:Y4YMaQmXwGQZoFaVFk4YpCt4FLQMYKZe9oeV/f4MSno=
++golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
++golang.org/x/tools v0.0.0-20190114222345-bf090417da8b/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
++golang.org/x/tools v0.0.0-20190226205152-f727befe758c/go.mod h1:9Yl7xja0Znq3iFh3HoIrodX9oNMXvdceNzlUR8zjMvY=
++golang.org/x/tools v0.0.0-20190311212946-11955173bddd/go.mod h1:LCzVGOaR6xXOjkQ3onu1FJEFr0SW1gC7cKk1uF8kGRs=
++golang.org/x/tools v0.0.0-20190524140312-2c0ae7006135/go.mod h1:RgjU9mgBXZiqYHBnxXauZ1Gv1EHHAz9KjViQ78xBX0Q=
++golang.org/x/tools v0.0.0-20191119224855-298f0cb1881e/go.mod h1:b+2E5dAYhXwXZwtnZ6UAqBI28+e2cm9otk0dWdXHAEo=
++golang.org/x/tools v0.1.12/go.mod h1:hNGJHUnrk76NpqgfD5Aqm5Crs+Hm0VOH/i9J2+nxYbc=
++golang.org/x/xerrors v0.0.0-20190717185122-a985d3407aa7/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
++golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
++golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
++google.golang.org/api v0.289.0 h1:DmH0c6NigNFmsvsohM9bxv+MzVhag3aGHnojA5fFQjc=
++google.golang.org/api v0.289.0/go.mod h1:weJZ3lldHFYI0DBFNKpJelUDNnusTt5YaOEgxvt8ci8=
++google.golang.org/appengine v1.1.0/go.mod h1:EbEs0AVv82hx2wNQdGPgUI5lhzA/G0D9YwlJXL52JkM=
++google.golang.org/appengine v1.4.0/go.mod h1:xpcJRLb0r/rnEns0DIKYYv+WjYCduHsrkT7/EB5XEv4=
++google.golang.org/genproto v0.0.0-20180817151627-c66870c02cf8/go.mod h1:JiN7NxoALGmiZfu7CAH4rXhgtRTLTxftemlI0sWmxmc=
++google.golang.org/genproto v0.0.0-20190819201941-24fa4b261c55/go.mod h1:DMBHOl98Agz4BDEuKkezgsaosCRResVns1a3J2ZsMNc=
++google.golang.org/genproto v0.0.0-20260720171339-e059f2f05d78 h1:NO3LCWyMAM/f/RDLvCC8B/NEvuYqOQAP12XWoyB4os8=
++google.golang.org/genproto v0.0.0-20260720171339-e059f2f05d78/go.mod h1:Wz2wFJntZFmLGo7pLDXZ3wYk5hyc0Mb+SkHhDDXT+lU=
++google.golang.org/genproto/googleapis/api v0.0.0-20260720171339-e059f2f05d78 h1:A6tVI++lXZuQiRnz7E+iFluPQ+silVmlkbryjSO1z8c=
++google.golang.org/genproto/googleapis/api v0.0.0-20260720171339-e059f2f05d78/go.mod h1:WRrQ7/7N19PypuT0fxLOL5Lq0waoiRri4FbtHDEKrGE=
++google.golang.org/genproto/googleapis/rpc v0.0.0-20260720171339-e059f2f05d78 h1:pRUrsnNVD/NpCD42WJ2AO3dQ2s1e2sqMxg8jOwdX2Ak=
++google.golang.org/genproto/googleapis/rpc v0.0.0-20260720171339-e059f2f05d78/go.mod h1:4Hqkh8ycfw05ld/3BWL7rJOSfebL2Q+DVDeRgYgxUU8=
++google.golang.org/grpc v1.19.0/go.mod h1:mqu4LbDTu4XGKhr4mRzUsmM4RtVoemTSY81AxZiDr8c=
++google.golang.org/grpc v1.23.0/go.mod h1:Y5yQAOtifL1yxbo5wqy6BxZv8vAUGQwXBOALyacEbxg=
++google.golang.org/grpc v1.25.1/go.mod h1:c3i+UQWmh7LiEpx4sFZnkU36qjEYZ0imhYfXVyQciAY=
++google.golang.org/grpc v1.31.0/go.mod h1:N36X2cJ7JwdamYAgDz+s+rVMFjt3numwzf/HckM8pak=
++google.golang.org/grpc v1.83.2 h1:EManeRomTObA0BU7I8vXgg/78uE5MJ9M8B39EX2WscU=
++google.golang.org/grpc v1.83.2/go.mod h1:YPI1hK3kDked6iHvgX3tR0y+nX/qpMFKhPgFsokw1S8=
++google.golang.org/protobuf v0.0.0-20200109180630-ec00e32a8dfd/go.mod h1:DFci5gLYBciE7Vtevhsrf46CRTquxDuWsQurQQe4oz8=
++google.golang.org/protobuf v0.0.0-20200221191635-4d8936d0db64/go.mod h1:kwYJMbMJ01Woi6D6+Kah6886xMZcty6N08ah7+eCXa0=
++google.golang.org/protobuf v0.0.0-20200228230310-ab0ca4ff8a60/go.mod h1:cfTl7dwQJ+fmap5saPgwCLgHXTUD7jkjRqWcaiX5VyM=
++google.golang.org/protobuf v1.20.1-0.20200309200217-e05f789c0967/go.mod h1:A+miEFZTKqfCUM6K7xSMQL9OKL/b6hQv+e19PK+JZNE=
++google.golang.org/protobuf v1.21.0/go.mod h1:47Nbq4nVaFHyn7ilMalzfO3qCViNmqZ2kzikPIcrTAo=
++google.golang.org/protobuf v1.23.0/go.mod h1:EGpADcykh3NcUnDUJcl1+ZksZNG86OlYog2l/sGQquU=
++google.golang.org/protobuf v1.36.11 h1:fV6ZwhNocDyBLK0dj+fg8ektcVegBBuEolpbTQyBNVE=
++google.golang.org/protobuf v1.36.11/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
++gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
++gopkg.in/ini.v1 v1.67.0/go.mod h1:pNLf8WUiyNEtQjuu5G5vTm06TEv9tsIgeAvK8hOrP4k=
++gopkg.in/ini.v1 v1.67.3 h1:iM9Lhz5MRSGhHVGGwCuzG9KO8PoirCXj/m/qTmOJJQw=
++gopkg.in/ini.v1 v1.67.3/go.mod h1:x/cyOwCgZqOkJoDIJ3c1KNHMo10+nLGAhh+kn3Zizss=
++gopkg.in/yaml.v2 v2.2.2/go.mod h1:hI93XBmqTisBFMUTm0b8Fm+jr3Dg1NNxqwp+5A1VGuI=
++gopkg.in/yaml.v2 v2.4.0/go.mod h1:RDklbk79AGWmwhnvt/jBztapEOGDOx6ZbXqjP6csGnQ=
++gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
++gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
++honnef.co/go/tools v0.0.0-20190102054323-c2f93a96b099/go.mod h1:rf3lG4BRIbNafJWhAfAdb/ePZxsR/4RtNHQocxwk9r4=
++honnef.co/go/tools v0.0.0-20190523083050-ea95bdfd59fc/go.mod h1:rf3lG4BRIbNafJWhAfAdb/ePZxsR/4RtNHQocxwk9r4=
+diff --git a/deploy/sops/install_tools.sh b/deploy/sops/install_tools.sh
+index 006a31f..7e9b43d 100644
+--- a/deploy/sops/install_tools.sh
++++ b/deploy/sops/install_tools.sh
+@@ -3,6 +3,9 @@
+ #
+ #   sh deploy/sops/install_tools.sh [TOOLS_JSON [TARGET_DIR]]     # defaults: the tools.json next to this file, /usr/local/bin
+ #
++# The solace/sops-tools image does not use it any more: it builds the same versions from source (WS-01.F6). This installs
++# the programs of the upstream releases, for a machine without that image.
++#
+ # tools.json holds the version, the download address and the SHA-256 of each release asset. Both assets are downloaded
+ # and checked with `sha256sum -c` before anything is unpacked or installed; on any mismatch or failed download nothing
+ # is installed and the exit code is 1. python3 does the download, because the slim Python image has no curl.
+diff --git a/docker/migrate.Dockerfile b/docker/migrate.Dockerfile
+index 124f33c..a7278cd 100644
+--- a/docker/migrate.Dockerfile
++++ b/docker/migrate.Dockerfile
+@@ -2,7 +2,7 @@
+ # Build context: repository root.  docker build -f docker/migrate.Dockerfile -t solace/migrate:<tag> .
+ # One-shot schema job: `python -m scripts.db.migrate upgrade head` as the migrator role (IF-03). It only packages
+ # alembic.ini, migrations/, scripts/db/ and src/; it carries no service code and runs no HTTP server.
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -11,9 +11,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+- && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser
++ && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+diff --git a/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile
+index aed7aaf..82f80bc 100644
+--- a/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile
++++ b/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile
+@@ -1,12 +1,7 @@
+-# LOCAL TEST ONLY. Stand-in for the pinned python base: the same image, plus Debian's curl package, the VM's CA
+-# bundle as trust store, and uv told to use that trust store. No proxy variable is set here.
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30
+-COPY merge_curl.py /tmp/merge_curl.py
+-RUN --mount=from=buildpack-deps:trixie-curl@sha256:913983eb93286eb9744814b63737c6015887fa8af1ecbb06bdc4affa47501dd9,target=/donor,ro \
+-    python -B /tmp/merge_curl.py && rm /tmp/merge_curl.py
++# LOCAL TEST ONLY. Stand-in for the pinned python base: the same image, plus the VM's CA bundle as trust store, and uv
++# and pip told to use that trust store. No proxy variable is set here. The images need no Debian package (WS-01.F6).
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+ # The VM's CA bundle: public roots plus the proxy and egress gateway CAs (PyPI is re-signed by the latter).
+ COPY ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+-# No apt source: the Debian mirror is refused here, so `apt-get update` must not ask for it.
+-RUN mkdir -p /etc/uv && echo 'native-tls = true' > /etc/uv/uv.toml \
+- && rm -f /etc/apt/sources.list.d/* && curl --version && apt-get update && apt-get install -y --no-install-recommends curl
++RUN mkdir -p /etc/uv && echo 'native-tls = true' > /etc/uv/uv.toml
+ LABEL solace.local-test-only="true"
+diff --git a/docs/mvp/exec-state/tools/cloud/images/build-local.sh b/docs/mvp/exec-state/tools/cloud/images/build-local.sh
+index 59e67bf..7b202b9 100755
+--- a/docs/mvp/exec-state/tools/cloud/images/build-local.sh
++++ b/docs/mvp/exec-state/tools/cloud/images/build-local.sh
+@@ -8,14 +8,15 @@
+ #
+ # Tags: solace/<name>:${SOLACE_IMAGE_TAG:-dev}, as docker-compose.yml expects. No repo file is changed.
+ #
+-# Three hosts the Dockerfiles need are refused by the network policy; neither is contacted:
++# What the Dockerfiles need and this VM does not have as it is; no refused host is contacted:
+ #   * pkg-containers.githubusercontent.com (uv blobs): Docker Hub publishes astral/uv with the SAME pinned digest. Once
+ #     its blobs are local, the Dockerfiles' ghcr.io reference resolves as it is (only the manifest comes from ghcr.io).
+-#   * deb.debian.org (apt-get install curl): the stand-in base (base/Dockerfile) is the pinned python image plus
+-#     Debian's curl, copied from the official buildpack-deps:trixie-curl image, plus this VM's CA bundle.
++#   * the gateway signs PyPI and the Go module proxy again: the stand-in bases (base/Dockerfile, go-base/Dockerfile) are
++#     the pinned python and golang images plus this VM's CA bundle.
+ #   * dl-cdn.alpinelinux.org (apk add gnupg aws-cli, deploy/backup/Dockerfile): the stand-in base (backup-base/Dockerfile)
+-#     is postgres:16-alpine plus Debian's gpg, and an `aws` that always fails, so the image cannot reach S3.
+-# source-policy.json makes BuildKit use the stand-ins wherever a Dockerfile names the pinned python base or that image.
++#     is postgres:16-alpine plus Debian's gpg, and an `aws` that always fails, so the image cannot reach S3. A scan of an
++#     image built here therefore says nothing about Alpine's gnupg and aws-cli, and shows what `apk upgrade` would fix.
++# source-policy.json makes BuildKit use the stand-ins wherever a Dockerfile names one of these images by its digest.
+ # No proxy variable is passed: PyPI is reached directly (it is in this VM's NO_PROXY), with TLS verified by the bundle.
+ set -euo pipefail
+ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+@@ -39,8 +40,11 @@ prepare() {
+     docker tag "mirror.gcr.io/docker/dockerfile@$FRONTEND_DIGEST" docker/dockerfile:1.7
+   fi
+   cp /root/.ccr/ca-bundle.crt "$HERE/base/ca-bundle.crt"
+-  docker build -q -t solace-local/python-base:3.12-slim "$HERE/base"
+-  # without the policy: this one is built from the image that the policy replaces
++  cp /root/.ccr/ca-bundle.crt "$HERE/go-base/ca-bundle.crt"
++  # The tag names the digest, so that a worktree with another base does not take this one.
++  docker build -q -t solace-local/python-base:3.12-slim-df5f432 "$HERE/base"
++  # without the policy: these are built from the images that the policy replaces
++  env -u EXPERIMENTAL_BUILDKIT_SOURCE_POLICY PATH="${PATH//"$HERE/bin:"/}" docker build -q -t solace-local/go-base:1.27.5-alpine "$HERE/go-base"
+   env -u EXPERIMENTAL_BUILDKIT_SOURCE_POLICY PATH="${PATH//"$HERE/bin:"/}" docker build -q -t solace-local/backup-base:16-alpine "$HERE/backup-base"
+ }
+ 
+diff --git a/docs/mvp/exec-state/tools/cloud/images/go-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/go-base/Dockerfile
+new file mode 100644
+index 0000000..32559bb
+--- /dev/null
++++ b/docs/mvp/exec-state/tools/cloud/images/go-base/Dockerfile
+@@ -0,0 +1,5 @@
++# LOCAL TEST ONLY. Stand-in for the Go image that builds sops, age and gosu: the same image, plus the VM's CA bundle as
++# trust store (the Go module proxy is re-signed by the egress gateway). The checks of go.sum stay as they are.
++FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
++COPY ca-bundle.crt /etc/ssl/cert.pem
++LABEL solace.local-test-only="true"
+diff --git a/docs/mvp/exec-state/tools/cloud/images/source-policy.json b/docs/mvp/exec-state/tools/cloud/images/source-policy.json
+index 2ff79e6..6f884c9 100644
+--- a/docs/mvp/exec-state/tools/cloud/images/source-policy.json
++++ b/docs/mvp/exec-state/tools/cloud/images/source-policy.json
+@@ -2,8 +2,13 @@
+   "rules": [
+     {
+       "action": "CONVERT",
+-      "selector": {"identifier": "docker-image://docker.io/library/python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30"},
+-      "updates": {"identifier": "docker-image://docker.io/solace-local/python-base:3.12-slim"}
++      "selector": {"identifier": "docker-image://docker.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76"},
++      "updates": {"identifier": "docker-image://docker.io/solace-local/python-base:3.12-slim-df5f432"}
++    },
++    {
++      "action": "CONVERT",
++      "selector": {"identifier": "docker-image://docker.io/library/golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"},
++      "updates": {"identifier": "docker-image://docker.io/solace-local/go-base:1.27.5-alpine"}
+     },
+     {
+       "action": "CONVERT",
+diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
+index b85a0ed..fac7b42 100644
+--- a/docs/runbooks/backup-restore.md
++++ b/docs/runbooks/backup-restore.md
+@@ -365,13 +365,14 @@ done.
+ 
+ **7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off
+ duty, and their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of
+-the [onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from inside, because Caddy is still down. Sign
+-in as an ADMIN; paste the answers when you are asked:
++the [onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from the host straight to the container,
++because Caddy is still down. Sign in as an ADMIN; paste the answers when you are asked:
+ 
+ ```bash
+-api() { docker compose exec -T user-service curl -sS -H 'Content-Type: application/json' "$@"; echo; }
++IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$(docker compose ps -q user-service)" | head -n 1)
++api() { curl -sS --noproxy '*' -H 'Content-Type: application/json' "$@"; echo; }
+ as_admin() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | api -K - "$@"; }
+-V1=http://127.0.0.1:8001/api/v1
++V1="http://$IP:8001/api/v1"
+ read -rsp '{"email": "...", "password": "..."}: ' LOGIN; echo
+ printf '%s' "$LOGIN" | api -d @- "$V1/auth/login"
+ read -rsp '{"mfa_token": "...", "code": "<code of the app>"}: ' FACTOR; echo
+diff --git a/infrastructure/test/stub-oidc/Dockerfile b/infrastructure/test/stub-oidc/Dockerfile
+index 8b620d2..f08e7e8 100644
+--- a/infrastructure/test/stub-oidc/Dockerfile
++++ b/infrastructure/test/stub-oidc/Dockerfile
+@@ -1,7 +1,7 @@
+ # syntax=docker/dockerfile:1.7
+ # TEST ONLY (MVP-039): the stub OpenID Connect provider of the E2E stack; never deployed.
+ # Build context: repository root.  docker build -f infrastructure/test/stub-oidc/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -10,7 +10,7 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser
+ COPY --from=builder /opt/venv /opt/venv
+diff --git a/pyproject.toml b/pyproject.toml
+index 4b46dd7..32c9269 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -23,6 +23,12 @@ classifiers = [
+ # compiled into the hash-pinned requirements.lock / requirements-dev.lock (WS-01.2, D-16).
+ dependencies = []
+ 
++[tool.uv]
++# WS-01.F6: `uv pip compile` leaves these two out of both locks. orjson has a CRITICAL without a fix, and langgraph-sdk one
++# whose fix langgraph 1.0 does not take. Nothing of ours uses them: langsmith and bm25s fall back to the standard library,
++# and only langgraph's RemoteGraph and PostgresStore, which we do not use, need them.
++override-dependencies = ["orjson ; python_version < '3'", "langgraph-sdk ; python_version < '3'"]
++
+ [tool.black]
+ line-length = 100
+ target-version = ['py312']
+diff --git a/requirements-dev.lock b/requirements-dev.lock
+index 918c71f..df8119e 100644
+--- a/requirements-dev.lock
++++ b/requirements-dev.lock
+@@ -947,9 +947,6 @@ langgraph-checkpoint-postgres==3.1.1 \
+ langgraph-prebuilt==1.0.8 \
+     --hash=sha256:0cd3cf5473ced8a6cd687cc5294e08d3de57529d8dd14fdc6ae4899549efcf69 \
+     --hash=sha256:d16a731e591ba4470f3e313a319c7eee7dbc40895bcf15c821f985a3522a7ce0
+-langgraph-sdk==0.3.15 \
+-    --hash=sha256:29e805003d2c6e296823dd71992610976fd0428cefaa8b3304fd91f2247037de \
+-    --hash=sha256:3838773acf7456d158165385d49f48f1e856f28b56ccd99ea139a8f27004815d
+ langsmith==0.8.18 \
+     --hash=sha256:32dde9c0e67e053e0fb738921fc8ced768af7b8fa83d7a0e3fd63597cf8776dd \
+     --hash=sha256:3940183349993faef48e6c7d08e4822ee9cefd906b362d0e3c2d650314d2f282
+@@ -1192,81 +1189,6 @@ opentelemetry-sdk==1.45.2 \
+ opentelemetry-semantic-conventions==0.66b2 \
+     --hash=sha256:4cbe61e5f9275d57ab31708446e7938ef4291ebbe6a7fca6f7a629c5acae87d8 \
+     --hash=sha256:7da5f1a5dc4383eb66711d4d3d3e71824d9403ac1559fea021cc103c1a4c4976
+-orjson==3.11.9 \
+-    --hash=sha256:011382e2a60fda9d46f1cdee31068cfc52ffe952b587d683ec0463002802a0f4 \
+-    --hash=sha256:03db380e3780fa0015ed776a90f20e8e20bb11dde13b216ce19e5718e3dfba62 \
+-    --hash=sha256:051b102c93b4f634e89f3866b07b9a9a98915ada541f4ec30f177067b2694979 \
+-    --hash=sha256:08f4d8ebb44925c794e535b2bebc507cebf32209df81de22ae285fb0d8d66de0 \
+-    --hash=sha256:0b34789fa0da61cf7bef0546b09c738fb195331e017e477096d129e9105ab03d \
+-    --hash=sha256:0e4eed3b200023042814d2fc8a5d2e880f13b52e1ed2485e83da4f3962f7dc1a \
+-    --hash=sha256:115ab5f5f4a0f203cc2a5f0fb09aee503a3f771aa08392949ab5ca230c4fbdbd \
+-    --hash=sha256:135869ef917b8704ea0a94e01620e0c05021c15c52036e4663baffe75e72f8ce \
+-    --hash=sha256:147302878da387104b66bb4a8b0227d1d487e976ce41a8501916161072ed87b1 \
+-    --hash=sha256:14ed654580c1ed2bc217352ec82f91b047aef82951aa71c7f64e0dcb03c0e180 \
+-    --hash=sha256:16969c9d369c98eb084889c6e4d2d39b77c7eb38ceccf8da2a9fff62ae908980 \
+-    --hash=sha256:19b72ed11572a2ee51a67a903afbe5af504f84ed6f529c0fe44b0ab3fb5cc697 \
+-    --hash=sha256:231742b4a11dad8d5380a435962c57e91b7c37b79be858f4ef1c0df1a259897e \
+-    --hash=sha256:25e4aed0312d292c09f61af25bba34e0b2c88546041472b09088c39a4d828af1 \
+-    --hash=sha256:26a473dbb4162108b27901492546f83c76fdcea3d0eadff00ae7a07e18dcce09 \
+-    --hash=sha256:277fefe9d76ee17eb14debf399e3533d4d63b5f677a4d3719eb763536af1f4bd \
+-    --hash=sha256:2d057a602cdd19a0ad680417527c45b6961a095081c0f46fe0e03e304aac6470 \
+-    --hash=sha256:32ef5f4283a3be81913947d19608eacb7c6608026851123790cd9cc8982af34b \
+-    --hash=sha256:33d7d766701847dc6729846362dc27895d2f2d2251264f9d10e7cb9878194877 \
+-    --hash=sha256:34fd2317602587321faab75ab76c623a0117e80841a6413654f04e47f339a8fb \
+-    --hash=sha256:3513550321f8c8c811a7c3297b8a630e82dc08e4c10216d07703c997776236cd \
+-    --hash=sha256:380cdce7ba24989af81d0a7013d0aaec5d0e2a21734c0e2681b1bc4f141957fe \
+-    --hash=sha256:3a81d52442a7c99b3662333235b3adf96a1715864658b35bb797212be7bddb97 \
+-    --hash=sha256:3ebca4179031ee716ed076ffadc29428e900512f6fccee8614c9983157fcf19c \
+-    --hash=sha256:48ee05097750de0ff69ed5b7bbcf0732182fd57a24043dcc2a1da780a5ead3a5 \
+-    --hash=sha256:4bab1b2d6141fe7b32ae71dac905666ece4f94936efbfb13d55bb7739a3a6021 \
+-    --hash=sha256:4d4e98d6f3b8afed8bc8cd9718ec0cdf46661826beefb53fe8eafb37f2bf0362 \
+-    --hash=sha256:4d7fde5501b944f83b3e665e1b31343ff6e154b15560a16b7130ea1e594a4206 \
+-    --hash=sha256:4da3c38a2083ca4aaf9c2a36776cce3e9328e6647b10d118948f3cfb4913ffe4 \
+-    --hash=sha256:4e39364e726a8fff737309aff059ff67d8a8c8d5b677be7bb49a8b3e84b7e218 \
+-    --hash=sha256:4fd66214623f1b17501df9f0543bef0b833979ab5b6ded1e1d123222866aa8c9 \
+-    --hash=sha256:4fef17e1f8722c11587a6ef18e35902450221da0028e65dbaaa543619e68e48f \
+-    --hash=sha256:53b50b0e14084b8f7e29c5ce84c5af0f1160169b30d8a6914231d97d2fe297d4 \
+-    --hash=sha256:57ea77fb70a448ce87d18fca050193202a3da5e54598f6501ca5476fb66cfe02 \
+-    --hash=sha256:59e403b1cc5a676da8eaf31f6254801b7341b3e29efa85f92b48d272637e77be \
+-    --hash=sha256:5b192c6cf397e4455b11523c5cf2b18ed084c1bbd61b6c0926344d2129481972 \
+-    --hash=sha256:5f63aaf97afd9f6dec5b1a68e1b8da12bfccb4cb9a9a65c3e0b6c847849e7586 \
+-    --hash=sha256:63e0efbc991250c0b3143488fa57d95affcabbfc63c99c48d625dd37779aafe2 \
+-    --hash=sha256:6cc7923789694fd58f001cbcac7e47abc13af4d560ebbfcf3b41a8b1a0748124 \
+-    --hash=sha256:71e63adb0e1f1ed5d9e168f50a91ceb93ae6420731d222dc7da5c69409aa47aa \
+-    --hash=sha256:71f3db16e69b667b132e0f305a833d5497da302d801508cbb051ed9a9819da47 \
+-    --hash=sha256:844417969855fc7a41be124aafe83dc424592a7f77cd4501900c67307122b92c \
+-    --hash=sha256:8697ab6a080a5c46edaad50e2bc5bd8c7ca5c66442d24104fa44ec74910a8244 \
+-    --hash=sha256:87e4d4ab280b0c87424d47695bec2182caf8cfc17879ea78dab76680194abc13 \
+-    --hash=sha256:8aff7da9952a5ad1cef8e68017724d96c7b9a66e99e91d6252e1b133d67a7b10 \
+-    --hash=sha256:8ecc30f10465fa1e0ce13fd01d9e22c316e5053a719a8d915d4545a09a5ff677 \
+-    --hash=sha256:97d0d932803c1b164fde11cb542a9efcb1e0f63b184537cca65887147906ff48 \
+-    --hash=sha256:97db4c94a7db398a5bd636273324f0b3fd58b350bbbac8bb380ceb825a9b40f4 \
+-    --hash=sha256:9af678d6488357948f1f84c6cd1c1d397c014e1ae2f98ae082a44eb48f602624 \
+-    --hash=sha256:9ef6fe90aadef185c7b128859f40beb24720b4ecea95379fc9000931179c3a49 \
+-    --hash=sha256:9f78cf8fec5bd627f4082b8dfeac7871b43d7f3274904492a43dab39f18a19a0 \
+-    --hash=sha256:a028425d1b440c5d92a6be1e1a020739dfe67ea87d96c6dbe828c1b30041728b \
+-    --hash=sha256:a6082706765a95a6680d812e1daf1c0cfe8adec7831b3ff3b625693f3b461b1c \
+-    --hash=sha256:a8f5f8bc7ce7d59f08d9f99fa510c06496164a24cb5f3d34537dbd9ca30132e2 \
+-    --hash=sha256:aaea64f3f467d22e70eeed68bdccb3bc4f83f650446c4a03c59f2cba28a108db \
+-    --hash=sha256:ace6c58523302d3b97b6ac5c38a5298a54b473762b6be82726b4265c41029f92 \
+-    --hash=sha256:b3afcf569c15577a9fe64627292daa3e6b3a70f4fb77a5df246a87ec21681b94 \
+-    --hash=sha256:b6ef1979adc4bc243523f1a2ba91418030a8e29b0a99cbe7e0e2d6807d4dce6e \
+-    --hash=sha256:be4fa4f0af7fa18951f7ab3fc2148e223af211bf03f59e1c6034ec3f97f21d61 \
+-    --hash=sha256:c2d3dc759490128c5c1711a53eeaa8ee1d437fd0038ffd2b6008abf46db3f882 \
+-    --hash=sha256:c5d001196b89fa9cf0a4ab79766cd835b991a166e4b621ba95089edc50c429ff \
+-    --hash=sha256:cce9127885941bd28f080cecf1f1d288336b7e0d812c345b08be88b572796254 \
+-    --hash=sha256:cde1a448023ba7d5bb4c01c5afb48894380b5e4956e0627266526587ef4e535f \
+-    --hash=sha256:d4087e5c0209a0a8efe4de3303c234b9c44d1174161dcd851e8eea07c7560b32 \
+-    --hash=sha256:d8ea516b3726d190e1b4297e6f4e7a8650347ae053868a18163b4dd3641d1fff \
+-    --hash=sha256:e30ab17845bb9fa54ccf67fa4f9f5282652d54faa6d17452f47d0f369d038673 \
+-    --hash=sha256:e5c9b8f28e726e97d97696c826bc7bea5d71cecd63576dba92924a32c1961291 \
+-    --hash=sha256:ea407d4ccf5891d667d045fecae97a7a1e5e87b3b97f97ae1803c2e741130be0 \
+-    --hash=sha256:ea5c46eb2d3af39e806b986f4b09d5c2706a1f5afde3cbf7544ce6616127173c \
+-    --hash=sha256:eebdbdeef0094e4f5aefa20dcd4eb2368ab5e7a3b4edea27f1e7b2892e009cf9 \
+-    --hash=sha256:f01c4818b3fc9b0da8e096722a84318071eaa118df35f6ed2344da0e73a5444f \
+-    --hash=sha256:f36b7f32c7c0db4a719f1fc5824db4a9c6f8bd1a354debb91faf26ebf3a4c71e \
+-    --hash=sha256:f5d89a2ed90731df3be64bab0aa44f78bff39fdc9d71c291f4a8023aa46425b7 \
+-    --hash=sha256:ffe02797b5e9f3a9d8292ddcd289b474ad13e81ad83cd1891a240811f1d2cb81
+ ormsgpack==1.12.0 \
+     --hash=sha256:0f3981ba3cba80656012090337e548e597799e14b41e3d0b595ab5ab05a23d7f \
+     --hash=sha256:27579d45dc502ee736238e1024559cb0a01aa72a3b68827448b8edf6a2dcdc9c \
+diff --git a/requirements.in b/requirements.in
+index c2ebedf..d4bcc4c 100644
+--- a/requirements.in
++++ b/requirements.in
+@@ -71,10 +71,10 @@ protobuf==5.29.6  # PYSEC-2026-1805
+ python-dotenv==1.2.2  # PYSEC-2026-2270
+ requests==2.33.0  # PYSEC-2026-2275
+ urllib3==2.8.0  # six urllib3 advisories, fixed by 2.8.0
+-orjson==3.11.9  # WS-01.F5: PYSEC-2026-4404 (affects 3.12.0 and 3.13.0 only); -4403, -4405, -4406 have no fixed release and are accepted (via langsmith, langgraph-sdk, langgraph-checkpoint-postgres)
++# orjson (via langsmith, langgraph-sdk, langgraph-checkpoint-postgres) and langgraph-sdk (via langgraph) are in no lock:
++# WS-01.F6, [tool.uv] override-dependencies in pyproject.toml, which uv reads when it compiles in this directory.
+ # zipp (PYSEC-2026-2074) left the runtime lock: opentelemetry-api 1.45.1 no longer needs importlib-metadata
+ # WS-01.F2 checkpoint-path co-dependencies (langgraph 1.0.10, langchain-core 1.3.3), lowest allowed or lowest fixed:
+-langgraph-sdk==0.3.15  # PYSEC-2026-2575; langgraph 1.0.10 needs >=0.3.0,<0.4.0 (the 0.4.4 fix for PYSEC-2026-4240 is accepted)
+ langgraph-prebuilt==1.0.8  # co-dependency: langgraph 1.0.10 needs >=1.0.8,<1.1.0
+ langchain-protocol==0.0.10  # co-dependency: new in langchain-core 1.3 (needs >=0.0.10)
+ prometheus-fastapi-instrumentator==8.0.0  # co-dependency of starlette 1.x: 7.x caps starlette<1.0.0, 8.0.0 is the lowest that allows it
+diff --git a/requirements.lock b/requirements.lock
+index 2eb2c9a..e9eef24 100644
+--- a/requirements.lock
++++ b/requirements.lock
+@@ -752,9 +752,6 @@ langgraph-checkpoint-postgres==3.1.1 \
+ langgraph-prebuilt==1.0.8 \
+     --hash=sha256:0cd3cf5473ced8a6cd687cc5294e08d3de57529d8dd14fdc6ae4899549efcf69 \
+     --hash=sha256:d16a731e591ba4470f3e313a319c7eee7dbc40895bcf15c821f985a3522a7ce0
+-langgraph-sdk==0.3.15 \
+-    --hash=sha256:29e805003d2c6e296823dd71992610976fd0428cefaa8b3304fd91f2247037de \
+-    --hash=sha256:3838773acf7456d158165385d49f48f1e856f28b56ccd99ea139a8f27004815d
+ langsmith==0.8.18 \
+     --hash=sha256:32dde9c0e67e053e0fb738921fc8ced768af7b8fa83d7a0e3fd63597cf8776dd \
+     --hash=sha256:3940183349993faef48e6c7d08e4822ee9cefd906b362d0e3c2d650314d2f282
+@@ -890,81 +887,6 @@ opentelemetry-sdk==1.45.2 \
+ opentelemetry-semantic-conventions==0.66b2 \
+     --hash=sha256:4cbe61e5f9275d57ab31708446e7938ef4291ebbe6a7fca6f7a629c5acae87d8 \
+     --hash=sha256:7da5f1a5dc4383eb66711d4d3d3e71824d9403ac1559fea021cc103c1a4c4976
+-orjson==3.11.9 \
+-    --hash=sha256:011382e2a60fda9d46f1cdee31068cfc52ffe952b587d683ec0463002802a0f4 \
+-    --hash=sha256:03db380e3780fa0015ed776a90f20e8e20bb11dde13b216ce19e5718e3dfba62 \
+-    --hash=sha256:051b102c93b4f634e89f3866b07b9a9a98915ada541f4ec30f177067b2694979 \
+-    --hash=sha256:08f4d8ebb44925c794e535b2bebc507cebf32209df81de22ae285fb0d8d66de0 \
+-    --hash=sha256:0b34789fa0da61cf7bef0546b09c738fb195331e017e477096d129e9105ab03d \
+-    --hash=sha256:0e4eed3b200023042814d2fc8a5d2e880f13b52e1ed2485e83da4f3962f7dc1a \
+-    --hash=sha256:115ab5f5f4a0f203cc2a5f0fb09aee503a3f771aa08392949ab5ca230c4fbdbd \
+-    --hash=sha256:135869ef917b8704ea0a94e01620e0c05021c15c52036e4663baffe75e72f8ce \
+-    --hash=sha256:147302878da387104b66bb4a8b0227d1d487e976ce41a8501916161072ed87b1 \
+-    --hash=sha256:14ed654580c1ed2bc217352ec82f91b047aef82951aa71c7f64e0dcb03c0e180 \
+-    --hash=sha256:16969c9d369c98eb084889c6e4d2d39b77c7eb38ceccf8da2a9fff62ae908980 \
+-    --hash=sha256:19b72ed11572a2ee51a67a903afbe5af504f84ed6f529c0fe44b0ab3fb5cc697 \
+-    --hash=sha256:231742b4a11dad8d5380a435962c57e91b7c37b79be858f4ef1c0df1a259897e \
+-    --hash=sha256:25e4aed0312d292c09f61af25bba34e0b2c88546041472b09088c39a4d828af1 \
+-    --hash=sha256:26a473dbb4162108b27901492546f83c76fdcea3d0eadff00ae7a07e18dcce09 \
+-    --hash=sha256:277fefe9d76ee17eb14debf399e3533d4d63b5f677a4d3719eb763536af1f4bd \
+-    --hash=sha256:2d057a602cdd19a0ad680417527c45b6961a095081c0f46fe0e03e304aac6470 \
+-    --hash=sha256:32ef5f4283a3be81913947d19608eacb7c6608026851123790cd9cc8982af34b \
+-    --hash=sha256:33d7d766701847dc6729846362dc27895d2f2d2251264f9d10e7cb9878194877 \
+-    --hash=sha256:34fd2317602587321faab75ab76c623a0117e80841a6413654f04e47f339a8fb \
+-    --hash=sha256:3513550321f8c8c811a7c3297b8a630e82dc08e4c10216d07703c997776236cd \
+-    --hash=sha256:380cdce7ba24989af81d0a7013d0aaec5d0e2a21734c0e2681b1bc4f141957fe \
+-    --hash=sha256:3a81d52442a7c99b3662333235b3adf96a1715864658b35bb797212be7bddb97 \
+-    --hash=sha256:3ebca4179031ee716ed076ffadc29428e900512f6fccee8614c9983157fcf19c \
+-    --hash=sha256:48ee05097750de0ff69ed5b7bbcf0732182fd57a24043dcc2a1da780a5ead3a5 \
+-    --hash=sha256:4bab1b2d6141fe7b32ae71dac905666ece4f94936efbfb13d55bb7739a3a6021 \
+-    --hash=sha256:4d4e98d6f3b8afed8bc8cd9718ec0cdf46661826beefb53fe8eafb37f2bf0362 \
+-    --hash=sha256:4d7fde5501b944f83b3e665e1b31343ff6e154b15560a16b7130ea1e594a4206 \
+-    --hash=sha256:4da3c38a2083ca4aaf9c2a36776cce3e9328e6647b10d118948f3cfb4913ffe4 \
+-    --hash=sha256:4e39364e726a8fff737309aff059ff67d8a8c8d5b677be7bb49a8b3e84b7e218 \
+-    --hash=sha256:4fd66214623f1b17501df9f0543bef0b833979ab5b6ded1e1d123222866aa8c9 \
+-    --hash=sha256:4fef17e1f8722c11587a6ef18e35902450221da0028e65dbaaa543619e68e48f \
+-    --hash=sha256:53b50b0e14084b8f7e29c5ce84c5af0f1160169b30d8a6914231d97d2fe297d4 \
+-    --hash=sha256:57ea77fb70a448ce87d18fca050193202a3da5e54598f6501ca5476fb66cfe02 \
+-    --hash=sha256:59e403b1cc5a676da8eaf31f6254801b7341b3e29efa85f92b48d272637e77be \
+-    --hash=sha256:5b192c6cf397e4455b11523c5cf2b18ed084c1bbd61b6c0926344d2129481972 \
+-    --hash=sha256:5f63aaf97afd9f6dec5b1a68e1b8da12bfccb4cb9a9a65c3e0b6c847849e7586 \
+-    --hash=sha256:63e0efbc991250c0b3143488fa57d95affcabbfc63c99c48d625dd37779aafe2 \
+-    --hash=sha256:6cc7923789694fd58f001cbcac7e47abc13af4d560ebbfcf3b41a8b1a0748124 \
+-    --hash=sha256:71e63adb0e1f1ed5d9e168f50a91ceb93ae6420731d222dc7da5c69409aa47aa \
+-    --hash=sha256:71f3db16e69b667b132e0f305a833d5497da302d801508cbb051ed9a9819da47 \
+-    --hash=sha256:844417969855fc7a41be124aafe83dc424592a7f77cd4501900c67307122b92c \
+-    --hash=sha256:8697ab6a080a5c46edaad50e2bc5bd8c7ca5c66442d24104fa44ec74910a8244 \
+-    --hash=sha256:87e4d4ab280b0c87424d47695bec2182caf8cfc17879ea78dab76680194abc13 \
+-    --hash=sha256:8aff7da9952a5ad1cef8e68017724d96c7b9a66e99e91d6252e1b133d67a7b10 \
+-    --hash=sha256:8ecc30f10465fa1e0ce13fd01d9e22c316e5053a719a8d915d4545a09a5ff677 \
+-    --hash=sha256:97d0d932803c1b164fde11cb542a9efcb1e0f63b184537cca65887147906ff48 \
+-    --hash=sha256:97db4c94a7db398a5bd636273324f0b3fd58b350bbbac8bb380ceb825a9b40f4 \
+-    --hash=sha256:9af678d6488357948f1f84c6cd1c1d397c014e1ae2f98ae082a44eb48f602624 \
+-    --hash=sha256:9ef6fe90aadef185c7b128859f40beb24720b4ecea95379fc9000931179c3a49 \
+-    --hash=sha256:9f78cf8fec5bd627f4082b8dfeac7871b43d7f3274904492a43dab39f18a19a0 \
+-    --hash=sha256:a028425d1b440c5d92a6be1e1a020739dfe67ea87d96c6dbe828c1b30041728b \
+-    --hash=sha256:a6082706765a95a6680d812e1daf1c0cfe8adec7831b3ff3b625693f3b461b1c \
+-    --hash=sha256:a8f5f8bc7ce7d59f08d9f99fa510c06496164a24cb5f3d34537dbd9ca30132e2 \
+-    --hash=sha256:aaea64f3f467d22e70eeed68bdccb3bc4f83f650446c4a03c59f2cba28a108db \
+-    --hash=sha256:ace6c58523302d3b97b6ac5c38a5298a54b473762b6be82726b4265c41029f92 \
+-    --hash=sha256:b3afcf569c15577a9fe64627292daa3e6b3a70f4fb77a5df246a87ec21681b94 \
+-    --hash=sha256:b6ef1979adc4bc243523f1a2ba91418030a8e29b0a99cbe7e0e2d6807d4dce6e \
+-    --hash=sha256:be4fa4f0af7fa18951f7ab3fc2148e223af211bf03f59e1c6034ec3f97f21d61 \
+-    --hash=sha256:c2d3dc759490128c5c1711a53eeaa8ee1d437fd0038ffd2b6008abf46db3f882 \
+-    --hash=sha256:c5d001196b89fa9cf0a4ab79766cd835b991a166e4b621ba95089edc50c429ff \
+-    --hash=sha256:cce9127885941bd28f080cecf1f1d288336b7e0d812c345b08be88b572796254 \
+-    --hash=sha256:cde1a448023ba7d5bb4c01c5afb48894380b5e4956e0627266526587ef4e535f \
+-    --hash=sha256:d4087e5c0209a0a8efe4de3303c234b9c44d1174161dcd851e8eea07c7560b32 \
+-    --hash=sha256:d8ea516b3726d190e1b4297e6f4e7a8650347ae053868a18163b4dd3641d1fff \
+-    --hash=sha256:e30ab17845bb9fa54ccf67fa4f9f5282652d54faa6d17452f47d0f369d038673 \
+-    --hash=sha256:e5c9b8f28e726e97d97696c826bc7bea5d71cecd63576dba92924a32c1961291 \
+-    --hash=sha256:ea407d4ccf5891d667d045fecae97a7a1e5e87b3b97f97ae1803c2e741130be0 \
+-    --hash=sha256:ea5c46eb2d3af39e806b986f4b09d5c2706a1f5afde3cbf7544ce6616127173c \
+-    --hash=sha256:eebdbdeef0094e4f5aefa20dcd4eb2368ab5e7a3b4edea27f1e7b2892e009cf9 \
+-    --hash=sha256:f01c4818b3fc9b0da8e096722a84318071eaa118df35f6ed2344da0e73a5444f \
+-    --hash=sha256:f36b7f32c7c0db4a719f1fc5824db4a9c6f8bd1a354debb91faf26ebf3a4c71e \
+-    --hash=sha256:f5d89a2ed90731df3be64bab0aa44f78bff39fdc9d71c291f4a8023aa46425b7 \
+-    --hash=sha256:ffe02797b5e9f3a9d8292ddcd289b474ad13e81ad83cd1891a240811f1d2cb81
+ ormsgpack==1.12.0 \
+     --hash=sha256:0f3981ba3cba80656012090337e548e597799e14b41e3d0b595ab5ab05a23d7f \
+     --hash=sha256:27579d45dc502ee736238e1024559cb0a01aa72a3b68827448b8edf6a2dcdc9c \
+diff --git a/scripts/ci/accepted_vulns.yaml b/scripts/ci/accepted_vulns.yaml
+index d501417..a41dd92 100644
+--- a/scripts/ci/accepted_vulns.yaml
++++ b/scripts/ci/accepted_vulns.yaml
+@@ -21,7 +21,10 @@
+ # WS-01.F5 (2026-12-22) fixed every filelock advisory (4.3.0, dev-only) and orjson PYSEC-2026-4404 (3.11.9).
+ # WS-13.F2 (2026-12-22, R-30) fixed both aiosmtplib advisories (5.1.3).
+ # WS-01.10 (2026-12-26) upgraded cryptography 46.0.7 -> 50.0.2 and removed its four entries.
+-# The 15 entries below stay open: 6 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
++# WS-01.F6 (2026-12-29) took orjson and langgraph-sdk out of both locks and every image ([tool.uv] in pyproject.toml) and
++# removed their four entries; a CRITICAL that can be reached is never accepted.
++# Of the 26 entries below, 2 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only and 15 are of the
++# images (last section).
+ # tests/build/test_mvp_005_dependency_lock.py::test_mvp_358_checkpoint_path_has_no_accepted_advisories forbids any
+ # entry for langgraph, langgraph-checkpoint or langchain-core: those advisories must be fixed, not accepted.
+ accepted:
+@@ -43,42 +46,6 @@ accepted:
+       and the slot-017 follow-up (WS-10).
+     owner: controller
+     expires: 2027-01-31
+-  - id: PYSEC-2026-4240
+-    target: langgraph-sdk
+-    reason: >-
+-      actions= mis-applied on resource-scoped auth decorators (LangGraph server auth; no repo code imports
+-      langgraph_sdk, grep 2026-11-03). Fixed in 0.4.4, but langgraph 1.0.10 requires langgraph-sdk>=0.3.0,<0.4.0;
+-      WS-01.F2 pins 0.3.15, which fixes PYSEC-2026-2575. Moves with a langgraph upgrade that admits langgraph-sdk
+-      0.4.x (1.1.0 still requires <0.4.0).
+-    owner: controller
+-    expires: 2027-01-31
+-  - id: PYSEC-2026-4403
+-    target: orjson
+-    reason: >-
+-      loads() key-cache hash collision can assign a value to the wrong field. No fixed release exists (2.0.10 through
+-      3.13.0, the latest on 2026-12-22, are affected). No repo code imports orjson (grep 2026-12-22); it arrives via
+-      langsmith, langgraph-sdk, langgraph-checkpoint-postgres and optionally bm25s, whose orjson paths (LangSmith
+-      tracing, RemoteGraph, PostgresStore, BM25 save/load) the repo does not use. Bump once orjson publishes a fix.
+-    owner: controller
+-    expires: 2027-01-31
+-  - id: PYSEC-2026-4405
+-    target: orjson
+-    reason: >-
+-      loads() reads a released memoryview. No fixed release exists (3.5.0 through 3.13.0 are affected). Needs a caller
+-      that passes a released memoryview; no repo code imports orjson (grep 2026-12-22). Bump once orjson
+-      publishes a fix.
+-    owner: controller
+-    expires: 2027-01-31
+-  - id: PYSEC-2026-4406
+-    target: orjson
+-    reason: >-
+-      dumps() writes closing brackets of nested arrays past the output buffer (heap overflow). No fixed release exists
+-      (3.10.6 through 3.13.0 are affected), and langgraph-checkpoint-postgres 3.1.1 needs orjson>=3.11.5. No repo code
+-      imports orjson (grep 2026-12-22); the library paths that call dumps (LangSmith tracing, RemoteGraph,
+-      PostgresStore, BM25 save) are not used. Do not turn on LangSmith tracing while this is open. Bump once orjson
+-      publishes a fix.
+-    owner: controller
+-    expires: 2027-01-31
+   # --- dev lock only (requirements-dev.lock) ------------------------------------------------------------------
+   - id: PYSEC-2026-1325
+     target: ecdsa
+@@ -143,3 +110,121 @@ accepted:
+       test-only for the frozen Kong auth_plugin tests (D-19); never in requirements.lock (test_mvp_359_312_security_floor).
+     owner: controller
+     expires: 2027-01-31
++  # --- images: the Debian 13 base (python:3.12-slim) ----------------------------------------------------------
++  # What is left of the first real scan (Trivy database of 2026-12-29, images of WS-01.F6): 15 findings, the same in the nine
++  # services, migrate and sops-tools. Debian has no fix for any of them. When Debian fixes one, take a newer digest of the
++  # base and remove the entry; an entry is never renewed for a finding that has a fix. "Our containers" below: uid 1000,
++  # every capability dropped, no-new-privileges (docker-compose.yml, tests/deploy/test_mvp_354_confinement.py);
++  # sops-tools runs as root, without a network, and only sops, age and the renderer.
++  - id: CVE-2026-76642
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) runs its X-mount
++      hooks after a failed mount helper. Our containers start none of its programs, no-new-privileges takes the
++      setuid bit from them, and /etc/fstab is empty.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-78408
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. util-linux, but not a library function that Python calls: nsenter --join-cgroup, run
++      by root, leaks a file descriptor. Our containers start none of its programs, no-new-privileges takes the
++      setuid bit from them, and /etc/fstab is empty.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-78409
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) with an
++      X-mount.subdir entry in fstab follows a symlink. Our containers start none of its programs,
++      no-new-privileges takes the setuid bit from them, and /etc/fstab is empty.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-78410
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) does not pin the
++      source of a restricted bind mount in fstab. Our containers start none of its programs, no-new-privileges
++      takes the setuid bit from them, and /etc/fstab is empty.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-91094
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. dpkg follows symlinks when it unpacks a source package (3.0 quilt). dpkg-source is
++      not in the images, and nothing installs or unpacks a package after the build.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-54369
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. libacl follows a symlink in a path that a privileged caller hands it. Only tar, sed
++      and coreutils link it; Python does not, and our containers have no privilege to lend.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-146838
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. glibc writes past a buffer in wcrtomb and wcsrtombs under the character set CP1255,
++      which only the locale yi_US has. The images hold the locales C, C.utf8 and POSIX only, LANG is C.UTF-8,
++      and no code of ours sets a locale.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2025-69720
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. Stack overflow in the program infocmp of ncurses when it prints a crafted terminal
++      description. Nothing of ours starts it.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-16742
++    target: solace/*
++    reason: >-
++      No fix in Debian 13. systemd-homed lets a local user add groups. The images hold only libsystemd0 and
++      libudev1, which util-linux needs, and no systemd-homed.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-9538
++    target: solace/*
++    reason: >-
++      No fix in Debian 13 (deferred). The Perl module Archive::Tar takes any size from a tar header. perl-base,
++      which Debian needs, does not contain that module, and nothing of ours starts Perl.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-147836
++    target: solace/*
++    reason: >-
++      No fix in Debian 13, not rated and not described yet. perl-base, which Debian needs; nothing of ours
++      starts Perl. Read the description when it is published.
++    owner: controller
++    expires: 2027-02-28
++  - id: CVE-2026-147837
++    target: solace/*
++    reason: >-
++      No fix in Debian 13, not rated and not described yet. perl-base, which Debian needs; nothing of ours
++      starts Perl. Read the description when it is published.
++    owner: controller
++    expires: 2027-02-28
++  - id: TEMP-0000000-071C74
++    target: solace/*
++    reason: >-
++      No fix in Debian 13, not rated yet. The LZMA2 encoder of liblzma can write wrong data. We compress one
++      file, the compiled crisis lexicon, at the build: write_compiled_lexicon reads it back and compares it with
++      the full load, or the build fails. A service that finds it damaged loads the lexicon in full.
++    owner: controller
++    expires: 2027-02-28
++  - id: TEMP-0000000-6EAC3E
++    target: solace/*
++    reason: >-
++      No fix in Debian 13, not rated yet. The x86 filter of liblzma can hang or write wrong data. We use the
++      default filter chain (LZMA2 only) and unpack only our own file, the compiled crisis lexicon, whose SHA-256
++      is checked first.
++    owner: controller
++    expires: 2027-02-28
++  - id: TEMP-0000000-BA0480
++    target: solace/*
++    reason: >-
++      No fix in Debian 13, not rated yet. The threaded encoder of liblzma, when it is started again. Python's
++      lzma module has only the encoder with one thread.
++    owner: controller
++    expires: 2027-02-28
+diff --git a/scripts/ci/supply_chain.py b/scripts/ci/supply_chain.py
+index 9e0e67a..6232d59 100644
+--- a/scripts/ci/supply_chain.py
++++ b/scripts/ci/supply_chain.py
+@@ -7,6 +7,8 @@
+   all --tag TAG                      the four above, stopping at the first failure
+ 
+ It fails closed: an audit or a scan that cannot run, or a report that is missing or unreadable, is a failure.
++The vulnerability database is downloaded once in a scan, and no image is read with a network. Behind a proxy that signs
++with a certificate of its own, name its bundle: `--ca-bundle FILE`, or the variable SSL_CERT_FILE.
+ `--locks-only` leaves the images out of `sbom` and `gate`, for a machine that cannot scan them; CI never passes it.
+ """
+ from __future__ import annotations
+@@ -47,6 +49,7 @@ NOT_GATING = frozenset({"LOW", "MEDIUM"})  # everything else gates, an unknown s
+ #: Trivy drops every severity that --severity does not name, and calls a finding without one UNKNOWN.
+ SCAN_SEVERITIES = ",".join(s for s in ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL") if s not in NOT_GATING)
+ TIMEOUT_SECONDS = 1800
++CA_IN_CONTAINER = "/ca-bundle.pem"
+ 
+ 
+ class SupplyChainError(Exception):
+@@ -166,10 +169,11 @@ def scanned_images() -> tuple[str, ...]:
+ # --- the tools ----------------------------------------------------------------------------------------------
+ 
+ 
+-def _run(cmd: Sequence[str], ok: tuple[int, ...] = (0,), capture: bool = True) -> subprocess.CompletedProcess:
++def _run(cmd: Sequence[str], ok: tuple[int, ...] = (0,), capture: bool = True,
++         env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+     try:
+         proc = subprocess.run(list(cmd), cwd=ROOT, capture_output=capture, text=True, encoding="utf-8",
+-                              timeout=TIMEOUT_SECONDS)
++                              timeout=TIMEOUT_SECONDS, env=env)
+     except (OSError, subprocess.TimeoutExpired) as exc:
+         raise SupplyChainError(f"cannot run {' '.join(cmd[:4])}: {type(exc).__name__}: {exc}") from exc
+     if proc.returncode not in ok:
+@@ -177,18 +181,28 @@ def _run(cmd: Sequence[str], ok: tuple[int, ...] = (0,), capture: bool = True) -
+     return proc
+ 
+ 
+-def _pip_audit(lock: str, fmt: str) -> subprocess.CompletedProcess:
++def ca_bundle(named: Path | None) -> Path | None:
++    """The CA bundle that the operator names. It is checked here: docker makes a directory of a path that is missing."""
++    path = named or (Path(os.environ["SSL_CERT_FILE"]) if os.environ.get("SSL_CERT_FILE") else None)
++    if path is not None and not path.is_file():
++        raise SupplyChainError(f"the CA bundle {path} is not a file")
++    return path.resolve() if path else None
++
++
++def _pip_audit(lock: str, fmt: str, ca: Path | None) -> subprocess.CompletedProcess:
+     # exit 1 means "vulnerabilities found"; any other non-zero code is a tool failure
+     return _run([sys.executable, "-m", "pip_audit", "-r", str(ROOT / lock), "--require-hashes", "--disable-pip",
+-                 "--no-deps", "-f", fmt, "--progress-spinner", "off"], ok=(0, 1))
++                 "--no-deps", "-f", fmt, "--progress-spinner", "off"], ok=(0, 1),
++                # its HTTP library does not read SSL_CERT_FILE
++                env={**os.environ, "REQUESTS_CA_BUNDLE": str(ca)} if ca else None)
+ 
+ 
+-def run_audit(reports: Path) -> None:
++def run_audit(reports: Path, ca: Path | None) -> None:
+     reports.mkdir(parents=True, exist_ok=True)
+     for lock in LOCKS:  # an earlier run's report must never stand in for this one
+         audit_report(reports, lock).unlink(missing_ok=True)
+     for lock in LOCKS:
+-        proc = _pip_audit(lock, "json")
++        proc = _pip_audit(lock, "json", ca)
+         findings = parse_pip_audit(proc.stdout)
+         if proc.returncode and not findings:
+             raise SupplyChainError(f"pip-audit of {lock} failed without a finding: {(proc.stderr or '')[-3000:]}")
+@@ -196,35 +210,47 @@ def run_audit(reports: Path) -> None:
+         print(f"audit {lock}: {len(findings)} finding(s)")
+ 
+ 
+-def _trivy(name: str, tag: str, cache: str, options: Sequence[str]) -> str:
++def _trivy(cache: str, docker_options: Sequence[str], options: Sequence[str]) -> str:
++    # as the caller, so that the files Trivy leaves in the cache can be removed again
++    user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
++    return _run(["docker", "run", "--rm", *user, "-v", f"{cache}:/cache", *docker_options,
++                 TRIVY_IMAGE, "image", "--cache-dir", "/cache", "--no-progress", *options]).stdout
++
++
++def _download_db(cache: str, ca: Path | None) -> None:
++    """The only step of Trivy with a network, and so the only one that gets the CA bundle."""
++    trust = ["-v", f"{ca}:{CA_IN_CONTAINER}:ro", "-e", f"SSL_CERT_FILE={CA_IN_CONTAINER}"] if ca else []
++    _trivy(cache, trust, ["--download-db-only"])
++
++
++def _trivy_image(name: str, tag: str, cache: str, options: Sequence[str]) -> str:
+     """Trivy reads the image from a `docker save` tar mounted read-only: it never gets the Docker socket."""
+     with tempfile.TemporaryDirectory() as work:
+         _run(["docker", "save", "-o", str(Path(work) / "image.tar"), image_ref(name, tag)])
+-        # as the caller, so that the files Trivy leaves in the cache can be removed again
+-        user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
+-        return _run(["docker", "run", "--rm", *user, "-v", f"{work}:/scan:ro", "-v", f"{cache}:/cache",
+-                     TRIVY_IMAGE, "image", "--input", "/scan/image.tar", "--cache-dir", "/cache",
+-                     "--no-progress", *options]).stdout
++        return _trivy(cache, ["--network", "none", "-v", f"{work}:/scan:ro"],
++                      ["--input", "/scan/image.tar", *options])
+ 
+ 
+-def run_scan(tag: str, reports: Path) -> None:
++def run_scan(tag: str, reports: Path, ca: Path | None) -> None:
+     reports.mkdir(parents=True, exist_ok=True)
+     for name in scanned_images():
+         scan_report(reports, name).unlink(missing_ok=True)
+     for name, dockerfile in EXTRA_IMAGES.items():
+         _run(["docker", "build", "-f", dockerfile, "-t", image_ref(name, tag), "."], capture=False)
+     with tempfile.TemporaryDirectory() as cache:
++        _download_db(cache, ca)
+         for name in scanned_images():
+-            text = _trivy(name, tag, cache, ["--scanners", "vuln", "--severity", SCAN_SEVERITIES, "-f", "json"])
++            text = _trivy_image(name, tag, cache, [
++                "--skip-db-update", "--scanners", "vuln", "--severity", SCAN_SEVERITIES, "-f", "json"])
+             findings = parse_trivy(text, IMAGE_PREFIX + name)
+             scan_report(reports, name).write_text(text, encoding="utf-8")
+             print(f"scan {name}: {len(findings)} finding(s)")
+ 
+ 
+-def run_sbom(out: Path, tag: str, locks_only: bool) -> None:
++def run_sbom(out: Path, tag: str, locks_only: bool, ca: Path | None) -> None:
+     out.mkdir(parents=True, exist_ok=True)
+     for lock in LOCKS:
+-        text = _pip_audit(lock, "cyclonedx-json").stdout
++        text = _pip_audit(lock, "cyclonedx-json", ca).stdout
+         _check_cyclonedx(text, lock)
+         (out / f"{lock}.cdx.json").write_text(text, encoding="utf-8")
+         print(f"sbom {lock}")
+@@ -232,7 +258,7 @@ def run_sbom(out: Path, tag: str, locks_only: bool) -> None:
+         return
+     with tempfile.TemporaryDirectory() as cache:
+         for name in scanned_images():
+-            text = _trivy(name, tag, cache, ["-f", "cyclonedx"])
++            text = _trivy_image(name, tag, cache, ["-f", "cyclonedx"])
+             _check_cyclonedx(text, name)
+             (out / f"image-{name}.cdx.json").write_text(text, encoding="utf-8")
+             print(f"sbom {name}")
+@@ -268,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
+     parser.add_argument("--reports", type=Path, default=REPORTS)
+     parser.add_argument("--out", type=Path, help="SBOM directory (default: <reports>/sbom)")
+     parser.add_argument("--locks-only", action="store_true", help="sbom and gate: leave the images out")
++    parser.add_argument("--ca-bundle", type=Path, help="CA bundle to trust in place of the usual one, for a proxy that "
++                        "signs with its own certificate (default: the variable SSL_CERT_FILE)")
+     args = parser.parse_args(argv)
+     if args.command in ("scan", "all") and not args.tag:
+         parser.error(f"{args.command} needs --tag")
+@@ -277,12 +305,13 @@ def main(argv: list[str] | None = None) -> int:
+         parser.error("all scans the images; --locks-only is for sbom and gate")
+     reports, out = args.reports.resolve(), args.out or args.reports / "sbom"
+     try:
++        ca = ca_bundle(args.ca_bundle) if args.command != "gate" else None
+         if args.command in ("audit", "all"):
+-            run_audit(reports)
++            run_audit(reports, ca)
+         if args.command in ("scan", "all"):
+-            run_scan(args.tag, reports)
++            run_scan(args.tag, reports, ca)
+         if args.command in ("sbom", "all"):
+-            run_sbom(out.resolve(), args.tag, args.locks_only)
++            run_sbom(out.resolve(), args.tag, args.locks_only, ca)
+         if args.command in ("gate", "all"):
+             return run_gate(reports, args.locks_only, date.today())
+     except SupplyChainError as exc:
+diff --git a/services/analytics-service/Dockerfile b/services/analytics-service/Dockerfile
+index 3f6ae15..00ee80e 100644
+--- a/services/analytics-service/Dockerfile
++++ b/services/analytics-service/Dockerfile
+@@ -1,7 +1,7 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/analytics-service/Dockerfile .
+ # The hyphenated service dir is not an importable package, so it runs as top-level main:app (REV-31).
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -10,10 +10,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -28,6 +29,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+     SERVICE_NAME=analytics-service SERVICE_PORT=8009
+ USER appuser
+ EXPOSE 8009
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/diagnosis_service/Dockerfile b/services/diagnosis_service/Dockerfile
+index b6e09a6..b223e75 100644
+--- a/services/diagnosis_service/Dockerfile
++++ b/services/diagnosis_service/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/diagnosis_service/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -14,10 +14,11 @@ COPY src/solace_common/ ./src/solace_common/
+ COPY src/solace_clinical/ ./src/solace_clinical/
+ RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -32,6 +33,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=diagnosis-service SERVICE_PORT=8004
+ USER appuser
+ EXPOSE 8004
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/memory_service/Dockerfile b/services/memory_service/Dockerfile
+index 01d9191..4904e3a 100644
+--- a/services/memory_service/Dockerfile
++++ b/services/memory_service/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/memory_service/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -14,10 +14,11 @@ COPY src/solace_common/ ./src/solace_common/
+ COPY src/solace_clinical/ ./src/solace_clinical/
+ RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -32,6 +33,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=memory-service SERVICE_PORT=8005
+ USER appuser
+ EXPOSE 8005
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/notification-service/Dockerfile b/services/notification-service/Dockerfile
+index 9350917..6090e06 100644
+--- a/services/notification-service/Dockerfile
++++ b/services/notification-service/Dockerfile
+@@ -1,7 +1,7 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/notification-service/Dockerfile .
+ # The service's own src/ is merged over the shared src/ (REV-31 dual import root) and runs as src.main:app.
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -10,10 +10,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -27,6 +28,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=notification-service SERVICE_PORT=8003
+ USER appuser
+ EXPOSE 8003
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/orchestrator_service/Dockerfile b/services/orchestrator_service/Dockerfile
+index 05e96e6..2728f52 100644
+--- a/services/orchestrator_service/Dockerfile
++++ b/services/orchestrator_service/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/orchestrator_service/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -14,10 +14,11 @@ COPY src/solace_common/ ./src/solace_common/
+ COPY src/solace_clinical/ ./src/solace_clinical/
+ RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -32,6 +33,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=orchestrator-service SERVICE_PORT=8000 LANGGRAPH_STRICT_MSGPACK=true
+ USER appuser
+ EXPOSE 8000
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--timeout-graceful-shutdown", "25", "--ws-max-size", "16384"]
+diff --git a/services/personality_service/Dockerfile b/services/personality_service/Dockerfile
+index 4cefe62..8675bf6 100644
+--- a/services/personality_service/Dockerfile
++++ b/services/personality_service/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/personality_service/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -9,10 +9,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -26,6 +27,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=personality-service SERVICE_PORT=8007
+ USER appuser
+ EXPOSE 8007
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/safety_service/Dockerfile b/services/safety_service/Dockerfile
+index 6be00ad..273998b 100644
+--- a/services/safety_service/Dockerfile
++++ b/services/safety_service/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/safety_service/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -14,10 +14,11 @@ COPY src/solace_common/ ./src/solace_common/
+ COPY src/solace_clinical/ ./src/solace_clinical/
+ RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -32,6 +33,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=safety-service SERVICE_PORT=8002
+ USER appuser
+ EXPOSE 8002
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/therapy_service/Dockerfile b/services/therapy_service/Dockerfile
+index 156601e..a9556fe 100644
+--- a/services/therapy_service/Dockerfile
++++ b/services/therapy_service/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/therapy_service/Dockerfile .
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -14,10 +14,11 @@ COPY src/solace_common/ ./src/solace_common/
+ COPY src/solace_clinical/ ./src/solace_clinical/
+ RUN PYTHONPATH=/build/src /opt/venv/bin/python -c "from solace_clinical.lexicon import write_compiled_lexicon; write_compiled_lexicon()"
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -32,6 +33,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=therapy-service SERVICE_PORT=8006
+ USER appuser
+ EXPOSE 8006
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/services/user-service/Dockerfile b/services/user-service/Dockerfile
+index 0b9b8f8..da51997 100644
+--- a/services/user-service/Dockerfile
++++ b/services/user-service/Dockerfile
+@@ -1,7 +1,7 @@
+ # syntax=docker/dockerfile:1.7
+ # Build context: repository root.  docker build -f services/user-service/Dockerfile .
+ # The service's own src/ is merged over the shared src/ (REV-31 dual import root) and runs as src.main:app.
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
+ COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
+ WORKDIR /build
+ COPY requirements.lock ./requirements.lock
+@@ -10,10 +10,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
+ COPY docker/entrypoint.sh /build/entrypoint.sh
+ RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
+ 
+-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
++FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
++# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
+ RUN groupadd --gid 1000 appuser \
+  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
++ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
+ COPY --from=builder /opt/venv /opt/venv
+ COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
+ WORKDIR /app
+@@ -28,6 +29,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
+     SERVICE_NAME=user-service SERVICE_PORT=8001
+ USER appuser
+ EXPOSE 8001
+-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
++HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
+ ENTRYPOINT ["/app/docker/entrypoint.sh"]
+ CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
+diff --git a/tests/build/test_mvp_113_supply_chain.py b/tests/build/test_mvp_113_supply_chain.py
+index 657eb23..81bc0cc 100644
+--- a/tests/build/test_mvp_113_supply_chain.py
++++ b/tests/build/test_mvp_113_supply_chain.py
+@@ -380,7 +380,7 @@ def test_mvp_113_scan_uses_a_pinned_trivy_without_the_docker_socket(tmp_path: Pa
+                       ["docker", "build", "-f", "deploy/sops/Dockerfile", "-t", "solace/sops-tools:ci", "."]]
+     saves = [c[-1] for c in calls if c[:2] == ["docker", "save"]]
+     assert saves == [f"solace/{n}:ci" for n in sc.scanned_images()]
+-    runs = [c for c in calls if c[:2] == ["docker", "run"]]
++    runs = [c for c in calls if c[:2] == ["docker", "run"] and "--input" in c]
+     assert len(runs) == len(sc.scanned_images())
+     for run in runs:
+         assert sc.TRIVY_IMAGE in run and not any("docker.sock" in a for a in run)
+@@ -437,6 +437,7 @@ def test_mvp_113_sbom_is_cyclonedx_for_each_lock_and_image(tmp_path: Path, monke
+     assert sc.main(["sbom", "--out", str(tmp_path), "--tag", "ci"]) == 0
+     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+         [f"{lock}.cdx.json" for lock in sc.LOCKS] + [f"image-{n}.cdx.json" for n in sc.scanned_images()])
++    assert not any("--download-db-only" in c for c in calls)  # an SBOM needs no vulnerability database
+     audits = [c for c in calls if c[1:3] == ["-m", "pip_audit"]]
+     assert [c[c.index("-f") + 1] for c in audits] == ["cyclonedx-json"] * len(sc.LOCKS)
+     assert all(c[c.index("-f") + 1] == "cyclonedx" for c in calls if c[:2] == ["docker", "run"])
+@@ -450,6 +451,93 @@ def test_mvp_113_an_sbom_that_is_not_cyclonedx_fails(tmp_path: Path, monkeypatch
+     assert list(tmp_path.iterdir()) == []
+ 
+ 
++# --- one download of the database, and a proxy with its own certificate (WS-01.F6) ----------------------------
++
++
++def test_ws01f6_the_database_is_downloaded_once_and_no_scan_has_a_network(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 0
++    runs = [c for c in calls if c[:2] == ["docker", "run"]]
++    assert ["--download-db-only" in r for r in runs] == [True] + [False] * len(sc.scanned_images())
++    cache = next(a for a in runs[0] if a.endswith(":/cache"))
++    for run in runs[1:]:
++        assert cache in run and "--skip-db-update" in run
++        assert run[run.index("--network") + 1] == "none"
++    assert "--network" not in runs[0]
++
++
++def test_ws01f6_a_failed_download_of_the_database_stops_the_scan(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++
++    def run(cmd, **kwargs):
++        calls.append(list(cmd))
++        return subprocess.CompletedProcess(cmd, int("--download-db-only" in cmd), json.dumps(TRIVY_OK), "x509")
++
++    _clean_reports(tmp_path)
++    monkeypatch.setattr(sc.subprocess, "run", run)
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 1
++    assert not any("--input" in c for c in calls)
++    assert not any(sc.scan_report(tmp_path, n).exists() for n in sc.scanned_images())
++
++
++@pytest.mark.parametrize("how", ["option", "variable", "both"])
++def test_ws01f6_the_named_ca_bundle_reaches_what_goes_out(tmp_path: Path, monkeypatch, how: str) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++
++    def run(cmd, **kwargs):
++        calls.append((list(cmd), kwargs.get("env") or {}))
++        text = {"bomFormat": "CycloneDX"} if "cyclonedx" in str(cmd) else AUDIT_OK if "pip_audit" in cmd else TRIVY_OK
++        return subprocess.CompletedProcess(cmd, 0, json.dumps(text), "")
++
++    bundle, other = tmp_path / "proxy-ca.pem", tmp_path / "other.pem"
++    bundle.write_text("synthetic", encoding="utf-8")
++    other.write_text("synthetic", encoding="utf-8")
++    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
++    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
++    if how != "option":
++        monkeypatch.setenv("SSL_CERT_FILE", str(bundle if how == "variable" else other))
++    option = [] if how == "variable" else ["--ca-bundle", str(bundle)]
++    monkeypatch.setattr(sc.subprocess, "run", run)
++    sc.main(["all", "--tag", "ci", "--reports", str(tmp_path / "r"), *option])
++    audits = [env for cmd, env in calls if "pip_audit" in cmd]
++    assert audits and all(env["REQUESTS_CA_BUNDLE"] == str(bundle) for env in audits)
++    downloads = [cmd for cmd, _ in calls if "--download-db-only" in cmd]
++    assert len(downloads) == 1
++    mount = next(a for a in downloads[0] if a.startswith(f"{bundle}:"))
++    inside = mount.removeprefix(f"{bundle}:").removesuffix(":ro")
++    assert mount.endswith(":ro") and f"SSL_CERT_FILE={inside}" in downloads[0]
++    # only the bundle changes: no check is off, and what has no network does not get it
++    assert not any(re.search("insecure|skip.tls|no.verify", a, re.I) for cmd, _ in calls for a in cmd)
++    assert not any(str(bundle) in a for cmd, _ in calls if "--input" in cmd for a in cmd)
++
++
++def test_ws01f6_without_a_bundle_nothing_is_mounted(tmp_path: Path, monkeypatch) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 0
++    assert not any("SSL_CERT_FILE" in a for c in calls for a in c)
++
++
++def test_ws01f6_a_bundle_that_is_not_there_is_a_failure(tmp_path: Path, monkeypatch, capsys) -> None:
++    from scripts.ci import supply_chain as sc
++
++    calls: list = []
++    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
++    # docker would make a directory of that name on the host, and Trivy would then trust nothing
++    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path), "--ca-bundle", str(tmp_path / "no.pem")]) == 1
++    assert calls == [] and "no.pem" in capsys.readouterr().err
++
++
+ # --- the cryptography upgrade (ledger ruling: part of this task) ---------------------------------------------
+ 
+ 
+diff --git a/tests/build/test_ws01_f6_image_findings.py b/tests/build/test_ws01_f6_image_findings.py
+new file mode 100644
+index 0000000..c112288
+--- /dev/null
++++ b/tests/build/test_ws01_f6_image_findings.py
+@@ -0,0 +1,250 @@
++"""WS-01.F6: what the first real scan of our images found, and what keeps it out."""
++from __future__ import annotations
++
++import http.server
++import json
++import re
++import shutil
++import subprocess
++import sys
++import threading
++import tomllib
++from pathlib import Path
++
++import pytest
++
++from scripts.ci import dockerfiles
++from scripts.ci.images import IMAGES, probe_env
++
++ROOT = Path(__file__).resolve().parents[2]
++CLOUD = ROOT / "docs/mvp/exec-state/tools/cloud/images"
++APP_IMAGES = [i for i in IMAGES if i.module]
++SOPS, BACKUP = "deploy/sops/Dockerfile", "deploy/backup/Dockerfile"
++SLIM = sorted([*(i.dockerfile for i in IMAGES), SOPS])  # the shipped images on the Debian base
++#: The packages of the base that no code of ours uses, and that the scan had findings in.
++UNUSED = {"apt", "libapt-pkg7.0", "libseccomp2", "sqv", "libsqlite3-0", "liblastlog2-2"}
++#: In no image and in no lock: each has a finding that cannot be fixed at our pins, and nothing of ours needs it.
++EXCLUDED = {"orjson": "orjson", "langgraph-sdk": "langgraph_sdk"}
++PURGE = re.compile(r"dpkg --purge --force-remove-protected --force-depends ([a-z0-9. -]+)")
++
++
++def _text(path: str) -> str:
++    return (ROOT / path).read_text(encoding="utf-8")
++
++
++def _runtime(path: str) -> str:
++    """The text of the final stage, from its FROM."""
++    return re.split(r"(?m)^(?=FROM )", _text(path))[-1]
++
++
++# --- the base -----------------------------------------------------------------------------------------------------
++
++
++def test_one_python_base_for_every_image_and_for_the_cloud_stand_in() -> None:
++    pins = {ref for path in (*SLIM, "infrastructure/test/stub-oidc/Dockerfile")
++            for ref in dockerfiles.parse(ROOT / path).from_images if ref.startswith("python:")}
++    assert len(pins) == 1, pins
++    base = pins.pop()
++    policy = json.loads((CLOUD / "source-policy.json").read_text(encoding="utf-8"))
++    assert f"docker-image://docker.io/library/{base}" in {r["selector"]["identifier"] for r in policy["rules"]}
++    assert dockerfiles.parse(CLOUD / "base/Dockerfile").from_images[-1] == base
++
++
++@pytest.mark.parametrize("path", SLIM)
++def test_no_image_installs_a_debian_package_or_curl(path: str) -> None:
++    code = "\n".join(line for line in _text(path).splitlines() if not line.lstrip().startswith("#"))
++    assert "apt-get" not in code and not re.search(r"\bcurl\b", code)
++
++
++@pytest.mark.parametrize("path", SLIM)
++def test_each_runtime_stage_drops_the_unused_packages_as_root(path: str) -> None:
++    stage = _runtime(path)
++    purge = PURGE.search(stage)
++    assert purge and set(purge[1].split()) == UNUSED
++    assert "USER " not in stage[:purge.start()]
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_pinned_base_works_without_the_unused_packages() -> None:
++    base = dockerfiles.parse(ROOT / SLIM[0]).from_images[-1]
++    purge = PURGE.search(_runtime(SLIM[0]))
++    assert purge
++    script = "\n".join((
++        "set -eu", purge[0], "ldconfig", "echo ---", "dpkg-query -W -f '${Package}\\n'", "echo ---",
++        "python -c 'import bz2, ctypes, curses, lzma, readline, ssl, uuid, zlib; ssl.create_default_context()'",
++        # the programs of the entry script, and useradd, that miss a library now
++        'for f in sh env sed sort cat tr wc groupadd useradd; do ldd "$(command -v $f)"; done | grep "not found" || true'))
++    done = subprocess.run(["docker", "run", "--rm", "--network", "none", base, "sh", "-c", script],  # noqa: S603, S607
++                          capture_output=True, text=True, timeout=600)
++    assert done.returncode == 0, done.stderr[-2000:]
++    _, installed, rest = done.stdout.split("---\n")
++    assert len(installed.split()) > 50 and not UNUSED & set(installed.split())
++    assert rest == ""
++
++
++# --- the healthcheck, without curl ----------------------------------------------------------------------------------
++
++
++def _healthcheck(path: str) -> str:
++    check = dockerfiles.parse(ROOT / path).healthcheck
++    assert check
++    return check.split(" CMD ", 1)[1]
++
++
++def _probe(command: str, port: int) -> int:
++    # `python` is the one of the image's venv; here it is the one that runs the tests
++    return subprocess.run(["sh", "-c", command], env={"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
++                          "SERVICE_PORT": str(port)}, capture_output=True, timeout=30).returncode
++
++
++def test_every_service_has_the_same_healthcheck() -> None:
++    assert len({_healthcheck(i.dockerfile) for i in APP_IMAGES}) == 1
++
++
++@pytest.mark.parametrize(("status", "code"), [(200, 0), (404, 1), (500, 1), (503, 1)])
++def test_the_healthcheck_reports_the_answer_of_live(status: int, code: int) -> None:
++    asked = []
++
++    class Handler(http.server.BaseHTTPRequestHandler):
++        def do_GET(self) -> None:
++            asked.append(self.path)
++            self.send_response(status)
++            self.end_headers()
++
++        def log_message(self, *args: object) -> None:
++            pass
++
++    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
++        threading.Thread(target=server.serve_forever, daemon=True).start()
++        try:
++            assert _probe(_healthcheck(APP_IMAGES[0].dockerfile), server.server_port) == code
++        finally:
++            server.shutdown()
++        port = server.server_port
++    assert asked == ["/live"]
++    assert _probe(_healthcheck(APP_IMAGES[0].dockerfile), port) == 1  # nobody listens any more
++
++
++def test_no_runbook_runs_curl_in_an_image_of_ours() -> None:
++    names = "|".join(re.escape(i.name) for i in IMAGES)
++    for path in sorted((ROOT / "docs").glob("*.md")) + sorted((ROOT / "docs/runbooks").glob("*.md")):
++        hits = re.findall(rf"(?:exec|run) [^\n|]*\b(?:{names}) curl\b", path.read_text(encoding="utf-8"))
++        assert hits == [], path.name
++
++
++# --- orjson and langgraph-sdk ----------------------------------------------------------------------------------------
++
++
++def test_the_locks_leave_the_unfixable_packages_out() -> None:
++    for name in ("requirements.lock", "requirements-dev.lock"):
++        pinned = set(re.findall(r"^([A-Za-z0-9][\w.-]*)", _text(name), re.M))
++        assert "langgraph" in pinned and not set(EXCLUDED) & pinned, name
++    # uv reads this at every compile, so a recompile keeps them out too
++    overrides = tomllib.loads(_text("pyproject.toml"))["tool"]["uv"]["override-dependencies"]
++    assert sorted(overrides) == sorted(f"{name} ; python_version < '3'" for name in EXCLUDED)
++
++
++#: what a blocked import raises is what a missing package raises: ImportError
++BLOCK = f"import sys; sys.modules.update(dict.fromkeys({[*EXCLUDED.values(), 'sqlite3', '_sqlite3']!r}));"
++
++
++def _python(code: str, app: Path | None = None, pythonpath: str | None = None) -> subprocess.CompletedProcess:
++    env = {"PATH": "/usr/bin:/bin", "ENVIRONMENT": "test", "TELEMETRY_ENABLED": "false", **probe_env(),
++           "PYTHONPATH": pythonpath or f"{ROOT}:{ROOT / 'src'}"}
++    return subprocess.run([sys.executable, "-c", BLOCK + code], cwd=app or ROOT, env=env, capture_output=True,
++                          text=True, timeout=300)
++
++
++@pytest.mark.parametrize("image", IMAGES, ids=lambda i: i.name)
++def test_every_image_imports_without_the_excluded_packages(image, tmp_path: Path) -> None:
++    df = dockerfiles.parse(ROOT / image.dockerfile)
++    app = dockerfiles.replicate_runtime_layout(df, ROOT, tmp_path / "app", dockerignore=ROOT / ".dockerignore")
++    for module in filter(None, (image.module, *image.probes)):
++        done = _python(f"import {module}", app, dockerfiles.pythonpath_for(df, app))
++        assert done.returncode == 0, done.stderr[-2000:]
++    shutil.rmtree(app)
++
++
++def test_the_libraries_that_wanted_orjson_use_the_standard_library() -> None:
++    done = _python("""
++import json
++import bm25s, langchain_core.tracers.langchain
++from bm25s.utils import json_functions
++from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
++from langgraph.graph import StateGraph
++from langsmith._internal import _orjson, _serde
++deep = []
++for _ in range(200):  # nested arrays: what overflows the buffer of orjson.dumps
++    deep = [deep]
++assert _orjson.loads.__module__ == _orjson.dumps.__module__ == 'langsmith._internal._orjson'
++assert json.loads(_serde.dumps_json({'a': deep})) == {'a': deep}
++assert json_functions.loads(json_functions.dumps({'a': deep})) == {'a': deep}
++""")
++    assert done.returncode == 0, done.stderr[-2000:]
++
++
++def test_no_code_of_ours_imports_an_excluded_package() -> None:
++    names = "|".join([*EXCLUDED.values(), "sqlite3", "aiosqlite"])
++    hits = [p.relative_to(ROOT).as_posix() for base in ("src", "services", "scripts", "migrations", "infrastructure")
++            for p in (ROOT / base).rglob("*.py")
++            if re.search(rf"^\s*(?:import|from)\s+(?:{names})\b", p.read_text(encoding="utf-8"), re.M)]
++    assert hits == []
++
++
++# --- the Go programs: built from pinned sources with a fixed Go ---------------------------------------------------------
++
++GO_BASE = re.compile(r"golang:1\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}")
++
++
++def _go_mod(path: str) -> dict[str, str]:
++    return dict(re.findall(r"^\s*(?:require )?([\w./-]+\.[\w./-]+) (v\S+)", _text(path), re.M))
++
++
++def _version(text: str) -> tuple[int, ...]:
++    return tuple(int(n) for n in re.findall(r"\d+", text.split("-")[0]))
++
++
++@pytest.mark.parametrize(("path", "module"), [(SOPS, "deploy/sops"), (BACKUP, "deploy/backup/gosu")])
++def test_the_go_programs_are_built_from_a_checked_module_file(path: str, module: str) -> None:
++    text = _text(path)
++    go = dockerfiles.parse(ROOT / path).from_images[0]
++    assert GO_BASE.fullmatch(go) and _version(go.split(":")[1]) >= (1, 27, 5)
++    assert f"COPY {module}/go.mod {module}/go.sum " in text
++    assert "GONOSUMDB" not in text and "GOFLAGS" not in text and "GONOSUMCHECK" not in text and "GOPROXY" not in text
++    sums, wanted = _text(f"{module}/go.sum"), _go_mod(f"{module}/go.mod")
++    assert wanted and all(f"{name} {version}/go.mod h1:" in sums for name, version in wanted.items())
++    policy = json.loads((CLOUD / "source-policy.json").read_text(encoding="utf-8"))
++    assert f"docker-image://docker.io/library/{go}" in {r["selector"]["identifier"] for r in policy["rules"]}
++
++
++def test_sops_and_age_are_the_pinned_versions_on_fixed_modules() -> None:
++    have, tools = _go_mod("deploy/sops/go.mod"), json.loads(_text("deploy/sops/tools.json"))
++    assert have["github.com/getsops/sops/v3"] == f"v{tools['sops']['version']}"  # deploy/render_secrets.py checks it
++    assert have["filippo.io/age"] == f"v{tools['age']['version']}"
++    for name, fixed in {"github.com/go-jose/go-jose/v4": "4.1.6", "golang.org/x/crypto": "0.59.0", "golang.org/x/net": "0.64.0",
++                        "golang.org/x/text": "0.41.0", "google.golang.org/grpc": "1.83.2"}.items():
++        assert _version(have[name]) >= _version(fixed), name
++
++
++def test_the_backup_image_upgrades_alpine_and_replaces_gosu() -> None:
++    stage = _runtime(BACKUP)
++    assert re.search(r"apk upgrade --no-cache && apk add --no-cache gnupg aws-cli", stage)
++    assert re.search(r"^COPY --from=\w+ /out/gosu /usr/local/bin/gosu$", stage, re.M)
++
++
++# --- the accepted findings ----------------------------------------------------------------------------------------------
++
++
++def test_no_acceptance_is_left_for_what_is_no_longer_there() -> None:
++    from scripts.ci.supply_chain import ACCEPTED, load_acceptances
++
++    assert [a.id for a in load_acceptances(ACCEPTED) if a.target in EXCLUDED] == []
++
++
++def test_every_acceptance_of_an_image_finding_says_why_it_cannot_be_reached() -> None:
++    from scripts.ci.supply_chain import ACCEPTED, IMAGE_PREFIX, load_acceptances
++
++    ours = [a for a in load_acceptances(ACCEPTED) if a.target.startswith(IMAGE_PREFIX)]
++    assert ours and all("no fix" in a.reason.lower() and len(a.reason) > 80 for a in ours)
++    assert len({(a.id, a.target) for a in ours}) == len(ours)
+diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
+index ea5b13c..0c11594 100644
+--- a/tests/deploy/test_mvp_348_secrets_store.py
++++ b/tests/deploy/test_mvp_348_secrets_store.py
+@@ -170,9 +170,10 @@ def test_the_tools_image_installs_the_runtime_locks_pins():
+ def test_the_tools_image_holds_no_repository_code_and_no_secret():
+     text = (REPO / "deploy/sops/Dockerfile").read_text(encoding="utf-8")
+     base = re.search(r"^FROM (\S+)", (REPO / "services/user-service/Dockerfile").read_text(encoding="utf-8"), re.M).group(1)
+-    assert set(re.findall(r"^FROM (\S+)", text, re.M)) == {base} and "@sha256:" in base
++    go, *rest = re.findall(r"^FROM (\S+)", text, re.M)   # WS-01.F6: the first stage only builds sops and age
++    assert rest == [base] and "@sha256:" in base and re.fullmatch(r"golang:\S+@sha256:[0-9a-f]{64}", go)
+     copied = [word for line in re.findall(r"^(?:COPY|ADD) (.*)$", text, re.M) for word in line.split()[:-1]]
+-    assert sorted(copied) == ["deploy/sops/install_tools.sh", "deploy/sops/requirements.txt", "deploy/sops/tools.json"]
++    assert sorted(copied) == ["--from=tools", "/out/", "deploy/sops/go.mod", "deploy/sops/go.sum", "deploy/sops/requirements.txt"]
+     assert "--require-hashes" in text
+ 
+ 

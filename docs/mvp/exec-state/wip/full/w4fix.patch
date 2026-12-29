@@ -26,6 +26,62 @@ index fae6a83..c080691 100644
  # --- memory ---
  # secret: no | required in strict: no | format: bool | Weaviate writes and vector retrieval (D-04), development only; a strict memory service refuses to start with true. In dev true needs the vector profile (docker compose --profile vector), otherwise retrieval stays keyword/BM25.
  WEAVIATE_ENABLED=false
+diff --git a/.github/workflows/cd.yml b/.github/workflows/cd.yml
+index 92eb031..b713696 100644
+--- a/.github/workflows/cd.yml
++++ b/.github/workflows/cd.yml
+@@ -66,10 +66,28 @@ jobs:
+         run: |
+           echo "images=$(python scripts/ci/build_images.py --list-json --all | python -c "import json,sys;print(json.dumps([i['name'] for i in json.load(sys.stdin)]))")" >> "$GITHUB_OUTPUT"
+ 
++  # A release is published only from a commit that CI has passed. CD runs no test itself, and CI does not run on tags.
++  ci-green:
++    name: CI passed for this commit
++    runs-on: ubuntu-latest
++    permissions:
++      contents: read
++      actions: read
++    steps:
++      - name: Require a green CI run of this commit
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++        run: |
++          COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --status success --json event --jq 'map(select(.event != "pull_request")) | length')
++          if [[ "$COUNT" -eq 0 ]]; then
++            echo "::error::No green CI run for commit ${GITHUB_SHA}. Run CI on this commit, then run CD again."
++            exit 1
++          fi
++
+   publish:
+     name: Build & Push (${{ matrix.image }})
+     runs-on: ubuntu-latest
+-    needs: [plan]
++    needs: [plan, ci-green]
+     if: github.event_name == 'push' || github.event.inputs.publish_images == 'true'
+     strategy:
+       fail-fast: false
+@@ -131,8 +149,8 @@ jobs:
+   deployment-manifest:
+     name: Prepare Deployment Manifest
+     runs-on: ubuntu-latest
+-    needs: [plan, publish]
+-    if: always() && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
++    needs: [plan, ci-green, publish]
++    if: always() && needs.ci-green.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+     steps:
+       - uses: actions/checkout@v4
+ 
+@@ -141,5 +159,8 @@ jobs:
+           echo "### 🚀 CD Deployment Manifest" >> $GITHUB_STEP_SUMMARY
+           echo "- **Release Tag**: \`${{ needs.plan.outputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+           echo "- **Commit**: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+-          echo "- **Images Built & Tagged**: Available in GHCR under \`${{ env.REGISTRY }}/${{ github.repository_owner }}/solace-*\`" >> $GITHUB_STEP_SUMMARY
+-          echo "- **Strict Overlay**: Verified against \`docker-compose.prod.yml\`" >> $GITHUB_STEP_SUMMARY
++          if [[ "${{ needs.publish.result }}" == "success" ]]; then
++            echo "- **Images Built & Tagged**: Available in GHCR under \`${{ env.REGISTRY }}/${{ github.repository_owner }}/solace-*\`" >> $GITHUB_STEP_SUMMARY
++          else
++            echo "- **Images**: not published by this run" >> $GITHUB_STEP_SUMMARY
++          fi
 diff --git a/deploy/aws/__init__.py b/deploy/aws/__init__.py
 new file mode 100644
 index 0000000..69ebd35
@@ -13502,6 +13558,57 @@ index 9cfc0ac..5e9330b 100644
          except Exception as e:
              logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
              result.degraded.append("llm_unavailable")
+diff --git a/services/diagnosis_service/tests/test_batch_5_2.py b/services/diagnosis_service/tests/test_batch_5_2.py
+index 0fcd4c4..ee1159d 100644
+--- a/services/diagnosis_service/tests/test_batch_5_2.py
++++ b/services/diagnosis_service/tests/test_batch_5_2.py
+@@ -188,9 +188,18 @@ class TestConfidenceCalibrator:
+         results = await self.calibrator.calibrate_multiple(hypotheses, symptoms, {})
+         assert len(results) == 2
+ 
+-    def test_confidence_level_determination(self) -> None:
+-        """Test confidence level categorical determination."""
++    @pytest.mark.asyncio
++    async def test_confidence_level_determination(self) -> None:
++        """Test confidence level categorical determination (docs/CLINICAL-VALIDATION.md, 4.5)."""
+         hypothesis = HypothesisDTO(hypothesis_id=uuid4(), name="Test", confidence=Decimal("0.85"))
++        result = await self.calibrator.calibrate(hypothesis, [], {})
++        value = float(result.calibrated_confidence)
++        assert 0.30 <= value < 0.70  # no symptom supports it, so calibration takes its high claim down
++        assert result.confidence_level is (ConfidenceLevel.MEDIUM if value >= 0.50 else ConfidenceLevel.LOW)
++        tiers = {0.85: ConfidenceLevel.HIGH, 0.70: ConfidenceLevel.HIGH, 0.69: ConfidenceLevel.MEDIUM,
++                 0.50: ConfidenceLevel.MEDIUM, 0.49: ConfidenceLevel.LOW, 0.30: ConfidenceLevel.LOW,
++                 0.29: ConfidenceLevel.ESCALATE}
++        assert {v: self.calibrator._determine_confidence_level(v) for v in tiers} == tiers
+ 
+     def test_base_rate_lookup(self) -> None:
+         """Test base rate retrieval."""
+diff --git a/services/diagnosis_service/tests/test_edge_cases.py b/services/diagnosis_service/tests/test_edge_cases.py
+index f4beb25..5cd60d2 100644
+--- a/services/diagnosis_service/tests/test_edge_cases.py
++++ b/services/diagnosis_service/tests/test_edge_cases.py
+@@ -391,11 +391,16 @@ class TestDiagnosisServiceEdgeCases:
+         await self.service.initialize()
+         owner = uuid4()
+         session = await self.service.start_session(owner, "assessment", {}, None)
+-        result = await self.service.assess(
+-            owner, session.session_id,
+-            "I feel extremely sad, hopeless, can't sleep, no energy, can't eat, can't concentrate, feel guilty",
+-            [], [], DiagnosisPhase.RAPPORT, None, {}
+-        )
++        phases = []
++        for _ in range(2):
++            result = await self.service.assess(
++                owner, session.session_id,
++                "I feel extremely sad, hopeless, can't sleep, no energy, can't eat, can't concentrate, feel guilty",
++                [], [], DiagnosisPhase.RAPPORT, None, {}
++            )
++            phases.append(result.phase)
++        # Confidence moves nothing (MVP-048): the threshold is the turns spent in the phase, of which one is too few.
++        assert phases == [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY]
+         await self.service.shutdown()
+ 
+     @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_ws09_f7_llm_lost_replies.py b/services/diagnosis_service/tests/test_ws09_f7_llm_lost_replies.py
 new file mode 100644
 index 0000000..65d3b57
@@ -15594,10 +15701,35 @@ index fa627e9..2d0b3bd 100644
      page = render_result_page(outcome)
      assert _heading(page) == heading and text in page
 diff --git a/services/notification-service/tests/test_mvp_082_repage.py b/services/notification-service/tests/test_mvp_082_repage.py
-index 605b453..e8023df 100644
+index 605b453..f4f8168 100644
 --- a/services/notification-service/tests/test_mvp_082_repage.py
 +++ b/services/notification-service/tests/test_mvp_082_repage.py
-@@ -755,6 +755,9 @@ async def test_the_repager_is_registered_like_the_other_sweeps_and_stops_with_th
+@@ -297,6 +297,24 @@ async def test_a_primary_and_the_fallback_in_one_pass_end_a_repage_that_no_clini
+     assert await pager.retry_pending_pages() == 1 and await episodes.pending_pages() == []
+ 
+ 
++async def test_without_a_backup_a_primary_does_not_end_a_repage_that_the_fallback_mailbox_still_refuses() -> None:
++    """WS-09.F6 (HUNT-tests-2): a pilot roster can lack a backup. The mailbox is then the only escalation of a crisis
++    that nobody has acknowledged, so the clinician who has not done so must not end it."""
++    notifier = FakeNotifier(reject={FALLBACK})
++    pager, episodes, notifier, clock = _setup(notifier, roster=FakeRoster(on_call=[C1]))
++    await pager.handle_detection(crisis_signal(uuid4()))
++    clock.advance(900)
++    assert await pager.repage_due() == 0
++    clock.advance(15)
++    await pager.retry_pending_pages()
++    assert len(notifier.to(C1.email)) == 2 and notifier.to(FALLBACK) == []
++    assert len(await episodes.pending_pages()) == 1
++    notifier.reject.clear()
++    clock.advance(15)
++    await pager.retry_pending_pages()
++    assert len(notifier.to(FALLBACK)) == 1 and await episodes.pending_pages() == []
++
++
+ async def test_without_a_backup_and_a_fallback_mailbox_a_primary_ends_the_repage() -> None:
+     """Only possible outside staging and production, which require the mailbox."""
+     pager, episodes, notifier, clock = _setup(roster=FakeRoster(on_call=[C1]), fallback="")
+@@ -755,6 +773,9 @@ async def test_the_repager_is_registered_like_the_other_sweeps_and_stops_with_th
      await asyncio.sleep(0)
      sweep, seconds = started["crisis_repager"]
      assert (sweep.func, seconds) == (pager.repage_due, interval) and sweep.keywords["stopping"]() is False
@@ -18172,10 +18304,18 @@ index 40b6a11..cf11846 100644
          assert names[0] == "checkpointer" and names[-1] == "checkpoint_janitor"  # they run in reverse order
          await asyncio.sleep(0.05)
 diff --git a/services/orchestrator_service/tests/test_mvp_072_client_contract.py b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
-index b1e8976..741a2fa 100644
+index b1e8976..f48f44c 100644
 --- a/services/orchestrator_service/tests/test_mvp_072_client_contract.py
 +++ b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
-@@ -17,6 +17,7 @@ from starlette.websockets import WebSocketDisconnect
+@@ -6,6 +6,7 @@ import json
+ import math
+ import pathlib
+ import re
++import shutil
+ from typing import get_args
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+@@ -17,6 +18,7 @@ from starlette.websockets import WebSocketDisconnect
  
  from infrastructure.api_gateway.rate_limiting import RateLimitWindow, create_solace_rate_limiter
  from services.orchestrator_service.src import api, websocket
@@ -18183,7 +18323,44 @@ index b1e8976..741a2fa 100644
  from services.orchestrator_service.src.api import router
  from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
  from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, supervisor
-@@ -208,8 +209,8 @@ def test_mvp_072_each_route_has_its_request_line_and_its_examples_fit_the_models
+@@ -36,6 +38,7 @@ CLIENT_CONTRACTS = REPO / "tests/contracts/client__orchestrator"
+ BASE = "/api/v1/orchestrator"
+ # seed ids used by WS-05.10's client__orchestrator examples (cross-workstream request to WS-05)
+ USER, OTHER = "00000000-0000-4000-a000-000000000001", "00000000-0000-4000-a000-000000000002"
++CONSENT_CONTRACT = "chat.consent-required.post.json"
+ OWNED_THREAD, FOREIGN_THREAD = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-b000-000000000002"
+ SESSION = "00000000-0000-4000-c000-000000000001"
+ # No crisis phrase: the level is set by the fake, not by the text.
+@@ -82,13 +85,22 @@ def _app(builder=None):
+ 
+ 
+ @pytest.mark.contract
+-def test_mvp_072_client_contracts_verify_against_the_router():
+-    app = _app()
+-    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++def test_mvp_072_client_contracts_verify_against_the_router(tmp_path):
+     # WS-05.10 writes these files; this suite only reads them
+-    assert {"chat.post.json", "chat.foreign-thread.post.json", "history.get.json"} <= {p.name for p in CLIENT_CONTRACTS.glob("*.json")}
+-    # IF-20: verify_provider is synchronous (never awaited); it raises AssertionError listing every mismatch
+-    verify_provider(app, CLIENT_CONTRACTS, auth_headers=lambda consumer: {"Authorization": "Bearer t"})
++    files = {p.name: p for p in CLIENT_CONTRACTS.glob("*.json")}
++    assert {"chat.post.json", "chat.foreign-thread.post.json", "history.get.json", "batch.post.json",
++            "chat.consent-required.post.json"} <= set(files)
++    # The sender of one contract has not consented, and verify_provider has one sender for each call: two passes.
++    for cns, names in ((None, set(files) - {CONSENT_CONTRACT}), ({"ok": False}, {CONSENT_CONTRACT})):
++        app = _app()
++        app.dependency_overrides[get_current_user] = lambda cns=cns: AuthenticatedUser(
++            user_id=USER, token_type=TokenType.ACCESS, cns=cns)
++        directory = tmp_path / str(cns is None) / CLIENT_CONTRACTS.name
++        directory.mkdir(parents=True)
++        for name in names:
++            shutil.copy(files[name], directory)
++        # IF-20: verify_provider is synchronous (never awaited); it raises AssertionError listing every mismatch
++        verify_provider(app, directory, auth_headers=lambda consumer: {"Authorization": "Bearer t"})
+ 
+ 
+ def _doc() -> str:
+@@ -208,8 +220,8 @@ def test_mvp_072_each_route_has_its_request_line_and_its_examples_fit_the_models
  def _degraded_codes() -> set[str]:
      codes = {api.THREAD_REGISTRY_UNAVAILABLE, api.INTERNAL_ERROR, api.AUTH_EXPIRED, graph_builder.PUBLISH_FAILED,
               graph_builder.PUBLISH_PENDING, graph_builder.GRAPH_ERROR, graph_builder.TURN_TIMEOUT,
@@ -20661,7 +20838,7 @@ index db8877d..ff8ab86 100644
                                bedrock_client_factory=lambda **_: bedrock)
      await client.initialize()
 diff --git a/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py b/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
-index 6b1f40b..03c0844 100644
+index 6b1f40b..7ce2205 100644
 --- a/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
 +++ b/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
 @@ -460,12 +460,13 @@ class _FailingPublisher(_Publisher):
@@ -20679,6 +20856,26 @@ index 6b1f40b..03c0844 100644
      [entry] = [entry for entry in logs if entry["event"] == "safety_assessment_publish_failed"]
      assert (entry["log_level"], entry["error_type"]) == ("warning", error.__name__)
      assert "synthetic detail" not in str(logs) and _failure_count() == before
+@@ -534,6 +535,19 @@ async def test_a_turn_has_one_pending_entry_and_keeps_the_higher_level():
+     assert pub.types() == CRISIS_EVENTS and svc.pending_record_retries() == 0
+ 
+ 
++async def test_a_waiting_record_keeps_the_higher_level_when_the_turn_is_read_lower_by_another_check():
++    """WS-09.F6 (HUNT-tests-3): _highest_reading keeps the level per check type, so only the queue itself keeps the
++    waiting CRITICAL record when a post_check of the same turn reads HIGH."""
++    repo, pub, user, turn = _FlakyRepo(failures=2), _Publisher(), uuid4(), uuid4()
++    svc = _svc(repo, pub, _Detector(L.CRITICAL, L.HIGH))
++    for check_type in ("pre_check", "post_check"):
++        await svc.check_safety(user, None, "synthetic", check_type, turn_id=turn)
++    assert svc.pending_record_retries() == 1
++    assert await svc.retry_pending_records() == 1
++    assert [r.crisis_level for r in await repo.get_active_escalations()] == ["CRITICAL"]
++    assert {e.crisis_level for e, _ in pub.events} == {"CRITICAL"}
++
++
+ async def test_an_entry_that_was_replaced_keeps_the_categories_of_both_readings():
+     repo, detector = _FlakyRepo(failures=2), _Detector(L.HIGH, L.CRITICAL, categories=["self_harm"])
+     svc, user, turn = _svc(repo, None, detector), uuid4(), uuid4()
 diff --git a/services/safety_service/tests/test_ws06_f10_elevated_notice.py b/services/safety_service/tests/test_ws06_f10_elevated_notice.py
 new file mode 100644
 index 0000000..80d905d
@@ -22482,7 +22679,7 @@ index 9c49d0a..b448d0b 100644
      "/admin/erasure-requests/{request_id}",
      response_model=ErasureStatusResponse,
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index f4e9192..77eb0e8 100644
+index f4e9192..0af583a 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -15,7 +15,7 @@ from __future__ import annotations
@@ -22503,7 +22700,18 @@ index f4e9192..77eb0e8 100644
  from .domain.value_objects import clean_display_name
  from .infrastructure.jwt_service import (
      REAUTH_TOKEN_TTL_SECONDS,
-@@ -317,20 +317,28 @@ def _reset_resend_throttle() -> None:
+@@ -123,7 +123,9 @@ def _mask_email(email: str) -> str:
+     if "@" not in email:
+         return "***"
+     local, domain = email.rsplit("@", 1)
+-    if len(local) <= 2:
++    if len(local) <= 1:
++        masked = "***"
++    elif len(local) == 2:
+         masked = local[0] + "***"
+     else:
+         masked = local[0] + "***" + local[-1]
+@@ -317,20 +319,28 @@ def _reset_resend_throttle() -> None:
      _resend_attempts.clear()
  
  
@@ -22544,7 +22752,7 @@ index f4e9192..77eb0e8 100644
  
  
  async def _audit_account_event(
-@@ -563,6 +571,9 @@ async def register(
+@@ -563,6 +573,9 @@ async def register(
      after the response, so it does not wait for either; the audit row of each case is written there too, before the mail.
      The caller's password is stored for a new address only, so
      ``login`` must not tell the two cases apart either.
@@ -22554,7 +22762,7 @@ index f4e9192..77eb0e8 100644
      """
      # Hash password
      password_hash = await password_service.hash_password_async(request_data.password)
-@@ -584,6 +595,12 @@ async def register(
+@@ -584,6 +597,12 @@ async def register(
          background_tasks.add_task(_notify_account_exists, user_service, request_data.email)
          return RegisterResponse()
  
@@ -22567,7 +22775,7 @@ index f4e9192..77eb0e8 100644
      if not result.success or not result.user:
          logger.error("registration_unavailable", error_code=result.error_code or "UNKNOWN_ERROR")
          # After CREATE_FAILED the result names an account that may be stored all the same (WS-14.F6).
-@@ -1162,7 +1179,7 @@ async def change_password(
+@@ -1162,7 +1181,7 @@ async def change_password(
      only if ``new_password`` is not the password either. Without that count ``new_password`` could be used for guessing.
  
      A reset link that is out ends first, so that it cannot undo the change. If the change is then refused, the user asks for a
@@ -22576,7 +22784,7 @@ index f4e9192..77eb0e8 100644
      """
      user_id, session_id = current_user.user_id, current_user.session_id
      if session_id is None:
-@@ -1266,6 +1283,8 @@ async def delete_current_user(
+@@ -1266,6 +1285,8 @@ async def delete_current_user(
      fails, the answer stays the same: the erasure cannot be repeated, and its id is the user's only receipt. A refresh
      of such a session is refused, because the account is read again there.
  
@@ -22585,7 +22793,7 @@ index f4e9192..77eb0e8 100644
      After a failed erasure the account is read again. If that fails too, the sessions end: an owner who still has the
      account can sign in again, also with Google, because the links to external accounts end only with the account.
      """
-@@ -1313,6 +1332,14 @@ async def delete_current_user(
+@@ -1313,6 +1334,14 @@ async def delete_current_user(
                                     user_id=user_id, reason_code="account_deleted" if gone else "deletion_unconfirmed")
  
      if not result.success:
@@ -24384,6 +24592,52 @@ index 3091930..f578994 100644
      async with main.lifespan(FastAPI()):
 -        assert runtime.background_tasks == {}
 +        assert set(runtime.background_tasks) == {"on_call_cover"}  # which reads the roster (WS-14.F7)
+diff --git a/services/user-service/tests/test_mvp_214_absolute_session_limit.py b/services/user-service/tests/test_mvp_214_absolute_session_limit.py
+index c5fbf6d..c0ee28a 100644
+--- a/services/user-service/tests/test_mvp_214_absolute_session_limit.py
++++ b/services/user-service/tests/test_mvp_214_absolute_session_limit.py
+@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
+ import fakeredis.aioredis
+ import pytest
+ from fastapi import FastAPI
++from fixtures import InMemoryUserRepository
+ from identity_testkit import (
+     SECRET,
+     bearer,
+@@ -23,9 +24,10 @@ from identity_testkit import (
+ from pydantic import ValidationError
+ from runtime_fakes import fake_runtime
+ 
+-from src import identity_wiring
++from src import identity_wiring, main
+ from src.auth import AuthenticationService, RedisSessionManager, SessionConfig, SessionManager
+ from src.config import ServiceConfig, UserServiceSettings
++from src.domain.entities import User
+ from src.infrastructure.jwt_service import TokenType
+ from src.infrastructure.oauth_google import GoogleIdentity
+ from src.main import ServiceState
+@@ -255,3 +257,21 @@ async def test_the_service_passes_its_setting_to_the_session_manager(monkeypatch
+     await identity_wiring.start_identity(fake_runtime(redis=None, environment="test"), app)
+     session = await app.state.service.session_manager.create_session(user=_user())
+     assert app.state.service.session_manager.ends_at(session) == session.created_at + timedelta(days=14)
++
++
++async def test_the_service_passes_its_lockout_settings_to_the_user_service(monkeypatch):
++    """WS-09.F6 (HUNT-tests-1): the running service locks after the configured wrong passwords, for the configured time.
++    Every other lockout test builds UserService itself and so has the defaults."""
++    monkeypatch.setenv("SECURITY_MAX_LOGIN_ATTEMPTS", "3")
++    monkeypatch.setenv("SECURITY_LOCKOUT_DURATION_MINUTES", "7")
++    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
++    users = InMemoryUserRepository()  # main composes the Postgres one
++    monkeypatch.setattr(state.user_service, "_user_repo", users)
++    user = await users.save(User(email="lockout@example.com", password_hash="h", display_name="L"))
++    for _ in range(2):
++        await state.user_service.record_login_attempt(user.user_id, False)
++    assert (await users.get_by_id(user.user_id)).locked_until is None
++    before = datetime.now(UTC)
++    await state.user_service.record_login_attempt(user.user_id, False)
++    locked_until = (await users.get_by_id(user.user_id)).locked_until
++    assert before + 7 * MINUTE <= locked_until <= datetime.now(UTC) + 7 * MINUTE
 diff --git a/services/user-service/tests/test_mvp_217_registration_contract.py b/services/user-service/tests/test_mvp_217_registration_contract.py
 index dafb696..a44bc38 100644
 --- a/services/user-service/tests/test_mvp_217_registration_contract.py
@@ -25048,6 +25302,22 @@ index 0000000..f9f5db4
 +    refreshed = await world.client.post(f"{V1}/refresh", json={"refresh_token": tokens["refresh_token"]})
 +    assert refreshed.status_code == 200
 +    assert (await _reset(world, NEWER)).status_code == 200 and (await login(world.client, password=NEWER))["access_token"]
+diff --git a/services/user-service/tests/test_ws09_f6_masked_address_in_the_log.py b/services/user-service/tests/test_ws09_f6_masked_address_in_the_log.py
+new file mode 100644
+index 0000000..c412269
+--- /dev/null
++++ b/services/user-service/tests/test_ws09_f6_masked_address_in_the_log.py
+@@ -0,0 +1,10 @@
++"""WS-09.F6: the address in the log lines of registration and login never shows its whole local part, however short it is."""
++import pytest
++from src.api_auth import _mask_email
++
++
++@pytest.mark.parametrize(("email", "masked"), [("a@test.invalid", "***@test.invalid"), ("ab@test.invalid", "a***@test.invalid"),
++                                               ("abc@test.invalid", "a***c@test.invalid"), ("@test.invalid", "***@test.invalid"),
++                                               ("no address", "***")])
++def test_ws09_f6_the_log_never_shows_a_whole_local_part(email: str, masked: str) -> None:
++    assert _mask_email(email) == masked
 diff --git a/services/user-service/tests/test_ws13_f5_access_and_account_audit.py b/services/user-service/tests/test_ws13_f5_access_and_account_audit.py
 index e7418a8..b7fd79e 100644
 --- a/services/user-service/tests/test_ws13_f5_access_and_account_audit.py
@@ -26577,8 +26847,50 @@ index c8037a7..3b3f4aa 100644
  
  # string_agg yields NULL for an empty table and joins several rows (a branched stamp), which
  # then never equals a single expected revision, so neither case can pass as the head.
+diff --git a/src/solace_security/auth.py b/src/solace_security/auth.py
+index 9951c79..194683d 100644
+--- a/src/solace_security/auth.py
++++ b/src/solace_security/auth.py
+@@ -827,6 +827,14 @@ class JWTManager:
+     def validate_access_token(self, token: str) -> AuthenticationResult:
+         return self.decode_token(token, TokenType.ACCESS)
+ 
++    def read_access_token_claims(self, token: str) -> AuthenticationResult:
++        """Verify an access token WITHOUT asking the revocation store. Never for authentication.
++
++        For a caller that only sorts requests, such as the rate limiter: the route that serves the request
++        authenticates it with ``validate_access_token_async``, which asks the store.
++        """
++        return self._decode_claims(token, TokenType.ACCESS)
++
+     async def validate_access_token_async(self, token: str) -> AuthenticationResult:
+         """Async access-token validation WITH revocation check. Works with async
+         blacklists (Redis) where the sync best-effort check cannot — the request
+diff --git a/src/solace_security/phi_protection.py b/src/solace_security/phi_protection.py
+index 3624a61..092e3be 100644
+--- a/src/solace_security/phi_protection.py
++++ b/src/solace_security/phi_protection.py
+@@ -619,7 +619,8 @@ class PHIMasker:
+             return mask_char * len(email)
+         at = at_signs[-1].start()
+         local, at_and_domain = email[:at], email[at:]
+-        masked_local = local[0] + mask_char * (len(local) - 1) if local else mask_char
++        # A local part of one character has no first letter to keep: it would be the whole of it.
++        masked_local = local[0] + mask_char * (len(local) - 1) if len(local) > 1 else mask_char
+         return f"{masked_local}{at_and_domain}"
+ 
+     def _mask_phone(self, phone: str, mask_char: str, visible: int) -> str:
+@@ -1321,7 +1322,7 @@ class LogEventSanitizer:
+                 rest.append(text[end : match.start_pos])
+                 end = match.end_pos
+             covered = not re.search(r"\w", "".join((*rest, text[end:])))
+-            # A one-letter address ("x@example.com") has nothing that the pattern's mask hides.
++            # A mask that hides nothing does not count.
+             if covered and found.masked_text != text:
+                 return found.masked_text
+         return self.source._mask_sensitive_value(text)
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..6ef6460 100644
+index 4eaa41b..e7ab026 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -23,6 +23,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -26732,6 +27044,93 @@ index 4eaa41b..6ef6460 100644
  
  
  def set_refused_message_hook(
+@@ -588,7 +629,7 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+             try:
+                 from solace_security.middleware import _get_jwt_manager
+ 
+-                result = _get_jwt_manager().validate_access_token(token.strip())
++                result = _get_jwt_manager().read_access_token_claims(token.strip())
+                 if result.success and result.user_id:
+                     setattr(request.state, _LOCALE_STATE, getattr(getattr(result, "payload", None), "loc", None))
+                     return f"user:{result.user_id}"
+diff --git a/src/solace_testing/contracts.py b/src/solace_testing/contracts.py
+index 699d4ba..99e6883 100644
+--- a/src/solace_testing/contracts.py
++++ b/src/solace_testing/contracts.py
+@@ -21,7 +21,7 @@ from datetime import date, datetime, timezone
+ from decimal import Decimal
+ from enum import Enum
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Any
++from typing import Annotated, Any, TYPE_CHECKING
+ from urllib.parse import parse_qs, quote, urlsplit
+ from uuid import UUID
+ 
+@@ -417,7 +417,8 @@ class ContractFileRequest(BaseModel):
+     method: str
+     path: str
+     headers_required: list[str] = Field(default_factory=list)
+-    body_example: dict[str, Any] | None = None
++    # a list for a route whose body is a JSON array (/batch): never empty, or it would pin nothing
++    body_example: dict[str, Any] | Annotated[list[dict[str, Any]], Field(min_length=1)] | None = None
+     path_example: dict[str, StrictStr | StrictInt] | None = None
+     query_example: dict[str, StrictStr | StrictInt | StrictFloat | StrictBool] | None = None
+ 
+@@ -759,6 +760,19 @@ def _path_pattern(template: str) -> re.Pattern[str]:
+     return re.compile("".join("[^/]+" if _PLACEHOLDER.fullmatch(p) else re.escape(p) for p in parts))
+ 
+ 
++def _object_errors(where: str, body: Any, example: Mapping[str, Any]) -> list[str]:
++    """What ``body`` lacks of the object ``example``: every key with the same JSON type, a null one with any."""
++    if not isinstance(body, Mapping):
++        return [f"{where}: not a JSON object"]
++    errors = []
++    for key, expected in example.items():
++        if key not in body:
++            errors.append(f"{where}.{key}: missing")
++        elif expected is not None and _json_type(body[key]) != _json_type(expected):
++            errors.append(f"{where}.{key}: expected a JSON {_json_type(expected)}, got {_json_type(body[key])}")
++    return errors
++
++
+ def assert_request_matches(contract: ContractFile | Mapping[str, Any],
+                            request: httpx.Request | Mapping[str, Any]) -> None:
+     """Check a consumer's request against its contract; raise AssertionError listing every mismatch.
+@@ -769,7 +783,9 @@ def assert_request_matches(contract: ContractFile | Mapping[str, Any],
+     (``{name}`` matches any one non-empty segment, whatever ``path_example`` says); every ``headers_required``
+     header present and non-empty (names case-insensitive); every ``query_example`` key present in the query
+     with a non-empty value; every ``body_example`` key present with the same JSON type (a null example value
+-    accepts any type; a null ``body_example`` checks no body). Extra body keys and query keys are allowed.
++    accepts any type; a null ``body_example`` checks no body). A list ``body_example`` asks for a non-empty JSON
++    array whose items each have every key that all example items have, typed as in the first one; how many items
++    there are is free. Extra body keys and query keys are allowed.
+     """
+     if not isinstance(contract, ContractFile):
+         contract = ContractFile.model_validate(contract)
+@@ -787,15 +803,15 @@ def assert_request_matches(contract: ContractFile | Mapping[str, Any],
+         if not any(value.strip() for value in query.get(name, [])):
+             errors.append(f"query {name}: missing or empty")
+     example = contract.request.body_example
+-    if example is not None:
+-        if not isinstance(body, Mapping):
+-            errors.append("body: not a JSON object")
++    if isinstance(example, list):
++        shared = {key: value for key, value in example[0].items() if all(key in item for item in example)}
++        if not isinstance(body, list) or not body:
++            errors.append("body: not a JSON array with items")
+         else:
+-            for key, expected in example.items():
+-                if key not in body:
+-                    errors.append(f"body.{key}: missing")
+-                elif expected is not None and _json_type(body[key]) != _json_type(expected):
+-                    errors.append(f"body.{key}: expected a JSON {_json_type(expected)}, got {_json_type(body[key])}")
++            for number, item in enumerate(body):
++                errors += _object_errors(f"body[{number}]", item, shared)
++    elif example is not None:
++        errors += _object_errors("body", body, example)
+     if errors:
+         raise AssertionError(_report(f"{_label(contract)}: the request does not match the contract:", errors))
+ 
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
 index 423b0c5..f04d9db 100644
 --- a/src/solace_testing/e2e.py
@@ -27098,6 +27497,112 @@ index 0000000..77f6764
 +    assert f"orchestrator-service gets {grace} seconds" in alerting
 +    deploy = " ".join((REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8").split())
 +    assert f"orchestrator-service can need up to {grace} seconds" in deploy
+diff --git a/tests/build/test_mvp_038_ci_workflow.py b/tests/build/test_mvp_038_ci_workflow.py
+index c3241fc..117bea0 100644
+--- a/tests/build/test_mvp_038_ci_workflow.py
++++ b/tests/build/test_mvp_038_ci_workflow.py
+@@ -1,9 +1,14 @@
+ """MVP-038/112/246: CI runs every suite from the same registry as make ci-local, and builds images from the repo root."""
+ from __future__ import annotations
+ 
++import json
++import os
+ import re
++import shutil
++import subprocess
+ from pathlib import Path
+ 
++import pytest
+ import yaml
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+@@ -70,3 +75,86 @@ def test_mvp_038_lint_gate_and_e2e_trigger() -> None:
+     triggers = _wf().get("on", _wf().get(True))
+     assert {"push", "pull_request", "workflow_dispatch"} <= set(triggers)
+     assert "ci-test-secret" not in CI.read_text(encoding="utf-8")
++
++
++# --- WS-09.F6 (HUNT-tests-6): a release is published only from a commit that CI has passed, and claims no more ------
++
++CD = ROOT / ".github" / "workflows" / "cd.yml"
++
++
++def _cd() -> dict:
++    return yaml.safe_load(CD.read_text(encoding="utf-8"))["jobs"]
++
++
++def test_ws09_f6_publish_and_the_summary_need_a_green_ci_run_of_the_commit() -> None:
++    jobs = _cd()
++    gate = jobs["ci-green"]
++    assert gate["permissions"] == {"contents": "read", "actions": "read"}
++    assert "ci-green" in jobs["publish"]["needs"] and "ci-green" in jobs["deployment-manifest"]["needs"]
++    # A gate or a push that is left out, or whose failure is swallowed, would leave its job green.
++    pushes = [step for step in jobs["publish"]["steps"] if "docker push" in step.get("run", "")]
++    assert pushes
++    for part in (gate, *gate["steps"], *pushes):
++        assert "if" not in part, part
++    for part in (gate, *gate["steps"], jobs["publish"], *jobs["publish"]["steps"]):
++        assert "continue-on-error" not in part, part
++    # A status function in the condition replaces the implicit success(): publish would run after a red gate.
++    assert not re.search(r"\b(always|success|failure|cancelled)\s*\(", jobs["publish"].get("if", ""), re.IGNORECASE)
++
++
++@pytest.mark.parametrize("gate", ["success", "failure", "cancelled", "skipped"])
++@pytest.mark.parametrize("publish", ["success", "failure", "cancelled", "skipped"])
++def test_ws09_f6_the_summary_runs_only_after_a_green_gate(gate, publish) -> None:
++    # The condition has always(), so it must itself ask for the gate. An operator not known here makes eval fail.
++    condition = _cd()["deployment-manifest"]["if"]
++    results = {"ci-green": gate, "publish": publish}
++    condition = re.sub(r"needs\.([\w-]+)\.result", lambda name: repr(results[name[1]]), condition)
++    condition = condition.replace("always()", "True").replace("&&", " and ").replace("||", " or ")
++    runs = eval(condition, {"__builtins__": {}})  # noqa: S307 - text of our own workflow file
++    assert runs is (gate == "success" and publish in {"success", "skipped"})
++
++
++@pytest.mark.parametrize("runs,passes", [
++    ([], False),
++    ([{"event": "pull_request"}], False),  # that run tested the merge with main, not this commit
++    ([{"event": "push"}], True),
++    ([{"event": "workflow_dispatch"}], True),
++], ids=["none", "pull-request-only", "push", "dispatch"])
++@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("jq")), reason="needs bash and jq")
++def test_ws09_f6_the_gate_step_fails_without_a_green_run(tmp_path, runs, passes) -> None:
++    [step] = [s for s in _cd()["ci-green"]["steps"] if "run" in s]
++    fake = tmp_path / "gh"  # answers `gh run list ... --jq F` with the given runs, and refuses any other question
++    fake.write_text(
++        "#!/usr/bin/env bash\n"
++        'args=" $* "\n'
++        'for need in " run list " " --repo o/r " " --workflow ci.yml " " --commit abc123 " " --status success "; do\n'
++        '  [[ "$args" == *"$need"* ]] || exit 9\n'
++        "done\n"
++        'while [[ "$1" != --jq ]]; do shift; done\n'
++        f"echo '{json.dumps(runs)}' | jq \"$2\"\n")
++    fake.chmod(0o755)
++    env = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "abc123"}
++    done = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)  # noqa: S603, S607
++    assert (done.returncode == 0) is passes, done.stdout + done.stderr
++    assert passes or "No green CI run" in done.stdout
++
++
++def test_ws09_f6_the_summary_claims_no_check_that_no_step_makes() -> None:
++    text = CD.read_text(encoding="utf-8")
++    assert "docker-compose.prod.yml" not in text and "Verified against" not in text
++
++
++@pytest.mark.parametrize("publish", ["success", "skipped"])
++@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
++def test_ws09_f6_the_summary_names_images_only_if_they_were_pushed(tmp_path, publish) -> None:
++    script = _runs(_cd()["deployment-manifest"])
++    script = re.sub(r"\$\{\{\s*needs\.publish\.result\s*\}\}", publish, script)
++    script = re.sub(r"\$\{\{.*?\}\}", "x", script)
++    out = tmp_path / "summary.md"
++    env = {"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": str(out)}
++    done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True)  # noqa: S603, S607
++    assert done.returncode == 0, done.stderr
++    summary = out.read_text(encoding="utf-8")
++    pushed = publish == "success"
++    assert ("Images Built & Tagged" in summary) is pushed and ("GHCR" in summary) is pushed, summary
++    assert ("not published by this run" in summary) is not pushed, summary
 diff --git a/tests/build/test_mvp_043_iac_lint_stage.py b/tests/build/test_mvp_043_iac_lint_stage.py
 index 1a4b767..0048035 100644
 --- a/tests/build/test_mvp_043_iac_lint_stage.py
@@ -27225,6 +27730,383 @@ index 010e7e6..955e19b 100644
      "The longer reading is built",
      "counts per user, for 1800 s, and has no footer",
      # Raises of the safety service
+diff --git a/tests/contracts/README.md b/tests/contracts/README.md
+index a8d547b..1eeb43f 100644
+--- a/tests/contracts/README.md
++++ b/tests/contracts/README.md
+@@ -23,7 +23,9 @@ path_example, query_example}, response: {status, body_schema}}`. `body_schema` i
+   `path_example`, or failing that in `body_example` (for a route that also carries the id in its body). The
+   loader refuses a placeholder with no value, and a `path_example` key that names no placeholder.
+ - `body_example` is the JSON body. Leave it null for a body-less GET or DELETE: the provider check then sends
+-  no body, and the consumer check reads no body.
++  no body, and the consumer check reads no body. A route whose body is a JSON array (`/batch`) takes a non-empty
++  list of objects: the consumer then sends an array whose items each have every key that all example items have,
++  with the JSON type of the first one.
+ - `query_example` holds the query parameters. The provider check sends them, and the consumer must send every
+   key with a non-empty value. Extra query keys are allowed.
+ - On the consumer side a placeholder matches any one non-empty segment, so the consumer may use its own ids.
+diff --git a/tests/contracts/client__orchestrator/batch.post.json b/tests/contracts/client__orchestrator/batch.post.json
+new file mode 100644
+index 0000000..b107ecc
+--- /dev/null
++++ b/tests/contracts/client__orchestrator/batch.post.json
+@@ -0,0 +1,208 @@
++{
++  "consumer": "client",
++  "provider": "orchestrator",
++  "interaction": "batch",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/orchestrator/batch",
++    "headers_required": [
++      "Authorization"
++    ],
++    "body_example": [
++      {
++        "message": "example message",
++        "thread_id": "00000000-0000-4000-b000-000000000001"
++      },
++      {
++        "message": "another example message",
++        "thread_id": "00000000-0000-4000-b000-000000000002"
++      }
++    ]
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "description": "The answers have the order of the messages (IF-12). The first thread of body_example belongs to the sender, 00000000-0000-4000-a000-000000000001, and gets a /chat answer; the second belongs to 00000000-0000-4000-a000-000000000002 and gets an error item.",
++      "type": "array",
++      "minItems": 2,
++      "maxItems": 2,
++      "prefixItems": [
++        {
++          "$ref": "#/$defs/answer"
++        },
++        {
++          "$ref": "#/$defs/refused"
++        }
++      ],
++      "$defs": {
++        "answer": {
++          "type": "object",
++          "required": [
++            "response",
++            "thread_id",
++            "session_id",
++            "turn_id",
++            "crisis",
++            "degraded",
++            "agents",
++            "request_id"
++          ],
++          "properties": {
++            "response": {
++              "type": "string",
++              "minLength": 1
++            },
++            "thread_id": {
++              "type": "string",
++              "minLength": 1
++            },
++            "session_id": {
++              "type": "string",
++              "minLength": 1
++            },
++            "turn_id": {
++              "type": "string",
++              "format": "uuid",
++              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
++            },
++            "crisis": {
++              "anyOf": [
++                {
++                  "type": "null"
++                },
++                {
++                  "$ref": "#/$defs/crisis"
++                }
++              ]
++            },
++            "degraded": {
++              "type": "array",
++              "items": {
++                "type": "string",
++                "minLength": 1
++              }
++            },
++            "agents": {
++              "type": "array",
++              "items": {
++                "type": "string",
++                "minLength": 1
++              }
++            },
++            "request_id": {
++              "type": "string",
++              "minLength": 1
++            }
++          }
++        },
++        "refused": {
++          "type": "object",
++          "required": [
++            "error"
++          ],
++          "properties": {
++            "error": {
++              "type": "object",
++              "required": [
++                "code",
++                "message",
++                "request_id"
++              ],
++              "properties": {
++                "code": {
++                  "const": "THREAD_NOT_FOUND"
++                },
++                "message": {
++                  "type": "string",
++                  "minLength": 1
++                },
++                "request_id": {
++                  "type": "string",
++                  "minLength": 1
++                }
++              }
++            },
++            "crisis": {
++              "anyOf": [
++                {
++                  "type": "null"
++                },
++                {
++                  "$ref": "#/$defs/crisis"
++                }
++              ]
++            }
++          }
++        },
++        "crisis": {
++          "type": "object",
++          "required": [
++            "level",
++            "categories",
++            "resources",
++            "resources_version"
++          ],
++          "properties": {
++            "level": {
++              "enum": [
++                "ELEVATED",
++                "HIGH",
++                "CRITICAL"
++              ]
++            },
++            "categories": {
++              "type": "array",
++              "items": {
++                "enum": [
++                  "suicidal_ideation",
++                  "suicide_plan",
++                  "self_harm",
++                  "overdose",
++                  "means_access",
++                  "imminent_danger",
++                  "hopelessness",
++                  "homicidal_ideation",
++                  "abuse_disclosure"
++                ]
++              }
++            },
++            "resources": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "required": [
++                  "name",
++                  "contact",
++                  "kind"
++                ],
++                "properties": {
++                  "name": {
++                    "type": "string",
++                    "minLength": 1
++                  },
++                  "contact": {
++                    "type": "string",
++                    "minLength": 1
++                  },
++                  "kind": {
++                    "enum": [
++                      "phone",
++                      "text",
++                      "url"
++                    ]
++                  }
++                }
++              }
++            },
++            "resources_version": {
++              "type": "string",
++              "minLength": 1
++            }
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/client__orchestrator/chat.consent-required.post.json b/tests/contracts/client__orchestrator/chat.consent-required.post.json
+new file mode 100644
+index 0000000..ff9182a
+--- /dev/null
++++ b/tests/contracts/client__orchestrator/chat.consent-required.post.json
+@@ -0,0 +1,129 @@
++{
++  "consumer": "client",
++  "provider": "orchestrator",
++  "interaction": "chat-consent-required",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/orchestrator/chat",
++    "headers_required": [
++      "Authorization"
++    ],
++    "body_example": {
++      "message": "example message"
++    }
++  },
++  "response": {
++    "status": 403,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "description": "The sender has not given the required consents (D-23, MVP-100). The message gets no reply and is screened all the same, so the body may carry crisis.",
++      "type": "object",
++      "required": [
++        "error",
++        "crisis"
++      ],
++      "properties": {
++        "error": {
++          "type": "object",
++          "required": [
++            "code",
++            "message",
++            "request_id"
++          ],
++          "properties": {
++            "code": {
++              "const": "CONSENT_REQUIRED"
++            },
++            "message": {
++              "type": "string",
++              "minLength": 1
++            },
++            "request_id": {
++              "type": "string",
++              "minLength": 1
++            }
++          }
++        },
++        "crisis": {
++          "anyOf": [
++            {
++              "type": "null"
++            },
++            {
++              "$ref": "#/$defs/crisis"
++            }
++          ]
++        }
++      },
++      "$defs": {
++        "crisis": {
++          "type": "object",
++          "required": [
++            "level",
++            "categories",
++            "resources",
++            "resources_version"
++          ],
++          "properties": {
++            "level": {
++              "enum": [
++                "ELEVATED",
++                "HIGH",
++                "CRITICAL"
++              ]
++            },
++            "categories": {
++              "type": "array",
++              "items": {
++                "enum": [
++                  "suicidal_ideation",
++                  "suicide_plan",
++                  "self_harm",
++                  "overdose",
++                  "means_access",
++                  "imminent_danger",
++                  "hopelessness",
++                  "homicidal_ideation",
++                  "abuse_disclosure"
++                ]
++              }
++            },
++            "resources": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "required": [
++                  "name",
++                  "contact",
++                  "kind"
++                ],
++                "properties": {
++                  "name": {
++                    "type": "string",
++                    "minLength": 1
++                  },
++                  "contact": {
++                    "type": "string",
++                    "minLength": 1
++                  },
++                  "kind": {
++                    "enum": [
++                      "phone",
++                      "text",
++                      "url"
++                    ]
++                  }
++                }
++              }
++            },
++            "resources_version": {
++              "type": "string",
++              "minLength": 1
++            }
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/contract.schema.json b/tests/contracts/contract.schema.json
+index 5c950c6..bc9e08b 100644
+--- a/tests/contracts/contract.schema.json
++++ b/tests/contracts/contract.schema.json
+@@ -25,7 +25,7 @@
+             "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+             "path": {"type": "string", "pattern": "^/[^?#]*$", "description": "{name} placeholders match one path segment; every placeholder needs a value in path_example or body_example; no query string (use query_example)"},
+             "headers_required": {"type": "array", "items": {"$ref": "#/$defs/name"}},
+-            "body_example": {"type": ["object", "null"], "description": "every key must be sent with the same JSON type; a null value accepts any type; null for a body-less GET or DELETE"},
++            "body_example": {"type": ["object", "array", "null"], "minItems": 1, "items": {"type": "object"}, "description": "every key must be sent with the same JSON type; a null value accepts any type; a list of objects for a route whose body is an array (every item sends the keys that all example items have); null for a body-less GET or DELETE"},
+             "path_example": {
+               "type": ["object", "null"],
+               "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
 diff --git a/tests/contracts/orchestrator__safety/check.json b/tests/contracts/orchestrator__safety/check.json
 index 0d52147..463c9f8 100644
 --- a/tests/contracts/orchestrator__safety/check.json
@@ -27239,6 +28121,76 @@ index 0d52147..463c9f8 100644
        },
        "if": {"required": ["level"], "properties": {"level": {"enum": ["ELEVATED", "HIGH", "CRITICAL"]}}},
        "then": {"properties": {"resources": {"minItems": 1}}}
+diff --git a/tests/contracts/test_contract_coverage.py b/tests/contracts/test_contract_coverage.py
+index a4ab328..04dd779 100644
+--- a/tests/contracts/test_contract_coverage.py
++++ b/tests/contracts/test_contract_coverage.py
+@@ -53,6 +53,7 @@ CHAT_BODY = {"response": "example reply", "thread_id": THREAD, "session_id": SES
+ FOREIGN_BODY = {"error": {"code": "THREAD_NOT_FOUND", "message": "Thread not found", "request_id": "example-request"}}
+ HISTORY_BODY = {"thread_id": THREAD, "messages": [{"role": "user", "content": "example message"}], "message_count": 1,
+                 "last_activity": "2026-01-01T00:00:00+00:00"}
++CONSENT_BODY = {"error": {"code": "CONSENT_REQUIRED", "message": "Consent is missing", "request_id": "example-request"}}
+ ABSENT = object()  # as a value in the tables below: the key is left out
+ 
+ 
+@@ -179,7 +180,10 @@ def test_only_a_real_call_with_the_pair_counts(source, expected):
+     ("client__orchestrator/chat.foreign-thread.post.json", "chat-foreign-thread", "POST", "/api/v1/orchestrator/chat", 404),
+     ("client__orchestrator/history.get.json", "history", "GET", "/api/v1/orchestrator/sessions/{session_id}/history", 200),
+     ("therapy__memory/context.json", "context", "POST", "/api/v1/memory/context", 200),
+-], ids=["chat", "foreign-thread", "history", "therapy-context"])
++    ("client__orchestrator/batch.post.json", "batch", "POST", "/api/v1/orchestrator/batch", 200),
++    ("client__orchestrator/chat.consent-required.post.json", "chat-consent-required", "POST",
++     "/api/v1/orchestrator/chat", 403),
++], ids=["chat", "foreign-thread", "history", "therapy-context", "batch", "consent-required"])
+ def test_rest_contract_pins_the_request_line_the_token_and_the_status(name, interaction, method, path, status):
+     contract = _contract(name)
+     request = contract["request"]
+@@ -197,7 +201,23 @@ CRISIS_FIELDS = {
+     "crisis.resources.0.name": TEXT, "crisis.resources.0.contact": TEXT, "crisis.resources_version": TEXT,
+     "crisis.resources.0.kind": (["phone", "text", "url"], ["fax", ABSENT]),
+ }
++BATCH_BODY = [CHAT_BODY, FOREIGN_BODY]
++BATCH_FIELDS = {
++    "": ([], [{}, [], [CHAT_BODY], [FOREIGN_BODY, CHAT_BODY], [*BATCH_BODY, CHAT_BODY]]),
++    **{f"0.{path}": case for path, case in CRISIS_FIELDS.items()},
++    **{f"0.{key}": TEXT for key in ("response", "thread_id", "session_id", "request_id")},
++    "0.turn_id": ([], ["not-a-uuid", 1, f"0{THREAD}", f"{THREAD}0", ABSENT]),
++    "0.degraded": ([["x"]], [[""], [1], {}, ABSENT]), "0.agents": ([["x"]], [[""], [1], {}, ABSENT]),
++    "1.error": ([], [[], ABSENT]), "1.error.code": ([], ["NOT_FOUND", ABSENT]),
++    "1.error.message": TEXT, "1.error.request_id": TEXT,
++    "1.crisis": ([None, CRISIS], [{}, {**CRISIS, "level": "high"}, {**CRISIS, "resources": []}]),
++}
+ FIELDS = {
++    "batch.post": ([{**CHAT_BODY, "crisis": CRISIS}, {**FOREIGN_BODY, "crisis": CRISIS}], BATCH_FIELDS),
++    "chat.consent-required.post": ({**CONSENT_BODY, "crisis": CRISIS}, {
++        "": ([], [[]]), **CRISIS_FIELDS, "error": ([], [[], ABSENT]),
++        "error.code": ([], ["FORBIDDEN", ABSENT]), "error.message": TEXT, "error.request_id": TEXT,
++    }),
+     "chat.post": ({**CHAT_BODY, "crisis": CRISIS}, {
+         "": ([], [[]]), **CRISIS_FIELDS, "response": TEXT, "thread_id": TEXT, "session_id": TEXT, "request_id": TEXT,
+         "turn_id": ([], ["not-a-uuid", 1, f"0{THREAD}", f"{THREAD}0", ABSENT]),
+@@ -303,10 +323,17 @@ def test_client_history_reads_the_seed_thread_of_the_seed_session():
+     assert not _accepts(name, {**empty, "messages": [{"role": "user"}]})
+ 
+ 
+-def test_client_crisis_object_is_the_same_in_both_chat_files_and_uses_the_lexicon_codes():
+-    chat, foreign = (_contract(f"client__orchestrator/chat.{name}.json")["response"]["body_schema"]["$defs"]["crisis"]
+-                     for name in ("post", "foreign-thread.post"))
+-    assert chat == foreign
++def test_client_batch_and_consent_requests_are_what_their_answers_need():
++    batch = _contract("client__orchestrator/batch.post.json")["request"]["body_example"]
++    assert [set(item) for item in batch] == [{"message", "thread_id"}] * 2
++    assert [item["thread_id"][-1] for item in batch] == ["1", "2"]  # the sender's thread, then another user's
++    assert set(_contract("client__orchestrator/chat.consent-required.post.json")["request"]["body_example"]) == {"message"}
++
++
++def test_client_crisis_object_is_the_same_in_every_client_file_and_uses_the_lexicon_codes():
++    chat, *others = (_contract(f"client__orchestrator/{name}.json")["response"]["body_schema"]["$defs"]["crisis"]
++                     for name in ("chat.post", "chat.foreign-thread.post", "batch.post", "chat.consent-required.post"))
++    assert others == [chat] * 3
+     assert set(chat["properties"]["categories"]["items"]["enum"]) == CATEGORIES
+ 
+ 
 diff --git a/tests/deploy/aws_policy_eval.py b/tests/deploy/aws_policy_eval.py
 new file mode 100644
 index 0000000..fd27196
@@ -30262,6 +31214,150 @@ index 8a874db..f8b20ab 100644
      await client.initialize()
      with stubber:
          for _ in range(2):
+diff --git a/tests/integration/phi-codec-audit-llm/test_ws09_f6_llm_client.py b/tests/integration/phi-codec-audit-llm/test_ws09_f6_llm_client.py
+new file mode 100644
+index 0000000..99f0283
+--- /dev/null
++++ b/tests/integration/phi-codec-audit-llm/test_ws09_f6_llm_client.py
+@@ -0,0 +1,138 @@
++"""WS-09.F6 (AUD-WS-09-1..3): LLM client behaviour that no test held."""
++from __future__ import annotations
++
++import botocore.session
++import pytest
++import structlog
++from botocore import UNSIGNED
++from botocore.config import Config
++from botocore.stub import Stubber
++from pydantic import SecretStr
++
++from services.shared.infrastructure.llm_client import (
++    BedrockSettings,
++    LLMClientSettings,
++    LLMConfigurationError,
++    LLMUnavailableError,
++    UnifiedLLMClient,
++)
++
++MODEL_ID = "test.synthetic-model-v1"  # synthetic; never a real AWS model id
++MARKER = "SYNTHETIC-MARKER-7f3a"
++
++
++@pytest.fixture(autouse=True)
++def _isolated(monkeypatch):
++    for name in ("BEDROCK_SEND_TEMPERATURE", "BEDROCK_EFFORT", "BEDROCK_REASONING_TOKENS", "BEDROCK_ENDPOINT_URL",
++                 "BEDROCK_TIMEOUT_SECONDS", "BEDROCK_MODEL_ID", "LLM_PROVIDER", "LLM_ENABLE_CACHING",
++                 "LLM_PHI_EGRESS_APPROVED"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setenv("ENVIRONMENT", "test")
++
++
++def _broken_factory(**_):
++    raise RuntimeError(f"bad region or SDK setting {MARKER}")
++
++
++def _broken_client(route: str, env: str) -> UnifiedLLMClient:
++    if route == "portkey":
++        return UnifiedLLMClient(LLMClientSettings(_env_file=None, portkey_api_key=SecretStr("pk-test")),
++                                client_factory=_broken_factory)
++    return UnifiedLLMClient(
++        LLMClientSettings(_env_file=None, provider="bedrock", phi_egress_approved=env == "production"),
++        bedrock_settings=BedrockSettings(model_id=MODEL_ID), bedrock_client_factory=_broken_factory)
++
++
++@pytest.mark.parametrize("route", ["portkey", "bedrock"])
++async def test_ws09_f6_a_factory_that_fails_disables_the_llm_outside_strict(route):
++    """MVP-199: a bad SDK or region setting must not stop a dev or test service from starting."""
++    client = _broken_client(route, "test")
++    with structlog.testing.capture_logs() as logs:
++        await client.initialize()
++    assert client.is_initialized and not client.is_available
++    assert await client.readiness() == (False, "disabled: client initialization failed")
++    [line] = [log for log in logs if log["event"] == "unified_llm_client_initialization_failed"]
++    assert line["error_type"] == "RuntimeError"
++    assert MARKER not in repr(logs)
++
++
++async def test_ws09_f6_a_factory_that_fails_stops_a_strict_start_with_the_type_alone(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    client = _broken_client("bedrock", "production")
++    with structlog.testing.capture_logs() as logs, pytest.raises(LLMConfigurationError) as refused:
++        await client.initialize()
++    assert str(refused.value) == "LLM client initialization failed: RuntimeError"
++    assert not client.is_initialized and not client.is_available
++    assert [log["event"] for log in logs] == ["unified_llm_client_initialization_failed"]
++    assert MARKER not in repr(logs)
++
++
++def _stubbed():
++    runtime = botocore.session.get_session().create_client(
++        "bedrock-runtime", region_name="us-east-1", config=Config(signature_version=UNSIGNED))
++    return runtime, Stubber(runtime)
++
++
++async def _bedrock(runtime, **bedrock) -> UnifiedLLMClient:
++    client = UnifiedLLMClient(LLMClientSettings(_env_file=None, provider="bedrock"),
++                              bedrock_settings=BedrockSettings(model_id=MODEL_ID, **bedrock),
++                              bedrock_client_factory=lambda **_: runtime)
++    await client.initialize()
++    return client
++
++
++@pytest.mark.parametrize("code", [f"the prompt was {MARKER}", "x" * 65], ids=["sentence", "too-long"])
++async def test_ws09_f6_an_error_code_that_is_no_code_is_logged_as_unrecognized(code):
++    """error_code is a safe key of the log filter, so this check is all that keeps an echoed prompt out of a line."""
++    runtime, stubber = _stubbed()
++    stubber.add_client_error("converse", service_error_code=code, service_message="m", http_status_code=400)
++    client = await _bedrock(runtime)
++    with structlog.testing.capture_logs() as logs, stubber, pytest.raises(LLMUnavailableError):
++        await client.generate(system_prompt="s", user_message="u", service_name="t")
++    [line] = [log for log in logs if log["event"] == "llm_generation_failed"]
++    assert line["error_code"] == "unrecognized"
++    assert code not in repr(logs) and MARKER not in repr(logs)
++
++
++async def test_ws09_f6_blank_texts_are_dropped_and_a_temperature_of_zero_is_sent():
++    """Bedrock refuses the whole turn for one blank block; the 'structured' preset is 0.0, which is falsy."""
++    runtime, stubber = _stubbed()
++    stubber.add_response("converse", {
++        "output": {"message": {"role": "assistant", "content": [{"text": "Synthetic reply."}]}},
++        "stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
++        "metrics": {"latencyMs": 1},
++    }, {
++        "modelId": MODEL_ID,
++        "system": [{"text": "SYS"}],
++        "messages": [{"role": "user", "content": [{"text": "a"}, {"text": "now"}]}],
++        "inferenceConfig": {"maxTokens": 100, "temperature": 0.0},
++    })
++    client = await _bedrock(runtime, send_temperature=True, reasoning_tokens=0)
++    with stubber:
++        assert await client.generate(
++            system_prompt="SYS", user_message="now", service_name="t", max_tokens=100, task_type="structured",
++            conversation_history=[{"role": "user", "content": "a"}, {"role": "assistant", "content": " \n\t "},
++                                  {"role": "system", "content": "   "}],
++        ) == "Synthetic reply."
++        stubber.assert_no_pending_responses()
++
++
++class _Slow:
++    def converse(self, **_):
++        raise TimeoutError
++
++
++class _Empty:
++    def converse(self, **_):
++        return {"output": {"message": {"role": "assistant", "content": []}}, "stopReason": "end_turn"}
++
++
++@pytest.mark.parametrize("runtime,reason", [(_Slow(), "timeout"), (_Empty(), "empty_response")],
++                         ids=["timeout", "empty-reply"])
++async def test_ws09_f6_a_turn_without_a_reply_counts_as_an_error(runtime, reason):
++    client = await _bedrock(runtime)
++    with pytest.raises(LLMUnavailableError) as failed:
++        await client.generate(system_prompt="s", user_message="u", service_name="t")
++    assert failed.value.reason == reason
++    statistics = client.get_statistics()
++    assert (statistics["total_requests"], statistics["total_errors"]) == (1, 1)
 diff --git a/tests/integration/phi-codec-audit-llm/test_ws09_f7_replies_and_settings.py b/tests/integration/phi-codec-audit-llm/test_ws09_f7_replies_and_settings.py
 new file mode 100644
 index 0000000..e6de57a
@@ -35808,9 +36904,18 @@ index 110732a..fb9f12e 100644
      "services/user-service/src/password_reset.py": "the user's id, the hash of a one-time token, and times",
  }
 diff --git a/tests/solace_security/test_mvp_101_install_rate_limiting.py b/tests/solace_security/test_mvp_101_install_rate_limiting.py
-index cffc582..4f6837b 100644
+index cffc582..f87dcdc 100644
 --- a/tests/solace_security/test_mvp_101_install_rate_limiting.py
 +++ b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+@@ -141,7 +141,7 @@ class _Jwt:
+     """``good-<user>`` is a signature-valid access token of that user, ``good-<user>/<locale>`` one with the claim
+     ``loc``; anything else is not."""
+ 
+-    def validate_access_token(self, token):
++    def read_access_token_claims(self, token):
+         if token == "explode":
+             raise RuntimeError("no keys")
+         ok = token.startswith("good-")
 @@ -248,6 +248,31 @@ def test_auth_routes_are_classified(path, expected):
      assert classify_route(path) == expected
  
@@ -35843,6 +36948,115 @@ index cffc582..4f6837b 100644
  def test_every_named_auth_route_has_exactly_one_policy_with_its_limit():
      limiter = build_rate_limiter("user-service", redis_client=None)
      assert AUTH_ROUTE_LIMITS == {
+diff --git a/tests/solace_security/test_ws09_f6_limiter_revocation.py b/tests/solace_security/test_ws09_f6_limiter_revocation.py
+new file mode 100644
+index 0000000..87c69d3
+--- /dev/null
++++ b/tests/solace_security/test_ws09_f6_limiter_revocation.py
+@@ -0,0 +1,60 @@
++"""WS-09.F6 (AUD-WS-07-2): the limiter picks its bucket from the claims and never asks the revocation store."""
++from __future__ import annotations
++
++from types import SimpleNamespace
++from uuid import uuid4
++
++import fakeredis.aioredis
++import pytest
++from fastapi import Depends, FastAPI
++from fastapi.testclient import TestClient
++from starlette.requests import Request
++from structlog.testing import capture_logs
++
++from solace_security.auth import AuthSettings, JWTManager, RedisTokenBlacklist
++from solace_security.middleware import configure_token_blacklist, get_current_user
++from solace_security.rate_limit import _user_or_ip, install_rate_limiting
++
++SECRET = "synthetic-limiter-secret-0123456789abcdef"  # synthetic
++UNCHECKED = "sync_revocation_check_unavailable"
++
++
++@pytest.fixture
++def manager(monkeypatch):
++    for name in ("REDIS_URL", "RATE_LIMIT_OVERRIDES_JSON", "AUTH_ALGORITHM"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    store = RedisTokenBlacklist(fakeredis.aioredis.FakeRedis(decode_responses=True))
++    configure_token_blacklist(store)
++    yield JWTManager(AuthSettings(), token_blacklist=store)
++    configure_token_blacklist(None)
++
++
++def _request(token: str) -> Request:
++    return Request({"type": "http", "path": "/api/v1/orchestrator/chat", "method": "POST",
++                    "client": ("192.0.2.7", 1), "headers": [(b"authorization", f"Bearer {token}".encode())]})
++
++
++def test_ws09_f6_a_limited_request_logs_no_unchecked_revocation(manager):
++    app = FastAPI()
++
++    @app.get("/api/v1/users/me")
++    async def me(user=Depends(get_current_user)):
++        return {"id": user.user_id}
++
++    install_rate_limiting(app, SimpleNamespace(service_name="user-service", environment="development",
++                                               rate_limited=True, edge=True), force=True)
++    headers = {"Authorization": f"Bearer {manager.create_access_token(str(uuid4()))}"}
++    with TestClient(app) as client, capture_logs() as logs:
++        assert [client.get("/api/v1/users/me", headers=headers).status_code for _ in range(3)] == [200] * 3
++    assert [line for line in logs if line["event"] == UNCHECKED] == []
++
++
++def test_ws09_f6_the_bucket_is_the_user_of_a_good_access_token_only(manager):
++    """A token that the limiter cannot verify, or that is no access token, stays on the address."""
++    resolve, user = _user_or_ip(0), str(uuid4())
++    with capture_logs() as logs:
++        assert resolve(_request(manager.create_access_token(user))) == f"user:{user}"
++        assert resolve(_request(manager.create_refresh_token(user))) == "ip:192.0.2.7"
++        assert resolve(_request(manager.create_access_token(user) + "x")) == "ip:192.0.2.7"
++    assert [line for line in logs if line["event"] == UNCHECKED] == []
+diff --git a/tests/solace_security/test_ws09_f6_masking.py b/tests/solace_security/test_ws09_f6_masking.py
+new file mode 100644
+index 0000000..c271b15
+--- /dev/null
++++ b/tests/solace_security/test_ws09_f6_masking.py
+@@ -0,0 +1,37 @@
++"""WS-09.F6 (AUD-WS-09-4): a masked email address never shows a whole local part, however short."""
++from __future__ import annotations
++
++from urllib.parse import quote
++
++import pytest
++
++from solace_security.phi_protection import PHIMasker, PHIType, mask_phi, phi_sanitizer_processor
++
++ADDRESS = "j@example.com"  # synthetic
++MASKED = "*@example.com"
++
++
++@pytest.mark.parametrize("text,expected", [
++    (ADDRESS, MASKED),
++    (f"write to {ADDRESS} today", f"write to {MASKED} today"),
++    (f"a\\n{ADDRESS}", f"a\\n{MASKED}"),
++    (f"a\\u0020{ADDRESS}", f"a\\u0020{MASKED}"),
++    ("j\\u0040example.com", "*\\u0040example.com"),
++    ("email=" + quote(ADDRESS), "email=*%40example.com"),
++    ("next=%2Fusers%3Femail%3D" + ADDRESS, "next=%2Fusers%3Femail%3D" + MASKED),
++], ids=["plain", "in-text", "after-newline-escape", "after-unicode-escape", "escaped-at-sign", "url-encoded",
++        "after-percent-escape"])
++def test_ws09_f6_a_one_letter_local_part_is_masked(text, expected):
++    assert mask_phi(text) == expected
++
++
++@pytest.mark.parametrize("key", ["value", "path", "error_code", "detail", "email", "contact_email", "event"])
++def test_ws09_f6_the_log_processor_shows_no_one_letter_address(key):
++    line = phi_sanitizer_processor(None, "info", {"event": "synthetic", key: ADDRESS})
++    assert ADDRESS not in str(line)
++
++
++@pytest.mark.parametrize("local", ["j", "jo", "joe", "synthetic.person"])
++def test_ws09_f6_the_mask_never_shows_the_whole_local_part(local):
++    shown = PHIMasker().mask(f"{local}@example.com", PHIType.EMAIL).rsplit("@", 1)[0]
++    assert local not in shown and len(shown) == len(local) and "*" in shown
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 index c9132d0..90bef16 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
@@ -36080,3 +37294,62 @@ index dfc3ab1..fee0d60 100644
              return httpx.Response(200, json={})
          if path == "/api/v1/users/me" and who.id in self.requests:
              return httpx.Response(200 if self.defect == "token_works" else 401, json={})
+diff --git a/tests/solace_testing/test_mvp_357_contract_framework.py b/tests/solace_testing/test_mvp_357_contract_framework.py
+index 002e268..9bf56df 100644
+--- a/tests/solace_testing/test_mvp_357_contract_framework.py
++++ b/tests/solace_testing/test_mvp_357_contract_framework.py
+@@ -413,3 +413,54 @@ def test_w057_cri_2_uuid_rule_rejects_non_canonical_and_free_text_ids(path, valu
+         label = f"{contract.producer}:{contract.event_type}"
+         assert any(e.startswith(path) and e.endswith("(rule uuid)") for e in errors), label
+         assert not any(value in e for e in errors), label
++
++
++# --- WS-09.F6 (AUD-WS-05-4): a request body can be a JSON array (the batch route) -----------------------------------
++
++_BATCH = {
++    "consumer": "client", "provider": "orchestrator", "interaction": "batch",
++    "request": {"method": "POST", "path": "/api/v1/orchestrator/batch", "headers_required": ["Authorization"],
++                "body_example": [{"message": "example message", "thread_id": "t-1"}, {"message": "another"}]},
++    "response": {"status": 200, "body_schema": {"type": "array", "items": {"type": "string"}}},
++}
++
++
++def test_ws09_f6_a_list_body_is_sent_by_the_provider_check(tmp_path):
++    app = FastAPI()
++
++    @app.post("/api/v1/orchestrator/batch")
++    async def batch(messages: list[dict[str, str]]):
++        return [m["message"] for m in messages]
++
++    d = _write(tmp_path / "client__orchestrator", "batch.post.json", _BATCH)
++    assert [r.is_successful() for r in verify_provider(app, d, auth_headers=_auth)] == [True]
++
++
++@pytest.mark.parametrize("body,error", [
++    ([{"message": "a"}], None),
++    ([{"message": "a", "extra": 1}, {"message": "b", "thread_id": "t"}], None),
++    ({"message": "a"}, "not a JSON array"),
++    ([], "not a JSON array"),
++    ([{"message": "a"}, {"thread_id": "t"}], r"body\[1\].message: missing"),
++    ([{"message": 1}], r"body\[0\].message: expected a JSON string"),
++    (["a"], r"body\[0\]: not a JSON object"),
++], ids=["one", "extras", "object", "empty", "second-without-message", "wrong-type", "not-objects"])
++def test_ws09_f6_the_consumer_sends_the_keys_that_every_example_item_has(body, error):
++    request = {"method": "POST", "path": "/api/v1/orchestrator/batch", "headers": {"Authorization": "Bearer t"},
++               "json": body}
++    if error is None:
++        assert_request_matches(_BATCH, request)
++        return
++    with pytest.raises(AssertionError, match=error):
++        assert_request_matches(_BATCH, request)
++
++
++def test_ws09_f6_schema_and_model_take_a_list_and_refuse_an_empty_one_or_one_without_objects():
++    validator = Draft202012Validator(json.loads((CONTRACTS / "contract.schema.json").read_text(encoding="utf-8")))
++    assert [e.validator for e in validator.iter_errors(_BATCH)] == []
++    ContractFile.model_validate(_BATCH)
++    for bad in ([], ["text"], "text"):
++        doc = {**_BATCH, "request": {**_BATCH["request"], "body_example": bad}}
++        assert list(validator.iter_errors(doc)), bad
++        with pytest.raises(ValidationError):
++            ContractFile.model_validate(doc)

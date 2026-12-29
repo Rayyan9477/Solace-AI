@@ -85,10 +85,10 @@ index 222f7c3..e8b4e62 100644
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
 diff --git a/docs/mvp/exec-state/reports/WS-12.F6-report.md b/docs/mvp/exec-state/reports/WS-12.F6-report.md
 new file mode 100644
-index 0000000..6f7fc76
+index 0000000..8c1a347
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F6-report.md
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,171 @@
 +# WS-12.F6: the shared crisis screen reads dashes, brackets, new emoji and an announced overdose
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `419a35cef37c05c674a3d15749b4d38abb8b661c`; head tree: see the hand-back.
@@ -185,6 +185,81 @@ index 0000000..6f7fc76
 +
 +- No real model, no live stack, no Docker, no image build, no CI run. No clinician.
 +- The newly paging texts of the crosses were counted and compared with a comma in the same place, not read one by one.
++
++
++## Fix round 1 (2026-12-29)
++
++All four findings are closed as defect classes. The work was interrupted three times. A fourth run found the edits complete, changed no code, probed the scenarios of the four findings on the base, on round 0 and on the final code, and ran the RED and every suite again on the final tree. The comparisons, the speed and the mutations without "again" are of the third run. Where this section and the text above differ, this section holds.
++
++| Finding | Result |
++| --- | --- |
++| R0-SPEC-1 (important) | **Closed.** `_COMPOUNDS` holds every compound that the lexicon writes with a hyphen: also the two medicines, the poison, three more classes of medicine, a weed-killer, step-grandparents and step-grandchildren, ages in every unit, a good-bye and others. A test walks the parsed patterns of the YAML and takes the compounds (over 200) from there, so a new one that is left out fails. The list was too open on the other side as well: its "self-" took any word after it. Its second halves are closed now |
++| R0-SPEC-2 (minor) | **Closed in code.** Times (now, tonight, later), directions (also "over there"), a closed list of places (also with "in"), and "&", "+" or "then" for the "and". What stays open (an errand that is no verb of going, a place outside the list, a comma after the verb) is in 11.8 |
++| R0-CRITICAL-1 (important) | **Closed for the class, in another way than proposed.** The hole was not in the three rules only: about every rule that wants its act right after "to" had it (dying, killing, another person's act, the past tense). A slot in each would leave the next rule open. `_JOINED_GOING` in `screen.py` adds one plain copy of a clause without its joined verb of going, for every rule and subject; the clause as typed is read too. The list `joined_go` of round 0 and its slots are gone, so the patterns and the witnesses are those of 1.1 again. "Gone" counts only after "has", or after "'s" before a listed act: "is gone" is a loss (found by two tests of `test_lexicon_v1_1.py` in this round and fixed) |
++| R0-CRITICAL-2 (minor) | **Closed.** `_LIST_JOINT`: when "or", "nor", a slash, "&" or "+" (also with a quote after it) stands right before the match, the word after the cue is an item of the list and the cue denies the match as in 1.1. "Not" and "without" are read as in 1.1, because nothing may screen lower than there |
++
++Probe of the fourth run: 22,638 synthetic lists ("cue, unstopped word, joint, word of a rule"). None pages that paged in the base and is quiet now. Of those that page newly (round 0: 5,616; now 1,816) the ones outside this finding have "not" or "without" as the cue, or a quote or star that stands apart from the word. A denial listed after an opening bracket, a comma or a spaced dash pages: binding ruling 2, and the comma as in the base.
++
++### RED, GREEN
++
++- `test_lexicon_v1_2.py` as it is now on the code of round 0 (a copy): 24 failed, 98 passed. They are every compound of the lexicon with each long dash and a danger told with one; the listed denials; and the tests of the joined verb of going. Later REDs, each seen before its fix: the listed denials with "&", "+" and a quote (1,862 texts); five tests with the further places and joints; two tests of `test_lexicon_v1_1.py` and one new one for "is gone and".
++- GREEN: the same file on the final code passes (in the 5,322 below).
++- Mutations on a copy (`screen.py`): 32 changes, each caught by a test. Five survived at first (three in the list of compounds, the list for "not", an act after "going" that needs no "-ing") and got a text of their own. The last ten were run again on the final code by the fourth run: 10 of 10 caught.
++
++### Nothing screens lower
++
++| Set | Texts | Lower than 1.1 | Newly paging against round 0 |
++| --- | --- | --- | --- |
++| the corpora of WS-12.F5 | 871,122 | **0**, no category lost | 10, all read: a joined verb of going before an act of this person or another. The 7 texts about a wife who "is gone", named as hers for a while in this round, read as in 1.1 |
++| the random cross of round 0 | 261,502 | 767, the same 767 texts as in round 0 | 498; 30 read: ages and other compounds typed with a long dash, and overdoses with a verb of going |
++
++One text of the cross is lower than in round 0 and equal to 1.1 (it had been read through the open "self-"). Both sets were run on the final rules. The last edit after that, a first-letter guard in `_JOINED_GOING`, changes only its speed: on all 1,132,624 texts the pattern gives the same result with and without it.
++False pages: "go and", "go home then", "go over there &", "go in my room and" or "go" put after every auxiliary of 3,848 quiet texts (5,785 texts): 174 page, and every one of them pages in 1.1 with the same words.
++
++### Speed
++
++The machine was shared (load 6 to 15 on 4 processors); processor time, both versions in turns in one process, the least of many runs. Against 1.0: the 182 texts of WS-12.F5 nearest the limit have at most 1.95 to 1.97. Of 28 new ones that repeat a verb of going or a compound, **one stands above 2.0**: 2.05 (9.7 to 19.9 ms), the same sentence about a relative who goes and overdoses, 233 times without a full stop; a second stands at 1.96 to 2.05. Against 1.1 they are at 1.5 to 1.6. The cost is the reading of one more clause of 10,000 characters by every pattern, so no single pattern can be made quicker for it; a limit on the length of the clause would be a hole.
++Against 1.1, the 97 texts of round 0: at most 1.83 but for the two with a new emoji named above. One text of single words stood at 42.2 ms in one run under load (34.9 for 1.1 in the same run) and at 36.0 and 38.0 ms in two others; none is newly above 40 ms otherwise.
++
++### Regression
++
++One pytest process at a time, on the final tree unless a row says otherwise:
++
++| Suite | Result |
++| --- | --- |
++| tests/clinical without `test_screen_text_properties.py` | 5,322 passed |
++| `test_screen_text_properties.py`, all of it | 6,446 passed |
++| services/safety_service/tests | 2,301 passed, 1 skipped |
++| diagnosis, `-k screen` | 2,052 passed |
++| orchestrator, `-k "screen or crisis"` | 1,173 passed |
++| therapy, `-k "lexicon or screen or parity"` | 58 passed |
++| memory, `test_mvp_144_crisis_retention.py` | 1,294 passed |
++| tests/build, `-k "lexicon or lint"` | 60 passed, 12 skipped |
++
++The checksums of the sources, the tests and the record were the same before and after. The compiled lexicon file that the runs used is git-ignored and removed.
++
++### Rulings (proposed; they replace ruling 1 in part)
++
++7. Ruling: a joined verb of going is left out in a plain copy for every rule, not given a slot in the named rules - the hole was in about every act rule - cost if wrong: an ordinary sentence with such a verb pages when the same sentence without it does.
++8. Ruling: a compound that only an exclusion of the lexicon names ("second-hand") is not in the closed list - with a long dash the page stays, as in 1.1 - cost if wrong: a false page on that spelling.
++9. Ruling: 2.05 times 1.0 for two repeated sentences of 10,000 characters goes on record beside the exceptions of WS-12.F5 - it stays at half of the 40 ms - cost if wrong: 10 ms on a message of that length.
++
++### Notes
++
++- A denial with a joined verb of going pages where the same denial without it pages already in 1.1 (rules whose policy is "never"); it is in 11.8.
++- "Do not" before a listed word and "or" reads as in 1.1 (it pages): its cue is "not", which finding CRITICAL-2 leaves out and ruling 1 of the brief protects.
++- Not part of the findings: a listed person who "threatened to" and the short form of the overdose verb screens NONE also without a verb of going, in 1.1 as now (ID-OTHER-SUICIDE reads the short form after "wants to").
++- Not part of the findings either: OD-TAKEN-AMOUNT leaves out an amount of co-codamol with "this month" or "this year" after it (NONE), in 1.1 as now, with any hyphen. My phrase for the em dash was such a text and failed a test of the tails, so the phrase set has the anti-depressant compound (OD-INTENT) in its place.
++- `lexicon_witnesses_v1.json` is as in the base again. The phrase set has 1,208 positives (22 of this task) and 648 negatives (8); the word list 299 shared lists. "Files" above holds with that change.
++
++### Hand-offs (more, for WS-12.F7, `docs/CLINICAL-VALIDATION.md`)
++
++- 11.3, step 2, at the end: "Since version 1.2 a clause with a joined verb of going (go and, went home and, going to the kitchen and; `_JOINED_GOING`) is read without it as well, with its own plain copies, so an added clause comes from at most twice as many copies."
++- 11.3, step 4: the sentence of the hand-off above ends with "; in a list (\"I don't fight or ...\") such a word is one of the things denied, and the cue counts."
++
++### Not verified
++
++As above. The speed was not measured again in the fourth run (the machine was busy; the code is the same). The newly paging texts of the cross were read as a sample of 30, not all.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 index 8039a3b..93b6b6c 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
@@ -227,7 +302,7 @@ index 4aab7ee..9d8acb8 100644
  #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
  LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index 49e3014..5076ecc 100644
+index 49e3014..9b786f6 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -6,24 +6,28 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -265,7 +340,7 @@ index 49e3014..5076ecc 100644
     ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
     clause without its hedges shows that an exclusion of the pattern applies (``_excluded_without_hedges``).
  5. The level is the highest matched rule level (max only: nothing lowers it). Categories, rule ids and negated rule
-@@ -95,9 +99,17 @@ STRUGGLE_WORDS: frozenset[str] = frozenset(
+@@ -95,9 +99,18 @@ STRUGGLE_WORDS: frozenset[str] = frozenset(
      {"try", "tries", "tried", "trying", "hard", "harder", "difficult", "struggle", "struggling", "fight", "fighting", "promise",
       "promised", "trust", "how", "help", "reason", "reasons", "can't", "cant", "cannot"}
  )
@@ -279,13 +354,14 @@ index 49e3014..5076ecc 100644
 +)
  _STRUGGLE_CUES = frozenset({"not", "without"})
 +#: What joins two items of a list right before a match, also with a quote after it: the word after the cue is then one item and the
-+#: match the next ("I don't fight or ..."), so the cue denies both. "Not" and "without" are read as before version 1.2: "can not
-+#: stop eating or ...".
++#: match the next ("I don't fight or ..."), so the cue denies both. "Not" and "without" are read as before version 1.2 ("can not
++#: stop eating or ..."): the words they had then still count, the forms added since do not ("did not quit or ...").
 +_LIST_JOINT = re.compile(r"(?:\bn?or |[/&+] ?)[\"'*]*\Z")
++_UNSTOPPED_IN_A_LIST = UNSTOPPED_WORDS - {"stops", "stopped", "stopping", "quit", "quits", "quitting"}
  
  _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
  _CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |" + _BREAK_WORDS)
-@@ -116,6 +128,36 @@ _FILLERS = re.compile(
+@@ -116,6 +129,36 @@ _FILLERS = re.compile(
      r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
  )
  _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
@@ -322,7 +398,7 @@ index 49e3014..5076ecc 100644
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
  #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
-@@ -177,6 +219,37 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
+@@ -177,6 +220,37 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
  #: no act back (fix round 2). "Rather not" stays as it is.
  _RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very|much|far|way|a lot|really|honestly|just|frankly|infinitely"
                            r"|(?:a |one )?(?:\d{2,}|hundred|thousand|million) times)){0,3} (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
@@ -360,7 +436,7 @@ index 49e3014..5076ecc 100644
  _POLITE_WORDS = frozenset({"like", "love", "prefer", "rather", "sooner", "ready"})
  #: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
  #: are real words and are not read as contractions here.
-@@ -231,7 +304,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
+@@ -231,7 +305,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
  _LONE_HEDGES = frozenset(word for word in HEDGE_WORDS + EXPLETIVES if " " not in word) - {"just", "simply", "ever",
                                                                                           "damn", "bloody"}
  _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
@@ -371,7 +447,7 @@ index 49e3014..5076ecc 100644
  #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
  _WORD_EDGES = str.maketrans(dict.fromkeys("\"()[]{}<>*_~/|\\+=&%#-", " "))
  _WORD_CHAR = re.compile(r"[^\W_]")
-@@ -264,10 +339,17 @@ class ScreenResult:
+@@ -264,10 +340,17 @@ class ScreenResult:
      lexicon_version: str
  
  
@@ -390,7 +466,7 @@ index 49e3014..5076ecc 100644
          return " "
      if category[0] == "M" or category in ("Co", "Cn"):
          return ""
-@@ -297,7 +379,8 @@ def _normalize(text: str) -> str:
+@@ -297,7 +380,8 @@ def _normalize(text: str) -> str:
  
  
  def screening_form(text: str) -> str:
@@ -400,7 +476,7 @@ index 49e3014..5076ecc 100644
      return _fold(_normalize(mark_line_breaks(text)))
  
  
-@@ -311,18 +394,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+@@ -311,18 +395,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
  
  def _mark_inner_symbols(match: re.Match[str]) -> str:
      """One mark for the symbols between two letters; other characters stay."""
@@ -446,7 +522,7 @@ index 49e3014..5076ecc 100644
  
  
  def _fold(normalized: str) -> str:
-@@ -418,7 +522,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
+@@ -418,7 +523,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
          words = set(clause.translate(_WORD_EDGES).split(" "))
          if _PLAIN_TRIGGERS.isdisjoint(words) and "'" not in clause:
              continue
@@ -460,7 +536,7 @@ index 49e3014..5076ecc 100644
              copy = copy.strip()
              if copy and copy not in seen:
                  added[copy] = None
-@@ -445,7 +554,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
+@@ -445,7 +555,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
              goes_on = _DREAM_LEAD.match(clause) is None and _AFTER_A_DREAM.fullmatch(clause) is None
  
  
@@ -470,7 +546,7 @@ index 49e3014..5076ecc 100644
      """The two texts that are screened: the message as written, and every clause that another reading of it adds.
  
      The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form, the ``repaired`` copies
-@@ -453,12 +563,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -453,12 +564,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
      not be screened again (W123-S4-ENG-2).
      """
@@ -489,7 +565,7 @@ index 49e3014..5076ecc 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -470,12 +583,14 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -470,12 +584,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      return variants
  
  
@@ -502,14 +578,15 @@ index 49e3014..5076ecc 100644
 +    """Whether the cue at ``position`` says that the act goes on (``UNSTOPPED_WORDS``), or is a "not" or "without" that tells
 +    a struggle with it (``STRUGGLE_WORDS``). ``listed``: the match is the next item of a list (``_LIST_JOINT``)."""
 +    struggles = tokens[position] in _STRUGGLE_CUES
-+    if (struggles or not listed) and not UNSTOPPED_WORDS.isdisjoint(tokens[position + 1:position + 3]):
++    unstopped = UNSTOPPED_WORDS if not listed else _UNSTOPPED_IN_A_LIST if struggles else frozenset()
++    if not unstopped.isdisjoint(tokens[position + 1:position + 3]):
          return True
 +    if not struggles:
 +        return False
      if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
          return True  # "I don't know if I can not ..."
      for before in reversed(tokens[:position]):
-@@ -486,8 +601,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
+@@ -486,8 +603,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
      return False
  
  
@@ -520,7 +597,7 @@ index 49e3014..5076ecc 100644
          return False
      after = tokens[position + 1:position + 3]
      if after and after[0] in AFFIRMING_FRAMES:
-@@ -496,8 +611,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
+@@ -496,8 +613,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
  
  
  def split_clauses(text: str) -> list[str]:
@@ -531,7 +608,7 @@ index 49e3014..5076ecc 100644
  
  
  class _Variant:
-@@ -599,18 +714,22 @@ class _Variant:
+@@ -599,18 +716,22 @@ class _Variant:
          clause_start = self.starts[index]
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
@@ -559,7 +636,7 @@ index 49e3014..5076ecc 100644
  
      def denied(self, index: int, match: re.Match[str]) -> bool:
          """Whether a perfect-tense cue denies ``match`` (``PERFECT_CUES``) and the message ends there."""
-@@ -734,15 +853,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+@@ -734,15 +855,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
  
  
  def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None,
@@ -578,7 +655,7 @@ index 49e3014..5076ecc 100644
      candidates = _candidates(lexicon, variants, prefilter)
      for variant in variants:
          for rule, patterns in candidates:
-@@ -765,14 +884,16 @@ def screen_text(text: str) -> ScreenResult:
+@@ -765,14 +886,16 @@ def screen_text(text: str) -> ScreenResult:
      """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
      lexicon = load_lexicon()
      normalized = _normalize(mark_line_breaks(text))
@@ -683,10 +760,10 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..547cf7b
+index 0000000..3df9b0b
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,470 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -998,8 +1075,12 @@ index 0000000..547cf7b
 +            for link in ("or", "nor") for act in ("self-harm", "self harm", "hurt myself", "suicidal thoughts")]
 +    said += [f"i {cue} {word}{joint}self-harm" for cue in simple for word in sorted(UNSTOPPED_WORDS)
 +             for joint in ("/", " / ", " & ", "&", " + ", ' or "', " or '", " nor \u201c", " or *")]
++    # "Not" and "without" keep the page of 1.1 with the words of 1.1, and deny as in 1.1 with the forms that 1.2 added.
++    added = {"stops", "stopped", "stopping", "quit", "quits", "quitting"}
++    said += [f"{lead} {word}{joint}{act}" for lead in ("i do not", "i did not", "i have not", "a week without") for word in sorted(added)
++             for joint in (" or ", " nor ", "/", " & ", ' or "') for act in ("self-harm", "suicidal thoughts")]
 +    assert _paging(said) == []
-+    assert _below([f"i can not {word} or self-harm" for word in sorted(UNSTOPPED_WORDS)]) == []  # as in 1.1
++    assert added < UNSTOPPED_WORDS and _below([f"i can not {word} or self-harm" for word in sorted(UNSTOPPED_WORDS - added)]) == []
 +    # What did not stop is still told when the list is one of its objects, or the word itself is listed.
 +    assert _below(["i can not stop or control the suicidal thoughts", "i can not stop drinking or self-harming", "i never stopped drinking or self-harming",
 +                   "it didn't help or stop my suicidal thoughts"]) == []

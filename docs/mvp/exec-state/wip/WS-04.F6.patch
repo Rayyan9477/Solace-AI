@@ -442,10 +442,10 @@ index 6613cd2..c06e4d0 100644
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
 new file mode 100644
-index 0000000..59050bb
+index 0000000..cdb875a
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,136 @@
 +# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
 +
 +Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
@@ -564,7 +564,21 @@ index 0000000..59050bb
 +**Adapted tests:** `test_mvp_352_deploy_runbook.py` (the commands now have `--no-build`; the tag is put in) and `test_mvp_348_secrets_store.py`
 +(the tag is put in). Every assertion is kept.
 +
-+@@REG@@
++**Regression** (one process at a time, real containers, with `activate.sh`, tag `ws04f6`):
++
++| Suite | Result |
++|---|---|
++| `tests/deploy`, whole, in one run | 1602 passed, 22 skipped (`cfn-guard` is not on this machine) |
++| `tests/bootstrap` | 966 passed |
++| `tests/migrations` | 168 passed |
++| `tests/build` | 477 passed, 13 skipped, 1 failed: `test_mvp_008...[.venv/x]`, because `.venv` is a link in this worktree |
++| `tests/solace_infrastructure` | 1054 passed |
++| `services/user-service/tests -k erasure` | 106 passed |
++| restore checklist and missed-message rows on a real Postgres | 13 passed |
++
++An earlier run without `activate.sh` had 6 errors: the tools image could not download `sops` through the proxy. All six pass in the run above.
++The `:dev` images did not move in this round. The three `ws04f6` images of this lane are removed.
++
 +
 +**Ruling (proposed) 9:** the checklist starts without a build, and a new host builds everything first - a registry that is down cannot stop a
 +restore half way - a wrong tag starts an old release, against which the texts and the column `IMAGE` stand; nothing refuses it by itself.
