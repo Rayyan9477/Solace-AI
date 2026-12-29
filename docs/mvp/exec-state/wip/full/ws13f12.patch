@@ -5237,7 +5237,7 @@ index e139d6e..d0a8111 100644
 +**A person says that no mail came.** They got the same answer as everybody. Compare the address with your file, letter by letter, and
 +admit the right one; then they register again.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index 46996ad..0a62994 100644
+index 46996ad..6d4d604 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
@@ -5274,7 +5274,7 @@ index 46996ad..0a62994 100644
  
  - With a login at hand, leave out the link and start with step 3. It acknowledges the alert too.
 -- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert.
-+- **The sign-in page** says in words what went wrong. When it says "Treat the alert as not acknowledged", press again: that does no harm. It signs you out after 5 minutes without a touch and when you close or reload it. Sign in and press **Take over in my name** to see the patient id again. When you open its address again, also in the same tab, it asks for the alert anew. When it says "This can be old", it got no answer: do what the alert says below that.
++- **The sign-in page** says in words what went wrong. When it says "Treat the alert as not acknowledged", press again: that does no harm. It signs you out after 5 minutes without a touch and when you close or reload it. Sign in and press **Take over in my name** to see the patient id again. When you open its address again, also in the same tab, it asks for the alert anew. When it says "This can be old", it got no answer: do what the alert says below that. When you go on with something else before an answer is there, a dark line at the bottom says it: **"Alert ...: The alert is not acknowledged by you"** means that you have to go back to that alert.
 +- An alert that is not in the list there can be resolved, have another id, be about you, or have been acknowledged a moment ago. Compare the id with the mail, choose the level that the mail shows, and press **Acknowledge**: the answer says which it is.
 +- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page. If there was an update after the link was used, you now get it too. Do it before anybody resolves the alert.
  - **After a rise, do step 3 again, with the new level, also when you did it before.** The alert is open again and needs a new acknowledgement. When that comes by link or by an admin, the alert names nobody any more: your access to the record ends, and the updates no longer go to you, until you do step 3 again. When another clinician does step 3 before you, the access is theirs.
@@ -10239,10 +10239,10 @@ index 1aae103..a3b9271 100644
  def render_unavailable_page() -> str:
 diff --git a/services/notification-service/src/domain/alert_page.html b/services/notification-service/src/domain/alert_page.html
 new file mode 100644
-index 0000000..bbdb3c2
+index 0000000..ec633af
 --- /dev/null
 +++ b/services/notification-service/src/domain/alert_page.html
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,850 @@
 +<!DOCTYPE html>
 +<html lang="en">
 +<head>
@@ -10268,7 +10268,8 @@ index 0000000..bbdb3c2
 +body { margin: 0; background: var(--ground); color: var(--ink); font: 1.0625rem/1.5 system-ui, sans-serif; }
 +header, main { max-width: 38rem; margin: 0 auto; padding: 0 1rem; }
 +header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; min-height: 4.5rem; }
-+main { padding-bottom: 6rem; }
++html { scroll-padding-bottom: 14rem; }  /* so that the lines at the bottom do not lie over what has the focus */
++main { padding-bottom: 14rem; }
 +h1, h2, p, dl, fieldset { margin: 0 0 1rem; }
 +h1 { margin: 0; font-size: clamp(1.25rem, 5.5vw, 1.5rem); line-height: 1.25; }
 +h2 { font-size: 1.25rem; line-height: 1.3; }
@@ -10302,8 +10303,10 @@ index 0000000..bbdb3c2
 +.good { background: var(--good); }
 +.bad { background: var(--bad); }
 +summary { min-height: 3rem; padding: .625rem 0; cursor: pointer; }
-+#status { position: fixed; inset: auto 0 0; margin: 0; padding: .75rem 1rem; text-align: center; background: var(--ink); color: var(--ground); }
-+#status:empty { display: none; }
++#lines { position: fixed; inset: auto 0 0; text-align: center; background: var(--ink); color: var(--ground); }
++#lines p { margin: 0; padding: .75rem 1rem; }
++#lines p:empty { padding: 0; }
++#answer { font-weight: 600; }
 +</style>
 +</head>
 +<body>
@@ -10353,7 +10356,7 @@ index 0000000..bbdb3c2
 +<p class="soft">An alert about you is not in the list. This page signs you out after 5 minutes without a touch, and when you close or reload it.</p>
 +</section>
 +</main>
-+<p id="status" role="status"></p>
++<div id="lines"><p id="answer" role="status"></p><p id="status" role="status"></p></div>
 +<script>
 +"use strict";
 +// The tokens are in these variables only. Every value of a service goes into the page as text.
@@ -10392,6 +10395,7 @@ index 0000000..bbdb3c2
 +let target = null;  // the alert of the address
 +let alerts = new Map();
 +let cards = new Map();
++let answered = null;  // the alert whose answer came while the clinician was somewhere else on the page
 +
 +const byId = (id) => document.getElementById(id);
 +const shortOf = (id) => id.slice(0, 8);
@@ -10406,6 +10410,23 @@ index 0000000..bbdb3c2
 +  byId("status").textContent = text;
 +}
 +
++// Says the answer to a press in a line of its own, so that no request and no list takes it away. It says what the card says now, and
++// stays until the clinician is at that card.
++function sayAnswer() {
++  if (answered && !cards.has(answered.id)) answered = null;
++  const text = answered ? `Alert ${shortOf(answered.id)}: ${toldOf(answered)?.[1] ?? stateOf(answered)}${isOld(answered) ? " This can be old." : ""}` : "";
++  if (byId("answer").textContent === text) return;  // a screen reader reads it once
++  byId("answer").textContent = text;
++  const at = document.activeElement;
++  if (text && at && inUse(at)) at.scrollIntoView({block: "nearest"});
++}
++
++// A success is no news any more when the clinician goes on. Beside another alert it could be read as the answer about that one.
++function goOn() {
++  if (answered?.told?.[0] === "good") answered = null;
++  sayAnswer();
++}
++
 +function tell(kind, ...lines) {
 +  const notice = byId("notice");
 +  listSaid = false;
@@ -10418,6 +10439,7 @@ index 0000000..bbdb3c2
 +
 +async function ask(method, path, body, signal) {
 +  const stop = new AbortController();
++  if (!signal) goOn();
 +  signal?.addEventListener("abort", () => stop.abort());
 +  const limit = setTimeout(() => stop.abort(), LONGEST_ANSWER);
 +  const slow = setTimeout(() => say("Still waiting for an answer. Keep this page open."), SLOW_ANSWER);
@@ -10502,6 +10524,7 @@ index 0000000..bbdb3c2
 +  alerts = new Map();
 +  cards = new Map();
 +  for (const place of ["chosen", "others", "others-title"]) byId(place).replaceChildren();
++  sayAnswer();
 +  for (const form of document.forms) form.reset();
 +  say("");
 +  show();
@@ -10719,7 +10742,7 @@ index 0000000..bbdb3c2
 +  for (const [id, alert] of alerts) {
 +    if (alert.status === "unlisted" && id !== target) continue;
 +    const fresh = card(alert);
-+    cards.set(id, before.get(id)?.isEqualNode(fresh) ? before.get(id) : fresh);
++    cards.set(id, saysTheSame(before.get(id), fresh) ? before.get(id) : fresh);
 +  }
 +  const others = [...cards].filter(([id]) => id !== target).map(([, made]) => made);
 +  fill(byId("chosen"), cards.has(target) ? [cards.get(target)] : []);
@@ -10735,6 +10758,14 @@ index 0000000..bbdb3c2
 +  } else if (at === document.body ? first : !inUse(at)) {
 +    document.querySelector("article h2")?.focus();
 +  }
++  sayAnswer();
++}
++
++// isEqualNode does not see what is chosen or ticked.
++function saysTheSame(made, fresh) {
++  if (!made?.isEqualNode(fresh)) return false;
++  const inputs = fresh.querySelectorAll("input");
++  return [...made.querySelectorAll("input")].every((one, at) => one.checked === inputs[at].checked);
 +}
 +
 +// Leaves what is in its place already, so that it keeps its focus, a choice and a selected text.
@@ -10759,8 +10790,9 @@ index 0000000..bbdb3c2
 +  const elsewhere = inUse(at) && !cards.get(alert.id).contains(at);
 +  cards.get(alert.id).replaceWith(fresh);
 +  cards.set(alert.id, fresh);
-+  if (elsewhere) say(`Alert ${shortOf(alert.id)}: ${alert.told?.[1] ?? ""}`);
++  if (elsewhere) answered = alert;
 +  else point(fresh);
++  sayAnswer();
 +}
 +
 +// --- One alert ---
@@ -10769,6 +10801,20 @@ index 0000000..bbdb3c2
 +  const time = new Date(value);
 +  if (!value || Number.isNaN(time.getTime())) return "unknown";
 +  return `${time.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"})} (${time.toISOString().slice(11, 16)} UTC)`;
++}
++
++function stateOf(alert) {
++  if (alert.status === "acknowledged") return alert.acknowledgedAt ? `Acknowledged ${timeOf(alert.acknowledgedAt)}` : "Acknowledged";
++  return {open: "Open. Nobody has acknowledged it at this level.", unsure: "Not known. Somebody may have acknowledged it at this level.",
++          gone: "Not in the list any more", resolved: "Resolved"}[alert.status] ?? "";
++}
++
++function isOld(alert) {
++  return Boolean(alert.old) && [...CAN_CHANGE, "gone", "unlisted"].includes(alert.status);
++}
++
++function toldOf(alert) {
++  return isOld(alert) && alert.told?.[0] === "good" ? null : alert.told;
 +}
 +
 +function card(alert) {
@@ -10782,11 +10828,7 @@ index 0000000..bbdb3c2
 +    if (alert.level === "CRITICAL" || alert.level === "HIGH") level.classList.add(alert.level);
 +    fact("Level", alert.unchecked ? make("span", {}, level, " is what you sent. The page has not checked it.") : level);
 +  }
-+  if (alert.status === "open") fact("State", "Open. Nobody has acknowledged it at this level.");
-+  if (alert.status === "acknowledged") fact("State", alert.acknowledgedAt ? `Acknowledged ${timeOf(alert.acknowledgedAt)}` : "Acknowledged");
-+  if (alert.status === "unsure") fact("State", "Not known. Somebody may have acknowledged it at this level.");
-+  if (alert.status === "gone") fact("State", "Not in the list any more");
-+  if (alert.status === "resolved") fact("State", "Resolved");
++  if (stateOf(alert)) fact("State", stateOf(alert));
 +  if (alert.openedAt) fact("Opened", timeOf(alert.openedAt));
 +  if (alert.categories) {
 +    fact("Reason", alert.categories.length ? alert.categories.join(", ").replaceAll("_", " ") : "not classified");
@@ -10794,8 +10836,7 @@ index 0000000..bbdb3c2
 +  if (alert.patient) fact("Patient id", make("span", {className: "id", textContent: alert.patient}));
 +  fact("Alert id", make("span", {className: "id", textContent: alert.id}));
 +  made.append(facts);
-+  const old = alert.old && [...CAN_CHANGE, "gone", "unlisted"].includes(alert.status);
-+  for (const told of [old && alert.told?.[0] === "good" ? null : alert.told, old ? ["warn", OLD, ...whenOld(alert)] : null]) {
++  for (const told of [toldOf(alert), isOld(alert) ? ["warn", OLD, ...whenOld(alert)] : null]) {
 +    if (!told) continue;
 +    const [kind, ...lines] = told;
 +    made.append(make("div", {className: `told ${kind}`, tabIndex: -1}, ...lines.map((line) => make("p", {textContent: line}))));
@@ -10954,6 +10995,7 @@ index 0000000..bbdb3c2
 +
 +async function goToAddress() {
 +  moved = false;
++  goOn();
 +  const good = readAddress();
 +  if (session && !listSaid) tell("");
 +  if (session && target) {  // also for an alert that the page knows: it may have changed
@@ -11029,6 +11071,13 @@ index 0000000..bbdb3c2
 +byId("look-again").addEventListener("click", () => listing || alone(lookAgain));
 +byId("show-acknowledged").addEventListener("click", () => alone(() => list({pause: SHORT_LIST_PAUSE, withAcknowledged: true})));
 +for (const kind of ["pointerdown", "keydown", "scroll"]) addEventListener(kind, touched, {passive: true, capture: true});
++for (const kind of ["focusin", "pointerdown"]) {
++  addEventListener(kind, ({target: at}) => {  // the clinician is at the card, which says it all
++    if (!answered || !cards.get(answered.id)?.contains(at)) return;
++    answered = null;
++    sayAnswer();
++  });
++}
 +for (const kind of ["visibilitychange", "focus", "pageshow"]) addEventListener(kind, watch);
 +addEventListener("hashchange", follow);
 +addEventListener("popstate", () => {  // the same address once more is no change of it
@@ -11883,10 +11932,10 @@ index 77702c9..dd618ef 100644
  # The readiness check that reports whether this service consumes the safety events at all. Whether that consumer
 diff --git a/services/notification-service/tests/alert_page_browser.js b/services/notification-service/tests/alert_page_browser.js
 new file mode 100644
-index 0000000..20c6518
+index 0000000..392815b
 --- /dev/null
 +++ b/services/notification-service/tests/alert_page_browser.js
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1398 @@
 +// WS-13.F12: what a clinician does on the page of the alerts, in Chromium.
 +//
 +//   node alert_page_browser.js <scenario> <site> <stage>
@@ -12471,6 +12520,38 @@ index 0000000..20c6518
 +  await me.open(alert.id);
 +  await card.getByText("This can be old").waitFor({state: "hidden"});
 +  await card.getByText("This alert is not in the list any more").waitFor();
++  await tell("fault", {path: ALERTS, mode: "500"});
++  await me.open(alert.id);
++  await card.getByText("This can be old").waitFor();
++  await chooseAndOpenAgain(me, alert);
++});
++
++/** The card says already that it can be old, so nothing but the choice tells the new card from the one before. */
++async function chooseAndOpenAgain(me, alert) {
++  const radio = me.card(alert).getByRole("radio", {name: "CRITICAL"});
++  await quiet(me);
++  await radio.check();
++  await me.open(alert.id);
++  await me.page.locator("body[data-busy]").waitFor();
++  assert.equal(await radio.isChecked(), false, "the page shows a choice that it has forgotten");
++  await quiet(me);
++  assert.equal(await radio.isChecked(), false, "the page shows a choice that it has forgotten");
++  const before = (await asked("/acknowledge")).length;
++  await radio.check();
++  await me.card(alert).getByRole("button", {name: "Acknowledge", exact: true}).click();
++  await until(async () => (await asked("/acknowledge")).length === before + 1, "the choice was not sent");
++  assert.deepEqual((await asked("/acknowledge")).at(-1).body, {level: "CRITICAL"});
++}
++
++scenario("the address of an unknown alert comes again and again while the list does not load", async (me) => {
++  const unknown = {id: "00000000-0000-4000-8000-000000000009"};
++  await tell("fault", {path: ALERTS, mode: "500"});
++  await me.open(unknown.id);
++  await me.signIn();
++  await me.sees("The list did not load");
++  await me.open(unknown.id);
++  await me.card(unknown).getByText("This can be old").waitFor();
++  await chooseAndOpenAgain(me, unknown);
 +});
 +
 +// --- The page looks by itself while the clinician does something -------------------------------------------------------------
@@ -12518,6 +12599,145 @@ index 0000000..20c6518
 +  await me.page.getByRole("heading", {name: `Crisis alert ${ref(second)}`}).waitFor();
 +  assert.ok(await me.card(second).evaluate((card) => card.contains(document.activeElement)));
 +});
++
++// The answer to a press, when the clinician is somewhere else on the page by then. The card can be off the screen, so the line at
++// the bottom has to say it, and the list that the page asks for next must not take it away.
++const lineOf = (me, alert, text) => me.page.getByRole("status").getByText(`Alert ${ref(alert)}: ${text}`);
++
++/** Holds the next request to `path` back until the function that this returns is called. */
++async function heldBack(me, path) {
++  let release;
++  const open = new Promise((go) => { release = go; });
++  await me.page.route(path, async (route) => {
++    await open;
++    await route.continue();
++  }, {times: 1});
++  return release;
++}
++
++/** The line can be read and does not lie over what the clinician uses. */
++async function readable(me, line) {
++  const at = await line.evaluate((one) => {
++    const [text, used] = [one.getBoundingClientRect(), document.activeElement.getBoundingClientRect()];
++    return {top: text.top, bottom: text.bottom, window: innerHeight, usedTop: used.top, usedBottom: used.bottom};
++  });
++  assert.ok(at.top >= 0 && at.bottom <= at.window && at.usedTop >= 0 && at.usedBottom <= at.top, JSON.stringify(at));
++}
++
++async function refusedWhileTyping(me, act, name, refused) {
++  const [alert, , other] = [await tell("open"), await tell("open"), await tell("open")];
++  const [card, field, line] = [me.card(alert), me.page.getByLabel("Alert id"), lineOf(me, alert, refused)];
++  const said = lineOf(me, alert, "Open. Nobody has acknowledged it at this level.");  // what the next list says
++  await me.open(alert.id);
++  await me.signIn();
++  if (act === "resolve") {
++    await takeOver(me, alert);
++    await card.getByRole("button", {name: "Resolve the alert"}).click();
++  }
++  await card.getByRole("button", {name}).waitFor();
++  await tell("rise", {id: alert.id});
++  const [release, before] = [await heldBack(me, new RegExp(`${act}$`)), await lists()];
++  await card.getByRole("button", {name}).click();
++  await me.page.getByText("Another alert, by its id").click();
++  await field.click();
++  await me.page.keyboard.type(other.id.slice(0, 20));
++  await field.evaluate((one) => scrollBy(0, one.getBoundingClientRect().bottom - innerHeight + 4));  // where the line will be
++  release();
++  await line.waitFor();
++  await me.page.locator("body[data-busy=list]").waitFor();
++  assert.ok(await line.isVisible());  // while the page looks
++  await readable(me, line);
++  await shot(me.page, `refused-${act}`, false);
++  await quiet(me);
++  assert.ok(await lists() > before, "the page did not look");
++  assert.ok(await line.isVisible());  // and after it
++  await readable(me, line);
++  await me.page.keyboard.type(other.id.slice(20));
++  assert.equal(await field.inputValue(), other.id);
++  // It stays while the clinician goes on with the other alert, and goes when they are at the card.
++  await me.page.keyboard.press("Enter");
++  await me.page.getByRole("heading", {name: `Crisis alert ${ref(other)}`}).waitFor();
++  await quiet(me);
++  assert.ok(await said.isVisible());
++  await card.getByRole("button", {name: "Acknowledge at level CRITICAL"}).focus();
++  await said.waitFor({state: "hidden"});
++}
++
++scenario("an acknowledgement is refused while an id is typed", (me) => refusedWhileTyping(me, "acknowledge", "Acknowledge at level HIGH",
++  "The alert is not acknowledged by you. Its level is CRITICAL now."), {viewport: PHONE});
++scenario("a resolve is refused while an id is typed", (me) => refusedWhileTyping(me, "resolve", "Yes, resolve",
++  "The alert is not resolved. Its level is CRITICAL now."), {viewport: PHONE});
++
++scenario("another alert is pressed before the answer is there", async (me) => {
++  const [alert, other] = [await tell("open"), await tell("open")];
++  const [card, next] = [me.card(alert), me.card(other).getByRole("button", {name: "Acknowledge at level HIGH"})];
++  const line = lineOf(me, alert, "The alert is acknowledged, but not in your name.");
++  await me.open(other.id);
++  await me.signIn();
++  await next.waitFor();
++  await tell("acknowledge", {id: alert.id, by: "second@test.invalid"});
++  const release = await heldBack(me, /acknowledge$/);
++  await card.getByRole("button", {name: "Acknowledge at level HIGH"}).click();
++  await next.click();  // too early, so nothing happens
++  release();
++  await line.waitFor();
++  await next.click();  // breaks the list off
++  await me.card(other).getByText(DONE).waitFor();
++  assert.ok(await line.isVisible());
++  await quiet(me);
++  assert.ok(await line.isVisible());
++  // What the line says is as new as the card.
++  await tell("rise", {id: alert.id});
++  await new Promise((go) => setTimeout(go, 10_000));
++  await me.button("Look again").click();
++  await lineOf(me, alert, "Open. Nobody has acknowledged it at this level.").waitFor();
++  await card.getByRole("button", {name: "Acknowledge at level CRITICAL"}).waitFor();
++  await card.getByRole("heading").click();
++  await lineOf(me, alert, "").waitFor({state: "hidden"});
++}, {viewport: PHONE});
++
++scenario("an answer in the line is not newer than the list", async (me) => {
++  const [alert, other, third] = [await tell("open"), await tell("open"), await tell("open")];
++  const field = me.page.getByLabel("Alert id");
++  /** Presses the button of `one` and is in the field when the answer comes. */
++  const pressAndType = async (one, name) => {
++    const release = await heldBack(me, /acknowledge$/);
++    await me.card(one).getByRole("button", {name}).click();
++    await field.click();
++    release();
++  };
++  await me.open(alert.id);
++  await me.signIn();
++  await me.card(alert).getByRole("button", {name: "Acknowledge at level HIGH"}).waitFor();
++  await me.page.getByText("Another alert, by its id").click();
++  await tell("rise", {id: alert.id});
++  await tell("fault", {path: ALERTS, mode: "500"});
++  await pressAndType(alert, "Acknowledge at level HIGH");
++  await lineOf(me, alert, "The alert is not acknowledged by you. Its level is CRITICAL now. This can be old.").waitFor();
++  await tell("fault", {path: ALERTS, mode: null});
++  // A success is no news any more when the clinician goes on. Beside another alert it could be read as the answer about that one.
++  await pressAndType(alert, "Acknowledge at level CRITICAL");
++  await lineOf(me, alert, DONE).waitFor();
++  await takeOver(me, other);
++  assert.equal(await lineOf(me, alert, "").count(), 0);
++  await tell("rise", {id: other.id});
++  await tell("rise", {id: alert.id});
++  await me.card(alert).getByRole("button", {name: "Resolve the alert"}).click();
++  await me.card(alert).getByRole("button", {name: "Yes, resolve"}).click();
++  await pressAndType(alert, "Acknowledge at level CRITICAL");
++  await lineOf(me, alert, DONE).waitFor();
++  await field.fill(third.id);
++  await me.page.keyboard.press("Enter");
++  await me.page.getByRole("heading", {name: `Crisis alert ${ref(third)}`}).waitFor();
++  assert.equal(await lineOf(me, alert, "").count(), 0);
++  // Signing out leaves no line either.
++  await tell("rise", {id: third.id});
++  await pressAndType(third, "Acknowledge at level HIGH");
++  await lineOf(me, third, "The alert is not acknowledged by you").waitFor();
++  await me.button("Sign out").click();
++  await me.button("Sign in").waitFor();
++  assert.equal(await lineOf(me, third, "").count(), 0);
++}, {viewport: PHONE});
 +
 +scenario("a wrong id is said also when the page looks at that moment", async (me) => {
 +  const alert = await tell("open");
@@ -13053,10 +13273,10 @@ index 0000000..20c6518
 +  }
 +}
 +
-+async function shot(page, name) {
++async function shot(page, name, fullPage = true) {
 +  if (process.env.ALERT_PAGE_SHOTS) {
 +    const width = page.viewportSize().width;
-+    await page.screenshot({path: `${process.env.ALERT_PAGE_SHOTS}/${name}-${width}.png`, fullPage: true});
++    await page.screenshot({path: `${process.env.ALERT_PAGE_SHOTS}/${name}-${width}.png`, fullPage});
 +  }
 +}
 +
