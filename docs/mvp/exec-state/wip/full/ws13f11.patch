@@ -68,7 +68,7 @@ index 0000000..3cb8975
 +      - name: Run the unit suites
 +        run: python scripts/ci/run_suites.py --tier unit
 diff --git a/Caddyfile b/Caddyfile
-index 82fce96..19072a3 100644
+index 82fce96..ce8693a 100644
 --- a/Caddyfile
 +++ b/Caddyfile
 @@ -45,8 +45,11 @@
@@ -108,7 +108,7 @@ index 82fce96..19072a3 100644
  (security_headers) {
      header {
          # HSTS for 6 months with preload (browsers ignore it on the plain-HTTP dev sites)
-@@ -112,27 +133,62 @@
+@@ -112,27 +133,65 @@
          max_size 1MB
      }
  
@@ -182,6 +182,9 @@ index 82fce96..19072a3 100644
 +            health_passes 1
 +            lb_try_duration 10s
 +            lb_try_interval 250ms
++            # Repeat only what never reached the service. By default a failed GET is sent again for 10 s, also when it failed
++            # by its own malformed body: that made 41 requests of one.
++            lb_retry_match expression false
 +            flush_interval -1
 +            transport http {
 +                dial_timeout 5s
@@ -191,6 +194,22 @@ index 82fce96..19072a3 100644
              }
          }
      }
+@@ -147,6 +206,7 @@
+             health_passes 1
+             lb_try_duration 10s
+             lb_try_interval 250ms
++            lb_retry_match expression false  # see the crisis alerts
+             flush_interval -1
+             # A turn has ORCHESTRATOR_TURN_TIMEOUT_SECONDS (20), but a batch of 10 messages may take 105 s
+             # (docs/api/orchestrator.md), and an edge that gives up earlier loses its crisis replies.
+@@ -179,6 +239,7 @@
+             health_passes 1
+             lb_try_duration 10s
+             lb_try_interval 250ms
++            lb_retry_match expression false  # see the crisis alerts
+             flush_interval -1
+             transport http {
+                 dial_timeout 5s
 diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
 index 8656863..5d830c7 100644
 --- a/deploy/env/env-contract.yaml
@@ -381,10 +400,10 @@ index 222f7c3..e36d61f 100644
  ### 11.11 How to change the lexicon
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..393a3f0 100644
+index b5e6572..7720088 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -163,6 +163,22 @@ the level of the plan is.
+@@ -163,6 +163,24 @@ the level of the plan is.
    lookups of the on-call list and care team pass the request limit of
    user-service. Those pages then go to the fallback mailbox, not to the
    on-call clinicians.
@@ -397,8 +416,10 @@ index b5e6572..393a3f0 100644
 +  can still acknowledge by id.
 +- The edge (Caddy) has 1 GB in the strict setup. It carries what the limits above
 +  hold back, also from callers who leave without waiting. It has no limit of its
-+  own for the number of requests: a flood of several hundred requests a second,
-+  each with a thousand headers or more, can still fill it on every public route.
++  own for the number of requests. A flood of about a thousand plain requests a
++  second over some twenty HTTP/2 connections, or of several hundred a second with
++  a thousand headers each, can still fill it on every public route. Only a limit
++  in front of the host (the firewall of the provider or a load balancer) stops it.
 +  It then restarts, and chat, sign-in and the links are away for some seconds.
 +- While Redis is down, nobody can sign in or renew a session. The links in the
 +  pages work without one, but each address gets 60 of them a minute at first
@@ -4295,6 +4316,26 @@ index bae6df7..c4df8b7 100644
              assert ask("api.localhost", path)[0] == 404, path
      finally:
          for name in names:
+diff --git a/tests/deploy/test_mvp_115_caddy_limits.py b/tests/deploy/test_mvp_115_caddy_limits.py
+index b5837de..1d0916a 100644
+--- a/tests/deploy/test_mvp_115_caddy_limits.py
++++ b/tests/deploy/test_mvp_115_caddy_limits.py
+@@ -122,11 +122,14 @@ def test_adapted_limits_cover_every_app_site_and_proxy(caddy_adapt):
+     proxies = []
+     for host in ("api.example.test", "auth.example.test"):
+         nodes = list(_walk(sites[host]))
+-        assert [n.get("max_size") for n in nodes if n.get("handler") == "request_body"] == [MAX_BODY], host
++        assert [n.get("max_size") for n in nodes if n.get("handler") == "request_body"] == {
++            "api.example.test": [MAX_BODY, 128 * 1024], "auth.example.test": [MAX_BODY]}[host], host
+         proxies += [n for n in nodes if n.get("handler") == "reverse_proxy"]
+     limits = {p["upstreams"][0]["dial"]: (p["transport"]["dial_timeout"] / SECOND,
+                                           p["transport"]["response_header_timeout"] / SECOND) for p in proxies}
+     assert limits == {"notification-service:8003": (5, 30), "orchestrator-service:8000": (5, 110), "user-service:8001": (5, 30)}
++    # Repeat only what never reached the service (WS-13.F11). By default every failed GET is sent again for 10 s.
++    assert [p["load_balancing"].get("retry_match") for p in proxies] == [[{"expression": "false"}]] * 3
+     # -1 keeps a cancelled client context away from the proxy: Caddy 2.8 turns that into an empty 200 (test below)
+     assert {p["upstreams"][0]["dial"]: p.get("flush_interval") for p in proxies} == dict.fromkeys(PROXIES, -1)
+ 
 diff --git a/tests/deploy/test_mvp_225_cors_origins.py b/tests/deploy/test_mvp_225_cors_origins.py
 index ecfe5cd..e03814a 100644
 --- a/tests/deploy/test_mvp_225_cors_origins.py
@@ -4327,6 +4368,19 @@ index ecfe5cd..e03814a 100644
  
  @pytest.mark.parametrize("service", EDGE)
  def test_dev_edge_services_default_to_localhost_and_no_proxy_hop(render, service):
+diff --git a/tests/deploy/test_mvp_250_caddy_edge.py b/tests/deploy/test_mvp_250_caddy_edge.py
+index 0bc988a..04b4b59 100644
+--- a/tests/deploy/test_mvp_250_caddy_edge.py
++++ b/tests/deploy/test_mvp_250_caddy_edge.py
+@@ -41,7 +41,7 @@ def test_internal_paths_are_blocked_and_no_access_log():
+ def test_caddy_runs_in_both_profiles_with_minimal_env(render):
+     dev, strict = render("dev"), render("strict")
+     assert "caddy" in dev.services and all(p["host_ip"] == "127.0.0.1" for p in dev.services["caddy"]["ports"])
+-    assert set(strict.services["caddy"]["environment"]) <= {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
++    assert set(strict.services["caddy"]["environment"]) <= {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE", "GOMEMLIMIT"}
+     assert strict.services["caddy"]["environment"]["CADDY_API_SITE"] == f"api.{strict.env['DOMAIN']}"
+ 
+ @pytest.mark.integration
 diff --git a/tests/e2e/test_ws13_f11_browser_access.py b/tests/e2e/test_ws13_f11_browser_access.py
 new file mode 100644
 index 0000000..52b9859
@@ -4391,10 +4445,10 @@ index 0000000..52b9859
 +        assert resolved.status_code == 200, f"resolve: HTTP {resolved.status_code}"
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
 new file mode 100644
-index 0000000..4585e71
+index 0000000..13bb690
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,441 @@
 +"""WS-13.F11: the browser app reaches the crisis alerts through the repository's Caddyfile in the pinned image.
 +
 +Behind it runs the app of notification-service as ``main`` builds it, on a port of this host, with its stores in memory.
@@ -4471,8 +4525,9 @@ index 0000000..4585e71
 +
 +@pytest_asyncio.fixture(loop_scope="session")
 +async def edge(tmp_path, monkeypatch, request):
-+    """A client of the edge, with the stores of the service behind it. With the parameter "https" the edge speaks HTTP/2 too."""
-+    scheme = getattr(request, "param", "http")
++    """A client of the edge, with the stores of the service behind it. With the parameter "https" the edge speaks HTTP/2 too;
++    with "http, any cpu" only its memory is limited, because a slow edge hides what gets through to the service."""
++    scheme, _, any_cpu = getattr(request, "param", "http").partition(", ")
 +    addresses = {name: value.replace("http://", f"{scheme}://") for name, value in EDGE_ENV.items()}
 +    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", APP_ORIGIN)
 +    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")  # as in strict: Caddy appends the address of the client
@@ -4505,7 +4560,7 @@ index 0000000..4585e71
 +        await asyncio.to_thread(
 +            _docker, "run", "-d", "--name", name, "--add-host", "host.docker.internal:host-gateway", "-p", f"127.0.0.1:{port}:8088",
 +            "-v", f"{caddyfile.as_posix()}:/etc/caddy/Caddyfile:ro", *(a for k, v in addresses.items() for a in ("-e", f"{k}={v}")),
-+            *STRICT_LIMITS, CADDY_IMAGE)
++            *STRICT_LIMITS[2 if any_cpu else 0:], CADDY_IMAGE)
 +        async with httpx.AsyncClient(base_url=f"{scheme}://127.0.0.1:{port}", trust_env=False, timeout=30, verify=False,  # noqa: S501 - its own CA
 +                                     headers={"Host": "api.localhost:8088"}, event_hooks={"request": [_name_the_site]}) as client:
 +            app.state.edge = name
@@ -4538,6 +4593,25 @@ index 0000000..4585e71
 +        answer = await client.request(method, path, json=body, headers={"Origin": APP_ORIGIN})
 +        assert (answer.status_code, answer.headers["access-control-allow-origin"]) == (200, APP_ORIGIN), path
 +        assert str(episode.alert_id) in answer.text
++
++
++def _ask_with_a_broken_body(port: int, method: str, path: str) -> bytes:
++    """The status line for one request whose chunk is malformed, and how the edge ends it."""
++    with socket.create_connection(("127.0.0.1", port), timeout=30) as conn:
++        conn.sendall(f"{method} {path} HTTP/1.1\r\nHost: api.localhost:8088\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n".encode())
++        return conn.recv(100).split(b"\r\n")[0]
++
++
++@pytest.mark.parametrize("method", ["GET", "POST", "PUT"])
++async def test_a_request_that_breaks_off_by_itself_is_not_repeated(edge, method) -> None:
++    """The edge repeated a failed GET for 10 s: 41 requests for one, and none of them was held back."""
++    client, app = edge
++    app.state.reached.clear()
++    path = f"{ALERTS}/ack/x"
++    began = time.monotonic()
++    line = await asyncio.to_thread(_ask_with_a_broken_body, client.base_url.port, method, path)
++    print(method, line, app.state.reached.count((method, path)))
++    assert app.state.reached.count((method, path)) <= 1 and time.monotonic() - began < 5
 +
 +
 +async def test_a_flood_of_links_is_refused_for_the_address_that_caddy_reports(edge) -> None:
@@ -4629,6 +4703,7 @@ index 0000000..4585e71
 +    return int(re.search(r"^VmRSS:\s+(\d+) kB", Path("/proc/self/status").read_text(encoding="ascii"), re.MULTILINE)[1]) // 1024
 +
 +
++@pytest.mark.parametrize("edge", ["http, any cpu"], indirect=True)
 +@pytest.mark.parametrize("length", ["stated", "unknown"])
 +async def test_refusals_that_are_held_back_do_not_fill_the_memory(edge, length) -> None:
 +    """3000 bodies of an address that is already over its limit. The service runs in this process, its limit is 512 MB."""
@@ -4643,7 +4718,7 @@ index 0000000..4585e71
 +        most = max(most, _rss_mb())
 +        await asyncio.sleep(0.05)
 +    print(f"{before} MB, {most - before} MB more")
-+    assert flood.returncode == 0 and most - before < 150
++    assert flood.returncode == 0 and most - before < 100
 +    assert (await client.post(path, content=b"{}")).status_code in (200, 404, 429)  # the service still answers
 +
 +

@@ -4194,7 +4194,7 @@ index 479b1e2..cdf2fa1 100644
 -- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 +- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and the stack of the host (D-25, D-31); it needs no secret, so no age key either - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c279ea3..884e8e0 100644
+index c279ea3..dfa42f2 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -82,11 +82,11 @@ To see when it failed, ask for the same expression over time: `docker compose ex
@@ -4405,7 +4405,7 @@ index c279ea3..884e8e0 100644
 +| `setting_refused` | The model refuses a setting that we send, so no request succeeds. The log line `llm_setting_refused_by_model` names the variable and what to set. |
 +| `truncated` | The reply was cut: there was no room, or a model that thinks spent it on its reasoning. |
 +| `stopped` | A filter, a guardrail or a refusal of the model ended the reply. |
-+| `timeout`, `provider_error` | Bedrock was too slow, or answered with an error. |
++| `timeout`, `provider_error` | Bedrock was too slow, or answered with an error. `diagnosis-service` waits 7 seconds at the most for a whole turn, so it can be the only one that is named: its log then has `assessment_timeout` or `symptom_extraction_timeout`. |
 +| `empty_response`, `empty`, `invalid_response` | The reply had no text, or could not be read. |
 +| `error` | A fault in our own code around the call. The field `error_type` in the log of the service names it. |
 +| `disabled`, `not_configured`, `unavailable` | The LLM is switched off or has no model. This alert does not count them. `therapy-service` writes `unavailable` for both, and `diagnosis-service` and `personality-service` do not count it at all. |
@@ -11492,7 +11492,7 @@ index d6788af..d47299e 100644
      return reply.replace(listed, safety_footer(resources).partition("\n")[2])
  
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index dfb9f5d..de551b0 100644
+index dfb9f5d..eefa0f7 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -16,10 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
@@ -11525,7 +11525,14 @@ index dfb9f5d..de551b0 100644
  from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
  from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
  from .langgraph.graph_builder import GRAPH_ERROR, TURN_TIMEOUT
-@@ -79,6 +87,8 @@ from solace_infrastructure.runtime.http import VALIDATION_ERROR_CODE, mint_id
+@@ -73,12 +81,15 @@ from .websocket import (
+ from solace_clinical import crisis_resource_set, resolve_locale
+ from solace_common.enums import CrisisLevel
+ from solace_common.request_context import acting_as_user
++from solace_events.service_plane import erase_user_events
+ from solace_infrastructure.runtime import is_strict_environment
+ from solace_infrastructure.runtime.http import VALIDATION_ERROR_CODE, mint_id
+ 
  from solace_security import audit_runtime
  from solace_security.audit import AuditEventType, AuditOutcome
  
@@ -11534,7 +11541,7 @@ index dfb9f5d..de551b0 100644
  # Authentication dependencies from shared security library
  from solace_security.auth import TokenPayload, TokenType
  from solace_security.middleware import (
-@@ -166,6 +176,8 @@ MEMORY_STOP_SECONDS = 4.0
+@@ -166,6 +177,8 @@ MEMORY_STOP_SECONDS = 4.0
  # How long a stop of the service waits for the audit rows that are still written: longer than ``audit()`` can take, and
  # under the 5 s that the runtime gives a step.
  AUDIT_STOP_SECONDS = 4.8
@@ -11543,17 +11550,17 @@ index dfb9f5d..de551b0 100644
  # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
  _LARGE_FRAME = 65_536
  
-@@ -184,6 +196,9 @@ _registry_calls: set[asyncio.Task[Any]] = set()
+@@ -184,6 +197,9 @@ _registry_calls: set[asyncio.Task[Any]] = set()
  _memory_writes: set[asyncio.Task[Any]] = set()
  # And for the audit rows, which no answer waits for.
  _audit_rows: set[asyncio.Task[Any]] = set()
 +# And for the turns that analytics still gets to know, once the registry has noted them.
 +_usage_notes: set[asyncio.Task[Any]] = set()
-+_usage_events = UsageEvents(lambda event: get_event_bus().publish(event))
++_usage_events = UsageEvents(lambda event: get_event_bus().publish(event), lambda user_id: erase_user_events(user_id))
  # How many sockets each thread has open in this process.
  _open_sockets: Counter[str] = Counter()
  # A client that drops its connection comes back within this time, else it has left the thread.
-@@ -196,8 +211,15 @@ _batch_turns: set[asyncio.Task[Any]] = set()
+@@ -196,8 +212,15 @@ _batch_turns: set[asyncio.Task[Any]] = set()
  
  _PART_SEPARATOR = " . "
  
@@ -11571,7 +11578,7 @@ index dfb9f5d..de551b0 100644
  _Channel = Literal["rest", "ws"]
  
  
-@@ -382,7 +404,7 @@ def _request_id() -> str:
+@@ -382,7 +405,7 @@ def _request_id() -> str:
  
  
  def _sent_messages(body: Any) -> list[_Refused]:
@@ -11580,7 +11587,7 @@ index dfb9f5d..de551b0 100644
      if isinstance(body, bytes):  # FastAPI does not parse a body without a JSON content type
          try:
              body = json.loads(body)
-@@ -392,11 +414,16 @@ def _sent_messages(body: Any) -> list[_Refused]:
+@@ -392,11 +415,16 @@ def _sent_messages(body: Any) -> list[_Refused]:
      for item in body if isinstance(body, list) else [body]:
          if not isinstance(item, dict) or not isinstance(item.get("message"), str) or not item["message"]:
              continue
@@ -11599,7 +11606,7 @@ index dfb9f5d..de551b0 100644
  def _local_crisis(message: str, locale: str | None) -> CrisisInfo | None:
      """The crisis object of the message alone, with the resources of the token's ``locale``. Pages nobody."""
      screen = screen_local(message)
-@@ -441,7 +468,7 @@ def _parts(text: str) -> Iterator[str]:
+@@ -441,7 +469,7 @@ def _parts(text: str) -> Iterator[str]:
  class _Urgent:
      """What the parts of one refused message say together."""
  
@@ -11608,7 +11615,7 @@ index dfb9f5d..de551b0 100644
          self.session_id = session_id
          self.rank = 0
          self.categories: frozenset[str] = frozenset()
-@@ -619,17 +646,18 @@ async def _page_refused(
+@@ -619,17 +647,18 @@ async def _page_refused(
  async def _page(
      graph_builder: OrchestratorGraphBuilder,
      user_id: str,
@@ -11629,7 +11636,7 @@ index dfb9f5d..de551b0 100644
          )
      except Exception as e:
          logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
-@@ -648,7 +676,7 @@ async def _refusal(
+@@ -648,7 +677,7 @@ async def _refusal(
      locale: str | None,
  ) -> JSONResponse:
      """The IF-12 error body of a request whose messages get no turn, after they are screened."""
@@ -11638,7 +11645,7 @@ index dfb9f5d..de551b0 100644
      crisis = await _crisis_of_refused(graph_builder, user_id, refused, answer_by, locale=locale) if refused else None
      logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
      return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
-@@ -714,9 +742,10 @@ def _foreign(call: asyncio.Task[Any]) -> bool:
+@@ -714,9 +743,10 @@ def _foreign(call: asyncio.Task[Any]) -> bool:
      return call.done() and not call.cancelled() and isinstance(call.exception(), ThreadNotOwned)
  
  
@@ -11651,7 +11658,7 @@ index dfb9f5d..de551b0 100644
  
      The texts are the messages that wait for it. When one of them shows a risk, none waits longer than
      ``CRISIS_THREAD_CHECK_SECONDS``: an outage of the database must not hold up a crisis reply (R-17).
-@@ -733,8 +762,8 @@ async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | Non
+@@ -733,8 +763,8 @@ async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | Non
          failures = {_failure(call) for call in calls if not _foreign(call)} - {None}
          if failures:
              logger.error("thread_registry_unavailable", error_types=sorted(failures))
@@ -11662,7 +11669,7 @@ index dfb9f5d..de551b0 100644
      finally:
          for call in calls:
              call.cancel()  # nothing happens to a call that is done
-@@ -751,7 +780,12 @@ def _failure(call: asyncio.Task[Any]) -> str | None:
+@@ -751,7 +781,12 @@ def _failure(call: asyncio.Task[Any]) -> str | None:
  
  @dataclass(frozen=True)
  class _Place:
@@ -11676,7 +11683,7 @@ index dfb9f5d..de551b0 100644
      thread_id: str
      session_id: str
      verified: bool
-@@ -760,6 +794,11 @@ class _Place:
+@@ -760,6 +795,11 @@ class _Place:
      def degraded(self) -> list[str]:
          return [] if self.verified else [THREAD_REGISTRY_UNAVAILABLE]
  
@@ -11688,7 +11695,7 @@ index dfb9f5d..de551b0 100644
  
  async def _places(
      registry: ThreadRegistry | None, user_id: str, messages: Sequence[ChatMessageRequest]
-@@ -778,8 +817,7 @@ async def _places(
+@@ -778,8 +818,7 @@ async def _places(
              lookups[thread_id] = _look_up(registry, user_id, thread_id, session_id, "rest")
      found = await _verified(list(lookups.values()), [sent.message for sent in messages])
      verified = dict(zip(lookups, found, strict=True))
@@ -11698,7 +11705,7 @@ index dfb9f5d..de551b0 100644
              for thread_id, session_id in wanted]
  
  
-@@ -797,7 +835,7 @@ def _paged_when_left(
+@@ -797,7 +836,7 @@ def _paged_when_left(
          yield
      except asyncio.CancelledError:
          if waiting:
@@ -11707,7 +11714,7 @@ index dfb9f5d..de551b0 100644
              _on_message(_page_refused(graph_builder, user_id, left, answer_by, locale=locale), user_id)
          raise
  
-@@ -822,32 +860,69 @@ async def _run_turn(
+@@ -822,32 +861,69 @@ async def _run_turn(
  
      The time limits of the turn count from ``received_at``, so the check of the thread is part of them. ``more`` goes to
      the turn as it is.
@@ -11787,7 +11794,7 @@ index dfb9f5d..de551b0 100644
      """
      try:
          await registry.bind_or_verify(
-@@ -855,9 +930,10 @@ async def _bind_stand_in(
+@@ -855,9 +931,10 @@ async def _bind_stand_in(
          )
      except Exception as e:
          logger.warning("thread_stand_in_not_bound", error_type=type(e).__name__)
@@ -11801,7 +11808,7 @@ index dfb9f5d..de551b0 100644
  
  
  # The type of the resource in a row of the audit trail. The id is that of the thread in both.
-@@ -1458,11 +1534,17 @@ async def _ws_refused(
+@@ -1458,11 +1535,17 @@ async def _ws_refused(
      turn_id: UUID | None = None,
      *,
      locale: str | None,
@@ -11821,7 +11828,7 @@ index dfb9f5d..de551b0 100644
      crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, turn_id, "ws", locale=locale)
      return [safety_alert_frame(crisis)] if crisis else []
  
-@@ -1532,11 +1614,11 @@ class _WsThreads:
+@@ -1532,11 +1615,11 @@ class _WsThreads:
      def __init__(self, registry: ThreadRegistry | None, user_id: str, session_id: str, thread_id: str) -> None:
          """Start to bind the socket's own thread."""
          self.registry, self._user_id, self._session_id, self._own = registry, user_id, session_id, thread_id
@@ -11836,7 +11843,7 @@ index dfb9f5d..de551b0 100644
  
      async def last_turn_id(self) -> str | None:
          """The last turn of the socket's own thread. None when there is none, or the registry cannot say it in time."""
-@@ -1576,15 +1658,16 @@ class _WsThreads:
+@@ -1576,15 +1659,16 @@ class _WsThreads:
          """
          thread_id = named or self._own
          if thread_id != self._own:
@@ -11858,7 +11865,7 @@ index dfb9f5d..de551b0 100644
  
      def close(self) -> None:
          self._own_lookup.call.cancel()
-@@ -1622,7 +1705,7 @@ async def _ws_answer(
+@@ -1622,7 +1706,7 @@ async def _ws_answer(
      async def alert(refused_as: str | None = None) -> list[dict[str, Any]]:
          """``refused_as`` is the code of the refusal, for a message that has no other audit row."""
          shown = await _ws_refused(graph_builder, user_id, session_id, texts, answer_by, turn_id,
@@ -11867,7 +11874,7 @@ index dfb9f5d..de551b0 100644
          if shown and refused_as:
              trail.shown_crisis(refused_as)
          return shown
-@@ -1639,7 +1722,7 @@ async def _ws_answer(
+@@ -1639,7 +1723,7 @@ async def _ws_answer(
          raise _WsThreadRefusedError(await alert()) from None
      except asyncio.CancelledError:
          if texts:
@@ -11876,7 +11883,7 @@ index dfb9f5d..de551b0 100644
              _on_message(_page_refused(graph_builder, user_id, sent, answer_by, turn_id, "ws",
                                        locale=_token_locale(token.claims)), user_id)
          raise
-@@ -2147,11 +2230,14 @@ def _risk_ranks(texts: list[str]) -> list[int]:
+@@ -2147,11 +2231,14 @@ def _risk_ranks(texts: list[str]) -> list[int]:
      return [risk_rank(screen_local(text).level) for text in texts]
  
  
@@ -11896,7 +11903,7 @@ index dfb9f5d..de551b0 100644
  
  
  def _is_crisis(answer: ChatMessageResponse | BatchItemRefused) -> bool:
-@@ -2191,8 +2277,9 @@ async def process_batch_messages(
+@@ -2191,8 +2278,9 @@ async def process_batch_messages(
      Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
  
      Each message is a turn of its own, like in ``/chat``; the most urgent ones start first. A message that names a thread
@@ -11908,7 +11915,7 @@ index dfb9f5d..de551b0 100644
  
      A batch with a HIGH or CRITICAL message is answered in time for that one. A message whose turn is not done by then
      gets the safe reply, or the one for the risk that its text shows or its turn has found, with the code
-@@ -2206,6 +2293,7 @@ async def process_batch_messages(
+@@ -2206,6 +2294,7 @@ async def process_batch_messages(
      """
      user_id, locale = current_user.user_id, current_user.locale
      answer_by = received_at + CRISIS_ANSWER_SECONDS
@@ -11916,7 +11923,7 @@ index dfb9f5d..de551b0 100644
      if not consent_ok(current_user):
          trail.no_consent(status.HTTP_403_FORBIDDEN, count=len(messages))
          return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
-@@ -2220,22 +2308,26 @@ async def process_batch_messages(
+@@ -2220,22 +2309,26 @@ async def process_batch_messages(
  
      with _paged_when_left(graph_builder, user_id, waiting, answer_by, locale=locale):
          # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
@@ -11948,7 +11955,7 @@ index dfb9f5d..de551b0 100644
  
          async def turn(item: int, place: _Place) -> ChatMessageResponse:
              waited = slots.locked()
-@@ -2250,8 +2342,10 @@ async def process_batch_messages(
+@@ -2250,8 +2343,10 @@ async def process_batch_messages(
                      return await without_turn(item, place, AUTH_EXPIRED)
                  # The wait for a slot is part of the time of a crisis reply. A calm turn would have none left.
                  since = received_at if item in urgent else received_at + _now() - ready
@@ -11960,7 +11967,7 @@ index dfb9f5d..de551b0 100644
              finally:
                  slots.release()
  
-@@ -2267,9 +2361,9 @@ async def process_batch_messages(
+@@ -2267,9 +2362,9 @@ async def process_batch_messages(
  
          # The slots are given in the order in which the tasks start. A refused message needs none.
          calls = {
@@ -11972,7 +11979,7 @@ index dfb9f5d..de551b0 100644
          }
          try:
              await _batch_answered(calls.values(), bool(urgent), answer_by)
-@@ -2287,12 +2381,14 @@ async def process_batch_messages(
+@@ -2287,12 +2382,14 @@ async def process_batch_messages(
                  crisis = risks.get(item)
                  if crisis is None and ranks[item] >= risk_rank(CrisisLevel.ELEVATED):
                      crisis = _local_crisis(sent.message, locale=locale)
@@ -11989,7 +11996,7 @@ index dfb9f5d..de551b0 100644
              if writer is not None and isinstance(answer, ChatMessageResponse) and item not in gone:
                  writes.append(_memory_write(writer, user_id, place, turn_ids[item], sent.message, answer.response))
 diff --git a/services/orchestrator_service/src/events.py b/services/orchestrator_service/src/events.py
-index b349b38..445ae98 100644
+index b349b38..5e4a027 100644
 --- a/services/orchestrator_service/src/events.py
 +++ b/services/orchestrator_service/src/events.py
 @@ -5,7 +5,9 @@ Domain events for orchestrator lifecycle and agent coordination.
@@ -12011,7 +12018,15 @@ index b349b38..445ae98 100644
  from solace_events.publish_retry import EventPublishRetrier, event_ids, publish_within
  from solace_events.schemas import (
      CrisisDetectedEvent as KafkaCrisisDetected,
-@@ -94,24 +97,32 @@ class EventFactory:
+@@ -26,6 +29,7 @@ from solace_events.schemas import (
+     SessionStartedEvent as KafkaSessionStarted,
+ )
+ from solace_events.service_plane import ServiceEventPlane
++from solace_infrastructure.gdpr.erasure import run_within
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -94,24 +98,32 @@ class EventFactory:
      """Factory for creating orchestrator events."""
  
      @staticmethod
@@ -12048,7 +12063,7 @@ index b349b38..445ae98 100644
          )
  
      @staticmethod
-@@ -122,10 +133,16 @@ class EventFactory:
+@@ -122,10 +134,16 @@ class EventFactory:
          )
  
      @staticmethod
@@ -12067,7 +12082,7 @@ index b349b38..445ae98 100644
          )
  
      @staticmethod
-@@ -273,7 +290,7 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
+@@ -273,7 +291,7 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
      if event.event_type == EventType.SESSION_ENDED:
          return KafkaSessionEnded(
              **base, duration_seconds=int(event.payload.get("duration_seconds", 0)),
@@ -12076,7 +12091,7 @@ index b349b38..445ae98 100644
              end_reason=event.payload.get("reason", "user_initiated"),
          )
  
-@@ -286,9 +303,9 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
+@@ -286,9 +304,9 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
  
      if event.event_type == EventType.MESSAGE_PROCESSED:
          return KafkaResponseGenerated(
@@ -12088,7 +12103,7 @@ index b349b38..445ae98 100644
          )
  
      if event.event_type == EventType.ERROR_OCCURRED:
-@@ -426,7 +443,7 @@ class EventBus:
+@@ -426,7 +444,7 @@ class EventBus:
                      "event_handler_error",
                      event_type=event.event_type.value,
                      handler=getattr(handlers[i], "__name__", str(handlers[i])),
@@ -12097,7 +12112,7 @@ index b349b38..445ae98 100644
                  )
  
      async def _safe_invoke(self, handler: EventHandler, event: OrchestratorEvent) -> None:
-@@ -445,7 +462,7 @@ class EventBus:
+@@ -445,7 +463,7 @@ class EventBus:
              logger.error(
                  "event_handler_error",
                  event_type=event.event_type.value,
@@ -12106,7 +12121,7 @@ index b349b38..445ae98 100644
              )
  
      def get_history(self, event_type: EventType | None = None, limit: int = 100) -> list[OrchestratorEvent]:
-@@ -453,6 +470,13 @@ class EventBus:
+@@ -453,6 +471,13 @@ class EventBus:
          filtered = self._event_history if event_type is None else [e for e in self._event_history if e.event_type == event_type]
          return filtered[-limit:]
  
@@ -12120,7 +12135,7 @@ index b349b38..445ae98 100644
      def clear_history(self) -> None:
          """Clear event history."""
          self._event_history.clear()
-@@ -467,3 +491,65 @@ def get_event_bus() -> EventBus:
+@@ -467,3 +492,79 @@ def get_event_bus() -> EventBus:
      if _event_bus is None:
          _event_bus = EventBus()
      return _event_bus
@@ -12137,12 +12152,16 @@ index b349b38..445ae98 100644
 +
 +    No answer waits for it, and it costs none: an event that fails, or takes too long, is logged and lost. One at a time,
 +    because the pages of a crisis use the same connections to the database.
++
++    ``erase`` deletes what is stored of a user. It runs after an event whose user was erased while it went out: the
++    erasure may have deleted their rows before this one was there.
 +    """
 +
 +    def __init__(
-+        self, publish: Callable[[OrchestratorEvent], Awaitable[Any]], limit: int = MAX_WAITING_USAGE_EVENTS
++        self, publish: Callable[[OrchestratorEvent], Awaitable[Any]], erase: Callable[[UUID], Awaitable[Any]],
++        limit: int = MAX_WAITING_USAGE_EVENTS,
 +    ) -> None:
-+        self._publish, self._limit = publish, limit
++        self._publish, self._erase, self._limit = publish, erase, limit
 +        self._waiting: deque[OrchestratorEvent] = deque()
 +        self._erased: deque[UUID] = deque(maxlen=MAX_WAITING_USAGE_EVENTS)  # the users who were erased last
 +        self._sender: asyncio.Task[None] | None = None
@@ -12165,6 +12184,8 @@ index b349b38..445ae98 100644
 +                with acting_as_user(event.user_id):
 +                    error_type = await publish_within(self._publish, event, USAGE_PUBLISH_SECONDS,
 +                                                      service_name=SERVICE_NAME)
++                    if event.user_id in self._erased:  # also after a failure: it may be stored all the same
++                        await self._erase_again(event.user_id)
 +                if error_type is not None:
 +                    logger.warning("orchestrator_usage_event_lost", event_type=event.event_type.value,
 +                                   error_type=error_type)
@@ -12172,10 +12193,18 @@ index b349b38..445ae98 100644
 +            self._sender = None
 +            self._waiting.clear()
 +
++    async def _erase_again(self, user_id: UUID) -> None:
++        try:
++            await run_within(self._erase(user_id), USAGE_PUBLISH_SECONDS)
++        except Exception as e:
++            # The retention removes them.
++            logger.error("orchestrator_usage_event_rows_not_erased", error_type=type(e).__name__)
++
 +    def purge_user(self, user_id: UUID) -> int:
 +        """Forget the waiting events of an erased user, and take no more of them: a turn can end after the erasure.
-+        Returns how many were forgotten."""
-+        self._erased.append(user_id)
++        Call it before the stored events of the user are deleted. Returns how many were forgotten."""
++        if user_id not in self._erased:  # an erasure calls this twice, and may be repeated
++            self._erased.append(user_id)
 +        waiting = len(self._waiting)
 +        self._waiting = deque(event for event in self._waiting if event.user_id != user_id)
 +        return waiting - len(self._waiting)
@@ -12187,7 +12216,7 @@ index b349b38..445ae98 100644
 +        if self._waiting:
 +            logger.warning("orchestrator_usage_events_left_at_stop", count=len(self._waiting))
 diff --git a/services/orchestrator_service/src/infrastructure/thread_registry.py b/services/orchestrator_service/src/infrastructure/thread_registry.py
-index ddf0ef4..ef944f7 100644
+index ddf0ef4..9250286 100644
 --- a/services/orchestrator_service/src/infrastructure/thread_registry.py
 +++ b/services/orchestrator_service/src/infrastructure/thread_registry.py
 @@ -14,6 +14,7 @@ import re
@@ -12359,6 +12388,30 @@ index ddf0ef4..ef944f7 100644
          return len(threads)
  
  
+@@ -323,6 +416,7 @@ def build_orchestrator_erasure(
+     registry: ThreadRegistry,
+     graph_builder: OrchestratorGraphBuilder | asyncio.Future[OrchestratorGraphBuilder],
+     close_sockets: CloseSockets | None = None,
++    forget_usage: Callable[[UUID], object] | None = None,
+ ) -> UserDataErasure:
+     """
+     What the orchestrator erases of a deleted user (D-24): every checkpoint, then the threads.
+@@ -336,11 +430,15 @@ def build_orchestrator_erasure(
+         graph_builder: The checkpoints, or a future of it for a consumer that starts before the graph
+         close_sockets: How to close the user's sockets. A failure stops nothing here: whoever purges the caches after
+             the stores closes the sockets again, and reports it (``close_user_sockets``).
++        forget_usage: How to drop what analytics is still to count of the user. It comes before everything else: an
++            event that is stored after the rows of the user were deleted would stay.
+     """
+     not_erased: set[str] = set()  # the users whose last deletion of checkpoints has failed, or still runs
+ 
+     async def checkpoints(user_id: str) -> int:
+         not_erased.add(user_id)
++        if forget_usage is not None:
++            forget_usage(UUID(user_id))
+         try:
+             await close_user_sockets(close_sockets, user_id)
+         except Exception as e:
 diff --git a/services/orchestrator_service/src/langgraph/aggregator.py b/services/orchestrator_service/src/langgraph/aggregator.py
 index 234cde3..7113f2b 100644
 --- a/services/orchestrator_service/src/langgraph/aggregator.py
@@ -13108,7 +13161,7 @@ index dc743d2..ac813cb 100644
      def _llm_failed(keywords: IntentRefinement, reason: str, error_type: str | None = None) -> IntentRefinement:
          logger.warning("llm_intent_classification_failed", reason=reason, error_type=error_type)
 diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
-index 7a3b08e..d5a938d 100644
+index 7a3b08e..9be307a 100644
 --- a/services/orchestrator_service/src/main.py
 +++ b/services/orchestrator_service/src/main.py
 @@ -62,15 +62,17 @@ from .api import (
@@ -13157,21 +13210,34 @@ index 7a3b08e..d5a938d 100644
  def _register_erasure(
      runtime: ServiceRuntime,
      app: FastAPI,
-@@ -245,7 +258,8 @@ def _register_erasure(
+@@ -237,7 +250,8 @@ def _register_erasure(
+         runtime.event_plane,
+         service_name=SERVICE_NAME,
+         erasure=build_orchestrator_erasure(
+-            registry=app.state.thread_registry, graph_builder=graph_built, close_sockets=close_sockets
++            registry=app.state.thread_registry, graph_builder=graph_built, close_sockets=close_sockets,
++            forget_usage=_usage_events.purge_user,
+         ),
+         purge_caches=partial(_purge_user, app, close_sockets),
+     )
+@@ -245,16 +259,20 @@ def _register_erasure(
  
  
  async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id: UUID) -> None:
 -    """The last step of an erasure: close the sockets that were opened during it, then forget their replies.
-+    """The last step of an erasure: close the sockets that were opened during it, then forget their replies and what
-+    analytics was still to count of the user.
++    """The last step of an erasure: close the sockets that were opened during it, then forget their replies and the
++    events of the user. What analytics was still to count was dropped in the first step (``build_orchestrator_erasure``)
++    and is dropped once more.
  
      A crisis page of the user that still waits for the event plane stays: it must reach a clinician.
      """
-@@ -255,6 +269,8 @@ async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id:
++    _usage_events.purge_user(user_id)
+     try:
+         await close_user_sockets(close_sockets, str(user_id))
+     finally:
          replay_buffer = getattr(app.state, "replay_buffer", None)
          if replay_buffer is not None:
              replay_buffer.drop_user(str(user_id))
-+        _usage_events.purge_user(user_id)
 +        get_event_bus().purge_user(user_id)
  
  
@@ -15219,16 +15285,17 @@ index 0000000..20519ac
 +    assert out.get("degraded") == codes and out["personality_style"]["warmth"] == 0.85
 diff --git a/services/orchestrator_service/tests/test_ws11_f7_usage_events.py b/services/orchestrator_service/tests/test_ws11_f7_usage_events.py
 new file mode 100644
-index 0000000..2151a67
+index 0000000..8b3c48d
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f7_usage_events.py
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,469 @@
 +"""WS-11.F7: the orchestrator tells analytics that a session began and ended, and that a reply was made."""
 +from __future__ import annotations
 +
 +import asyncio
 +import json
 +import time
++from collections import deque
 +from uuid import UUID, uuid4
 +
 +import httpx
@@ -15282,7 +15349,9 @@ index 0000000..2151a67
 +    monkeypatch.setattr(events, "_event_bus", fresh)
 +    # Of this event loop: other tests of the same process leave theirs behind.
 +    monkeypatch.setattr(api, "_usage_notes", set())
-+    monkeypatch.setattr(api, "_usage_events", UsageEvents(lambda event: events.get_event_bus().publish(event)))
++    monkeypatch.setattr(api._usage_events, "_waiting", deque())
++    monkeypatch.setattr(api._usage_events, "_erased", deque())
++    monkeypatch.setattr(api._usage_events, "_sender", None)
 +    return fresh
 +
 +
@@ -15488,6 +15557,10 @@ index 0000000..2151a67
 +    return EventFactory.message_processed(uuid4(), user or uuid4(), 1.0)
 +
 +
++async def _no_rows(user):
++    return 0
++
++
 +async def test_ws_11_f7_one_event_at_a_time_takes_a_connection_and_the_rest_is_bounded():
 +    """The pages of a crisis use the same database: these events never take more than one connection of the pool."""
 +    running, most, done, go = 0, 0, [], asyncio.Event()
@@ -15498,7 +15571,7 @@ index 0000000..2151a67
 +        await go.wait()
 +        running -= 1
 +        done.append(event)
-+    usage = UsageEvents(publish, limit=3)
++    usage = UsageEvents(publish, _no_rows, limit=3)
 +    made = [_reply() for _ in range(6)]
 +    with capture_logs() as logs:
 +        usage.add(made[:1])
@@ -15520,7 +15593,7 @@ index 0000000..2151a67
 +        seen.append(event)
 +        if len(seen) == 1:
 +            await asyncio.sleep(60)
-+    usage = UsageEvents(publish)
++    usage = UsageEvents(publish, _no_rows)
 +    made = [_reply(), _reply()]
 +    usage.add(made)
 +    await usage.finish(5)
@@ -15533,7 +15606,7 @@ index 0000000..2151a67
 +
 +    async def publish(event):
 +        acted.append((get_current_user_id(), str(event.user_id)))
-+    usage = UsageEvents(publish)
++    usage = UsageEvents(publish, _no_rows)
 +    with acting_as_user(uuid4()):
 +        usage.add([_reply(), _reply()])
 +        await usage.finish(5)
@@ -15550,7 +15623,7 @@ index 0000000..2151a67
 +    async def publish(event):
 +        await go.wait()
 +        out.append(event.user_id)
-+    usage = UsageEvents(publish)
++    usage = UsageEvents(publish, _no_rows)
 +    usage.add([_reply(stays), _reply(gone), _reply(stays)])
 +    assert usage.purge_user(gone) == 1 and bus.purge_user(gone) == 1
 +    go.set()
@@ -15569,6 +15642,102 @@ index 0000000..2151a67
 +    monkeypatch.setattr(orchestrator_main._usage_events, "purge_user", lambda user: purged.append(user) or 0)
 +    await orchestrator_main._purge_user(SimpleNamespace(state=SimpleNamespace(replay_buffer=None)), None, gone)
 +    assert purged == [gone] and bus.get_history() == []
++
++
++@pytest.fixture
++def erasure(monkeypatch):
++    """The erasure as the service registers it, on a list in the place of its event rows: ``run(user, close_sockets)``."""
++    from types import SimpleNamespace
++
++    from solace_infrastructure.gdpr import consumer
++
++    rows = []
++
++    async def erase_rows(user, **_):
++        gone = rows.count(user)
++        rows[:] = [row for row in rows if row != user]
++        await asyncio.sleep(0.12)  # it goes on to count what is left
++        return gone
++
++    async def no_checkpoints(user):
++        return 0
++
++    async def run(user, close_sockets=None):
++        graph = asyncio.get_running_loop().create_future()
++        graph.set_result(SimpleNamespace(delete_user_checkpoints=no_checkpoints))
++        parts = {}
++        monkeypatch.setattr(orchestrator_main, "register_user_erasure_consumer", lambda plane, **kw: parts.update(kw))
++        app = SimpleNamespace(state=SimpleNamespace(thread_registry=InMemoryThreadRegistry(), replay_buffer=None))
++        orchestrator_main._register_erasure(SimpleNamespace(event_plane=SimpleNamespace(long_running_tasks=dict)), app, graph,
++                                            close_sockets=close_sockets)
++        budget = consumer._NotingBudget(20.0, [*parts["erasure"].store_names, consumer.EVENT_TABLES, consumer.CACHES])
++        _, failed = await consumer._erase_all(user, parts["erasure"], parts["purge_caches"], budget)
++        assert failed == []
++
++    monkeypatch.setattr(consumer, "erase_user_events", erase_rows)
++    monkeypatch.setattr(api, "erase_user_events", erase_rows)
++    return SimpleNamespace(run=run, rows=rows)
++
++
++@pytest.mark.parametrize("publish_seconds", [0.05, 0.4], ids=["waiting", "under way"])
++async def test_ws_11_f7_no_event_is_stored_for_a_user_whose_erasure_is_done(bus, erasure, publish_seconds):
++    """The event rows go before the caches: what the queue stores from then on would stay (review of round 0)."""
++    gone, stays = uuid4(), uuid4()
++
++    async def store(event):
++        await asyncio.sleep(publish_seconds)
++        erasure.rows.append(event.user_id)
++    bus.subscribe_all(store)
++
++    async def slow_close(user):
++        await asyncio.sleep(0.12)
++    api._usage_events.add([_reply(gone), _reply(gone), _reply(stays), _reply(gone)])
++    await asyncio.sleep(0.01)  # the first one is on its way
++    await erasure.run(gone, slow_close)
++    api._usage_events.add([_reply(gone)])  # a turn that ended meanwhile
++    await api._usage_events.finish(5)
++    assert erasure.rows == [stays]
++    assert [event.user_id for event in bus.get_history()] == [stays]
++
++
++async def test_ws_11_f7_an_event_that_was_given_up_can_be_stored_all_the_same(bus, erasure, monkeypatch):
++    monkeypatch.setattr(events, "USAGE_PUBLISH_SECONDS", 0.2)
++    gone = uuid4()
++
++    async def store(event):
++        await asyncio.sleep(0.1)
++        erasure.rows.append(event.user_id)  # committed, and then no answer
++        await asyncio.sleep(60)
++    bus.subscribe_all(store)
++    api._usage_events.add([_reply(gone)])
++    await asyncio.sleep(0.01)
++    await erasure.run(gone)
++    await api._usage_events.finish(5)
++    assert erasure.rows == []
++
++
++@pytest.mark.parametrize("fault", ["raises", "hangs"])
++async def test_ws_11_f7_rows_that_cannot_be_erased_again_are_logged_and_hold_nobody_up(monkeypatch, fault):
++    monkeypatch.setattr(events, "USAGE_PUBLISH_SECONDS", 0.1)
++    gone, stays, stored = uuid4(), uuid4(), []
++
++    async def publish(event):
++        await asyncio.sleep(0.05)
++        stored.append(event.user_id)
++
++    async def erase(user):
++        if fault == "hangs":
++            await asyncio.sleep(60)
++        raise RuntimeError("quotes a person")
++    usage = UsageEvents(publish, erase)
++    usage.add([_reply(gone), _reply(stays)])
++    await asyncio.sleep(0.01)
++    usage.purge_user(gone)
++    with capture_logs() as logs:
++        await usage.finish(5)
++    assert stored == [gone, stays]
++    [line] = [line for line in logs if line["event"] == "orchestrator_usage_event_rows_not_erased"]
++    assert line["log_level"] == "error" and "quotes a person" not in str(logs) and str(gone) not in str(logs)
 +
 +
 +async def test_ws_11_f7_a_stop_sends_what_waits_before_the_bridge_stops(bus, sent):
@@ -17761,7 +17930,7 @@ index 0000000..690e046
 +
 +__all__ = ["BACKGROUND_NOTE", "crisis_prompt", "memory_messages"]
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..78af088 100644
+index c648063..c9de5bf 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -98,6 +98,8 @@ FINAL_PERSIST_RESERVE_SECONDS = 1.0
@@ -17781,10 +17950,24 @@ index c648063..78af088 100644
          self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
          # The sessions of which this process has seen the removal marker; without a store, the ones that it has removed.
          self._removed_sessions: OrderedDict[UUID, None] = OrderedDict()
-@@ -740,6 +743,21 @@ class TherapyOrchestrator(ServiceBase):
+@@ -732,13 +735,33 @@ class TherapyOrchestrator(ServiceBase):
+         await self._event_bus.publish(event)
+         if not await self._is_known_erased(event.user_id):
+             return True
++        await self._erase_event_rows(event.user_id)
++        return False
++
++    async def _erase_event_rows(self, user_id: UUID) -> None:
+         if self._erase_events is not None:
+             try:
+-                with acting_as_user(event.user_id):
+-                    await self._erase_events(event.user_id)
++                with acting_as_user(user_id):
++                    await self._erase_events(user_id)
+             except Exception as e:  # a repeated erasure deletes them
                  logger.error("therapy_event_rows_not_erased", error_type=type(e).__name__)
-         return False
- 
+-        return False
++
 +    async def _tell_intervention(self, event: Any) -> None:
 +        """Publish the event of a delivered intervention, which analytics counts (WS-11.F7). Nobody waits for it, and one
 +        that takes too long is lost."""
@@ -17797,13 +17980,14 @@ index c648063..78af088 100644
 +            await _within(in_turn(), INTERVENTION_EVENT_SECONDS)
 +        except Exception as e:
 +            logger.warning("therapy_intervention_event_lost", error_type=type(e).__name__)
++            if self._erased_since(event.user_id, event.timestamp):  # it may be stored all the same
++                await self._erase_event_rows(event.user_id)
 +        finally:
 +            self._forget_refused(event.user_id)  # the request is over: the bus must not remember an erased user
-+
+ 
      def _refuse_user(self, user_id: UUID, until: datetime) -> None:
          """Take note of an erasure, and forget the user if it is news: later on they may have a new session."""
-         known = self._erased_users.get(user_id)
-@@ -1411,7 +1429,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1411,7 +1434,7 @@ class TherapyOrchestrator(ServiceBase):
                      ),
                      timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
                  )
@@ -17812,7 +17996,7 @@ index c648063..78af088 100644
                  memory_available = not memory_context.unavailable
              except Exception as e:
                  logger.warning("context_assembly_failed", error_type=type(e).__name__, session_id=str(session_id))
-@@ -1521,6 +1539,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1521,6 +1544,12 @@ class TherapyOrchestrator(ServiceBase):
          stored = await self._persist_session(session, timeout=deadline - time.perf_counter())
          if not stored and SESSION_PERSIST_FAILED not in degraded:
              degraded.append(SESSION_PERSIST_FAILED)
@@ -17825,7 +18009,7 @@ index c648063..78af088 100644
  
          processing_time_ms = int((time.perf_counter() - start_time) * 1000)
  
-@@ -2369,6 +2393,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2369,6 +2398,7 @@ class TherapyOrchestrator(ServiceBase):
                          "modality": treatment_plan.primary_modality.value,
                          "session_number": session.session_number,
                      },
@@ -17833,7 +18017,7 @@ index c648063..78af088 100644
                  ),
                  timeout=time_left(),
              )
-@@ -2379,11 +2404,14 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2379,11 +2409,14 @@ class TherapyOrchestrator(ServiceBase):
              reason = "empty"
          except LLMUnavailableError as e:
              error_type = type(e).__name__
@@ -18321,16 +18505,17 @@ index 0000000..57836ee
 +    assert [_sent(bedrock)[1].count(text) for _, text in TURNS[-10:]] == [1] * 10
 diff --git a/services/therapy_service/tests/test_ws11_f7_intervention_event.py b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
 new file mode 100644
-index 0000000..29ecb59
+index 0000000..49279e3
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,121 @@
 +"""WS-11.F7: analytics is told that an intervention was delivered, by ids and codes, and no reply waits for it."""
 +from __future__ import annotations
 +
 +import asyncio
 +import json
 +import time
++from datetime import UTC, datetime, timedelta
 +from uuid import uuid4
 +
 +import pytest
@@ -18421,6 +18606,30 @@ index 0000000..29ecb59
 +async def test_ws_11_f7_a_turn_without_an_event_bus_is_answered():
 +    _, _, result = await _turn(None)
 +    assert result.success and result.technique_applied is not None
++
++
++async def test_ws_11_f7_an_event_that_was_given_up_is_erased_with_its_user(monkeypatch):
++    """The outbox took it and did not answer, and the erasure had deleted the rows of the user before."""
++    monkeypatch.setattr(service_module, "INTERVENTION_EVENT_SECONDS", 0.3)
++    bus, rows = EventBus(), []
++
++    async def store(event):
++        if event.event_type is EventType.INTERVENTION_COMPLETED:
++            await asyncio.sleep(0.1)
++            rows.append(event.user_id)
++            await asyncio.sleep(60)
++    bus.subscribe_all(store)
++
++    async def erase_rows(user_id):
++        rows[:] = [row for row in rows if row != user_id]
++        return 0
++    orch, session, _ = await _turn(bus)
++    orch._erase_events = erase_rows
++    await asyncio.sleep(0.02)  # the event is on its way
++    orch._refuse_user(session.user_id, datetime.now(UTC) + timedelta(minutes=5))
++    await erase_rows(session.user_id)
++    await _settled()
++    assert rows == [] and _delivered(bus) == []
 diff --git a/services/user-service/README.md b/services/user-service/README.md
 index 1185fc3..e67541c 100644
 --- a/services/user-service/README.md
@@ -28622,10 +28831,10 @@ index 482cc4d..3251153 100644
      assert CRISIS_TEXT not in (tmp_path / "service.log").read_text(encoding="utf-8", errors="replace") + repr(got)
 diff --git a/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py
 new file mode 100644
-index 0000000..67ea303
+index 0000000..a9fb764
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,166 @@
 +"""WS-11.F7 on a real database: which session a turn begins and ends, and what reaches the outbox for analytics."""
 +from __future__ import annotations
 +
@@ -28640,7 +28849,7 @@ index 0000000..67ea303
 +
 +from services.orchestrator_service.src import api
 +from services.orchestrator_service.src import events as orchestrator_events
-+from services.orchestrator_service.src.events import EventBus, session_uuid
++from services.orchestrator_service.src.events import EventBus, EventFactory, session_uuid
 +from services.orchestrator_service.src.infrastructure.event_bridge import KafkaEventBridge
 +from services.orchestrator_service.src.infrastructure.thread_registry import (
 +    EndedSession,
@@ -28648,8 +28857,9 @@ index 0000000..67ea303
 +    TurnNote,
 +)
 +from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
++from solace_common.request_context import acting_as_user
 +from solace_events.config import KafkaSettings
-+from solace_events.service_plane import shutdown_service_event_plane
++from solace_events.service_plane import erase_user_events, shutdown_service_event_plane
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 +from solace_infrastructure.postgres import PostgresSettings
 +
@@ -28758,6 +28968,39 @@ index 0000000..67ea303
 +    text = " ".join(row["payload"] for row in rows)
 +    assert "zebra" not in text and "synthetic reply" not in text and str(session_uuid("s-1")) in rows[2]["payload"]
 +    assert str(turns[1]) in rows[2]["payload"]
++
++
++async def test_ws_11_f7_an_event_on_its_way_during_an_erasure_does_not_stay_in_the_outbox(pg_migrated, monkeypatch):
++    bus, gone, stays = EventBus(), uuid4(), uuid4()
++    monkeypatch.setattr(orchestrator_events, "_event_bus", bus)
++    bridge = KafkaEventBridge(event_bus=bus, postgres_pool=pg_migrated.app_pool,
++                              kafka_settings=KafkaSettings(bootstrap_servers="127.0.0.1:1"))
++    await bridge.start()
++    under_way, may_go = asyncio.Event(), asyncio.Event()
++    publish, stored = api._usage_events._publish, []
++
++    async def slow(event):
++        under_way.set()
++        await may_go.wait()
++        await publish(event)
++        stored.extend(await pg_migrated.superuser_fetch(
++            "SELECT 1 FROM event_outbox WHERE aggregate_id = $1", event.user_id))
++    monkeypatch.setattr(api._usage_events, "_publish", slow)
++    try:
++        api._usage_events.add([EventFactory.message_processed(uuid4(), user, 1.0) for user in (gone, gone, stays)])
++        await under_way.wait()
++        assert api._usage_events.purge_user(gone) == 1
++        with acting_as_user(gone):
++            await erase_user_events(gone)
++        may_go.set()
++        await api.finish_usage_events()
++        rows = await pg_migrated.superuser_fetch(
++            "SELECT aggregate_id FROM event_outbox WHERE aggregate_id = ANY($1)", [gone, stays])
++    finally:
++        await bridge.stop()
++        await shutdown_service_event_plane("orchestrator-service")
++    assert len(stored) == 2  # it was there, and is gone again
++    assert [row["aggregate_id"] for row in rows] == [stays]
 diff --git a/tests/scripts/test_aws_preflight.py b/tests/scripts/test_aws_preflight.py
 new file mode 100644
 index 0000000..714a283

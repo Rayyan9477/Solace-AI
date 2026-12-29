@@ -1,36 +1,45 @@
 diff --git a/.github/dependabot.yml b/.github/dependabot.yml
-index 60e7948..5a8c68f 100644
+index 60e7948..695ca7b 100644
 --- a/.github/dependabot.yml
 +++ b/.github/dependabot.yml
-@@ -2,7 +2,7 @@
+@@ -2,7 +2,9 @@
  # and CI's supply-chain job (scripts/ci/supply_chain.py) gates it.
  #
  # Dependabot does not see these pins; a person raises them by hand: the Trivy image in that script, sops and age in
 -# deploy/sops/tools.json, and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
-+# deploy/sops/tools.json (which has to say what go.mod next to it says), and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
++# deploy/sops/tools.json (which has to say what go.mod next to it says), uv (UV_VERSION in the workflows, and `COPY --from` in
++# the Dockerfiles), gosu in deploy/backup/gosu/go.mod (its tags are not Go versions, so go.mod pins a commit), and
++# PACKAGES_DATE in deploy/backup/Dockerfile (the Alpine packages of that image).
  version: 2
  updates:
    # Only the .in files: Dependabot neither reads nor compiles a *.lock file, and those are what CI and the images
-@@ -36,6 +36,14 @@ updates:
+@@ -36,6 +38,21 @@ updates:
      schedule:
        interval: weekly
  
-+  # sops, age and gosu, which our images build from source with fixed modules (WS-01.F6)
++  # sops, age and the modules of gosu, which our images build from source with fixed modules (WS-01.F6). go.mod calls all
++  # of them "// indirect", and without `allow` Dependabot raises direct ones only. They come as a group, because the limit of
++  # five open pull requests would hold most of them back.
 +  - package-ecosystem: gomod
 +    directories:
 +      - /deploy/sops
 +      - /deploy/backup/gosu
 +    schedule:
 +      interval: weekly
++    allow:
++      - dependency-type: all
++    groups:
++      go-modules:
++        patterns: ["*"]
 +
    # the third-party images of the compose files, pinned by digest
    - package-ecosystem: docker-compose
      directory: /
 diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
-index 16496d5..3b17070 100644
+index 16496d5..1424f81 100644
 --- a/deploy/backup/Dockerfile
 +++ b/deploy/backup/Dockerfile
-@@ -7,9 +7,18 @@
+@@ -7,9 +7,21 @@
  # version. It holds no key and no address: docker-compose.backup.yml gives it both. Runbook: docs/runbooks/backup-restore.md.
  # Pinned by digest: the value of POSTGRES_IMAGE in scripts/db/images.py, which docker-compose.yml also runs.
  ARG POSTGRES_IMAGE=postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
@@ -47,6 +56,9 @@ index 16496d5..3b17070 100644
 -RUN command -v gpg && command -v aws || apk add --no-cache gnupg aws-cli
 +COPY --from=gosu /out/gosu /usr/local/bin/gosu
 +# The upgrade brings the fixes of Alpine that the base does not have yet. A local test base may already hold both programs.
++# Docker keeps this layer until the date changes, also on the host: set it to today with every release and for an urgent fix.
++# The gate (scripts/ci/supply_chain.py) refuses one of more than 30 days.
++ARG PACKAGES_DATE=2026-12-29
 +RUN command -v gpg && command -v aws || { apk upgrade --no-cache && apk add --no-cache gnupg aws-cli; }
  COPY deploy/backup/solace-backup.sh /usr/local/bin/solace-backup
  COPY deploy/backup/solace-restore.sh /usr/local/bin/solace-restore
@@ -694,6 +706,65 @@ index 124f33c..a7278cd 100644
  COPY --from=builder /opt/venv /opt/venv
  COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
  WORKDIR /app
+diff --git a/docs/mvp/exec-state/reports/WS-01.F6-report.md b/docs/mvp/exec-state/reports/WS-01.F6-report.md
+new file mode 100644
+index 0000000..1f40597
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-01.F6-report.md
+@@ -0,0 +1,53 @@
++# WS-01.F6 report: the images without holes that have a fix
++
++Status: DONE_WITH_CONCERNS. Base tree `02ca23f4ac3a50b3222dc891172414837d7f7ece`.
++
++## Result (real scan, Trivy 0.77.0, database of 2026-12-29 07:14 UTC, all 12 images built here as `:ws01f6`)
++
++| Images | Findings before (05d9c47) | Now |
++|---|---|---|
++| nine services, migrate | about 113 each, one CRITICAL without a fix | 48 each, 15 ids, all without a fix in Debian, all accepted with a reason |
++| sops-tools | Debian as above, and Go modules and Go itself | the same 15 ids; nothing in the Go programs |
++| pg-backup | a CRITICAL and 29 HIGH in gosu, and Alpine | 2 ids (4 packages) of Alpine, **both have a fix**, see "Not verified" |
++
++`supply_chain.py gate` with these reports and real audits of both locks: 2 problems, the two of pg-backup. They are not excused.
++
++## What changed
++- **Base:** `python:3.12-slim@sha256:df5f432e...` (2026-12-19) in every Dockerfile, the stub-oidc image and the cloud stand-in. It fixes every Debian finding that has a fix; no `apt-get upgrade` is needed.
++- **Unused packages:** curl is out (the healthcheck uses Python's `http.client`), and apt, its libraries and SQLite are purged in the runtime stage. The Dockerfiles need no Debian mirror any more.
++- **orjson (CRITICAL CVE-2026-120506, `dumps` of nested arrays) and langgraph-sdk:** in no lock and no image, by `[tool.uv] override-dependencies` in `pyproject.toml`. Nothing of ours imports them. langsmith (loaded with langchain-core) and bm25s fall back to the standard library; only RemoteGraph, PostgresStore and LangSmith tracing, all unused, would call orjson. Four acceptances went away. uv 0.8.2 (CI) and 0.11.32 compile the same lock; no other pin moved.
++- **sops, age, gosu:** built from source with Go 1.27.5 and fixed modules, versions in `go.mod`, hashes in `go.sum` (`deploy/sops/`, `deploy/backup/gosu/`). Same versions as before (3.13.3, 1.4.0, 1.20). Two separate builds gave the same SHA-256 for all four programs.
++- **pg-backup:** `apk upgrade --no-cache` before `apk add`.
++- **`accepted_vulns.yaml`:** 15 entries for `solace/*`, expiry 2027-02-28. The format was enough; the gate is unchanged.
++- **`supply_chain.py`:** one download of the database for a scan; every image is read with `--network none`; `--ca-bundle FILE` or `SSL_CERT_FILE` reaches the download and pip-audit, and nothing else. A bundle that is missing is a failure.
++- **Runbook:** the restore checklist called curl inside user-service; it calls the container from the host now.
++
++## RED and GREEN
++- RED: `tests/build/test_ws01_f6_image_findings.py tests/build/test_mvp_113_supply_chain.py`: 35 failed, 82 passed (apt-get and curl in nine Dockerfiles, no purge, orjson in the locks, no go.mod, one download per command, no CA option). The healthcheck, import and standard-library cases passed at once: they are guards for behaviour that had to stay.
++- GREEN: the same files with 359, 005, 032 and 211: 261 passed (`SOLACE_REQUIRE_REALINFRA=1`).
++
++## Regression
++- `tests/build` (real infra): 554 passed, 13 skipped, 1 failed: `test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]`, because `.venv` is a link in this worktree.
++- `test_mvp_354_confinement.py` with the images of this lane (real infra): 19 passed. 242, 352 and 355: 232 passed. 348: 99, 350: 78, 037 scripts, CLI and restore: 204, 3 and 18 passed; the 19th restore case (which FROM is the base) needed its setup adapted and passes alone. `test_host_scripts.py`: 158 passed.
++- `tests/scripts`: 653 passed, 27 skipped, 16 failed, all in `test_aws_setup.py`; the same 16 fail in that file on an export of HEAD without this change.
++- orjson and langgraph-sdk blocked: orchestrator 9220, memory 2825, diagnosis 9065, therapy 3078, personality 869, `tests/integration` 480 passed.
++- `build_images.py --image <each> --tag ws01f6 --probe`: rc 0 for all ten. The healthcheck of a real image turned healthy.
++
++## Proposed rulings
++- R1: orjson and langgraph-sdk leave the locks, not only the images - tests and images then hold the same packages - a later use of RemoteGraph, PostgresStore or LangSmith tracing fails (or uses slower JSON) until the override goes.
++- R2: sops, age and gosu are built from source with raised modules instead of upstream's binaries - upstream has no release with the fixes and ruling 1 names these images - a combination of modules that upstream did not test; the real encrypt, rotate, escrow, backup and restore tests pass on it.
++- R3: apt, SQLite and their libraries are purged with `--force-depends` - 32 findings less, nothing uses them - `lslogins` does not start, and a derived image cannot install packages.
++- R4: the two Alpine findings of pg-backup are not accepted - they have a fix - the gate is red in the cloud, where the Alpine mirror is refused.
++
++## Hand-offs
++- **PRR.md, line for the scan (text only):** "The real image scan ran on 2026-12-29 (WS-01.F6, Trivy 0.77.0, all 12 images): nothing with a fix is left in the services, migrate and sops-tools; 15 findings without a fix are accepted until 2027-02-28. Open: pg-backup, whose Alpine upgrade, gnupg and aws-cli can only be built and scanned where dl-cdn.alpinelinux.org is reachable. Run `supply_chain.py all` in CI or on the owner's machine before the release."
++- WS-04.F6 and WS-13.F11: every Dockerfile changed in the FROM lines, one RUN and the HEALTHCHECK. A lane still on the old base keeps its own stand-in: the new one has the tag `solace-local/python-base:3.12-slim-df5f432`.
++- Unused now, for the owner's deletion list (WS-12.13): `deploy/sops/install_tools.sh` with its tests, and `docs/mvp/exec-state/tools/cloud/images/base/merge_curl.py`.
++- Gate, optional and small: let `parse_trivy` keep `FixedVersion` and let an entry for an image never cover a finding that has one. Today an entry goes on covering its id after Debian ships a fix, until it expires.
++
++## Not verified
++- pg-backup with the real Alpine packages: `dl-cdn.alpinelinux.org` answers `CONNECT tunnel failed, response 403` here, so `apk upgrade` never ran and gnupg and aws-cli were never scanned (the stand-in has Debian's gpg and a stub `aws`). aws-cli may bring findings of its own.
++- The stand-ins only add the CA bundle for python and golang; a build on the plain bases ran nowhere.
++- CI, the E2E stack and a staging host: not run. The build of sops needs about 2 GB of free disk and some minutes on the host (`solace-host.sh` builds that image there).
++- The roster block of the runbook against a real user-service: only against the test server.
++- Two Perl ids (CVE-2026-147836, -147837) have no published description; the reason says only that nothing starts Perl.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile
 index aed7aaf..82f80bc 100644
 --- a/docs/mvp/exec-state/tools/cloud/images/base/Dockerfile
@@ -786,10 +857,20 @@ index 2ff79e6..6f884c9 100644
      {
        "action": "CONVERT",
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index b85a0ed..e749928 100644
+index b85a0ed..69afc89 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
-@@ -365,13 +365,14 @@ done.
+@@ -46,7 +46,8 @@ export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "d
+ ```
+ 
+ The commands of this runbook build their image from the present directory first. So they always run the scripts of the release in
+-it, also in a shell without the tag.
++it, also in a shell without the tag. Docker takes the Alpine packages of that image from its cache until a release raises
++`PACKAGES_DATE` in `deploy/backup/Dockerfile`. For an urgent fix of Alpine in between: `docker compose build --no-cache pg-backup`.
+ 
+ ```bash
+ docker compose run --rm backup status
+@@ -365,13 +366,14 @@ done.
  
  **7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off
  duty, and their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of
@@ -808,7 +889,7 @@ index b85a0ed..e749928 100644
  read -rsp '{"email": "...", "password": "..."}: ' LOGIN; echo
  printf '%s' "$LOGIN" | api -d @- "$V1/auth/login"
  read -rsp '{"mfa_token": "...", "code": "<code of the app>"}: ' FACTOR; echo
-@@ -404,7 +405,7 @@ as_admin "$V1/users/on-call-clinicians"
+@@ -404,7 +406,7 @@ as_admin "$V1/users/on-call-clinicians"
    `scripts.admissions list` with your own file, then withdraw and admit
    ([onboarding](clinician-onboarding.md#5-admit-the-people-of-the-pilot)), before Caddy starts.
  
@@ -1066,10 +1147,29 @@ index 2eb2c9a..e9eef24 100644
      --hash=sha256:0f3981ba3cba80656012090337e548e597799e14b41e3d0b595ab5ab05a23d7f \
      --hash=sha256:27579d45dc502ee736238e1024559cb0a01aa72a3b68827448b8edf6a2dcdc9c \
 diff --git a/scripts/ci/accepted_vulns.yaml b/scripts/ci/accepted_vulns.yaml
-index d501417..a41dd92 100644
+index d501417..1742c9e 100644
 --- a/scripts/ci/accepted_vulns.yaml
 +++ b/scripts/ci/accepted_vulns.yaml
-@@ -21,7 +21,10 @@
+@@ -1,10 +1,14 @@
+ # Accepted dependency advisories (MVP-359). Created by WS-01.F1 on 2026-11-02; WS-01.10's supply-chain gate reads it.
+ #
+ # The gate (scripts/ci/supply_chain.py gate) also reads the Trivy scan of our images: every HIGH, CRITICAL or UNKNOWN
+-# (not rated yet) finding there, fixed upstream or not, needs an entry of its own. Its target is the image without a tag (for example
+-# solace/user-service), or solace/* for a finding of a base image that several of them share. solace/* never covers a
+-# package of a lock, and an entry for a lock package never covers that package inside an image. Nothing is accepted
+-# by code: a person adds each entry.
++# (not rated yet) finding there needs an entry of its own, and one that has a fix fails with an entry too: take the fix. Its
++# target is the image without a tag (for example solace/user-service), or solace/* for a finding of a base image that
++# several of them share. solace/* never covers a package of a lock, and an entry for a lock package never covers that
++# package inside an image. An entry for an image has two more fields, and covers nothing else:
++#   severity  the rating that was judged; a new rating needs a new look
++#   packages  the packages it is found in, each as <type of Trivy's result>:<package>, so that an entry for debian:libuuid1
++#             says nothing about the libuuid of Alpine in pg-backup
++# Nothing is accepted by code: a person adds each entry.
+ #
+ # Every pip-audit finding against requirements.lock or requirements-dev.lock must be either fixed (a pin bump in
+ # requirements.in / requirements-dev.in) or listed here. One entry per advisory:
+@@ -21,7 +25,10 @@
  # WS-01.F5 (2026-12-22) fixed every filelock advisory (4.3.0, dev-only) and orjson PYSEC-2026-4404 (3.11.9).
  # WS-13.F2 (2026-12-22, R-30) fixed both aiosmtplib advisories (5.1.3).
  # WS-01.10 (2026-12-26) upgraded cryptography 46.0.7 -> 50.0.2 and removed its four entries.
@@ -1081,7 +1181,7 @@ index d501417..a41dd92 100644
  # tests/build/test_mvp_005_dependency_lock.py::test_mvp_358_checkpoint_path_has_no_accepted_advisories forbids any
  # entry for langgraph, langgraph-checkpoint or langchain-core: those advisories must be fixed, not accepted.
  accepted:
-@@ -43,42 +46,6 @@ accepted:
+@@ -43,42 +50,6 @@ accepted:
        and the slot-017 follow-up (WS-10).
      owner: controller
      expires: 2027-01-31
@@ -1124,18 +1224,22 @@ index d501417..a41dd92 100644
    # --- dev lock only (requirements-dev.lock) ------------------------------------------------------------------
    - id: PYSEC-2026-1325
      target: ecdsa
-@@ -143,3 +110,121 @@ accepted:
+@@ -143,3 +114,158 @@ accepted:
        test-only for the frozen Kong auth_plugin tests (D-19); never in requirements.lock (test_mvp_359_312_security_floor).
      owner: controller
      expires: 2027-01-31
 +  # --- images: the Debian 13 base (python:3.12-slim) ----------------------------------------------------------
 +  # What is left of the first real scan (Trivy database of 2026-12-29, images of WS-01.F6): 15 findings, the same in the nine
 +  # services, migrate and sops-tools. Debian has no fix for any of them. When Debian fixes one, take a newer digest of the
-+  # base and remove the entry; an entry is never renewed for a finding that has a fix. "Our containers" below: uid 1000,
++  # base and remove the entry; the gate fails until then. "Our containers" below: uid 1000,
 +  # every capability dropped, no-new-privileges (docker-compose.yml, tests/deploy/test_mvp_354_confinement.py);
-+  # sops-tools runs as root, without a network, and only sops, age and the renderer.
++  # sops-tools runs without a network and with one person in it, as root on the host and as the operator on a workstation:
++  # sops, age, our Python tools, and in a shell cp, install and chmod for that person's own files (docs/runbooks/secrets.md).
 +  - id: CVE-2026-76642
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
++               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
 +    reason: >-
 +      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) runs its X-mount
 +      hooks after a failed mount helper. Our containers start none of its programs, no-new-privileges takes the
@@ -1144,6 +1248,9 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-78408
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
++               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
 +    reason: >-
 +      No fix in Debian 13. util-linux, but not a library function that Python calls: nsenter --join-cgroup, run
 +      by root, leaks a file descriptor. Our containers start none of its programs, no-new-privileges takes the
@@ -1152,6 +1259,9 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-78409
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
++               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
 +    reason: >-
 +      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) with an
 +      X-mount.subdir entry in fstab follows a symlink. Our containers start none of its programs,
@@ -1160,6 +1270,9 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-78410
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
++               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
 +    reason: >-
 +      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) does not pin the
 +      source of a restricted bind mount in fstab. Our containers start none of its programs, no-new-privileges
@@ -1168,6 +1281,8 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-91094
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:dpkg]
 +    reason: >-
 +      No fix in Debian 13. dpkg follows symlinks when it unpacks a source package (3.0 quilt). dpkg-source is
 +      not in the images, and nothing installs or unpacks a package after the build.
@@ -1175,13 +1290,19 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-54369
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:libacl1]
 +    reason: >-
-+      No fix in Debian 13. libacl follows a symlink in a path that a privileged caller hands it. Only tar, sed
-+      and coreutils link it; Python does not, and our containers have no privilege to lend.
++      No fix in Debian 13. libacl follows a symlink in a path that a privileged caller hands it. Its callers in
++      the images are cp, install, mv, sed, tar, useradd and usermod; Python does not link it. useradd runs as root
++      only in the build, on fixed paths of the base. Our containers have no privilege to lend. In sops-tools an
++      operator runs cp and install on their own folders, where nobody else can put a symlink.
 +    owner: controller
 +    expires: 2027-02-28
 +  - id: CVE-2026-146838
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:libc-bin, debian:libc6]
 +    reason: >-
 +      No fix in Debian 13. glibc writes past a buffer in wcrtomb and wcsrtombs under the character set CP1255,
 +      which only the locale yi_US has. The images hold the locales C, C.utf8 and POSIX only, LANG is C.UTF-8,
@@ -1190,6 +1311,8 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2025-69720
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:libncursesw6, debian:libtinfo6, debian:ncurses-base, debian:ncurses-bin]
 +    reason: >-
 +      No fix in Debian 13. Stack overflow in the program infocmp of ncurses when it prints a crafted terminal
 +      description. Nothing of ours starts it.
@@ -1197,13 +1320,17 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-16742
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:libsystemd0, debian:libudev1]
 +    reason: >-
 +      No fix in Debian 13. systemd-homed lets a local user add groups. The images hold only libsystemd0 and
-+      libudev1, which util-linux needs, and no systemd-homed.
++      libudev1, which coreutils, util-linux and PAM need, and no systemd-homed.
 +    owner: controller
 +    expires: 2027-02-28
 +  - id: CVE-2026-9538
 +    target: solace/*
++    severity: HIGH
++    packages: [debian:perl-base]
 +    reason: >-
 +      No fix in Debian 13 (deferred). The Perl module Archive::Tar takes any size from a tar header. perl-base,
 +      which Debian needs, does not contain that module, and nothing of ours starts Perl.
@@ -1211,6 +1338,8 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-147836
 +    target: solace/*
++    severity: UNKNOWN
++    packages: [debian:perl-base]
 +    reason: >-
 +      No fix in Debian 13, not rated and not described yet. perl-base, which Debian needs; nothing of ours
 +      starts Perl. Read the description when it is published.
@@ -1218,6 +1347,8 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: CVE-2026-147837
 +    target: solace/*
++    severity: UNKNOWN
++    packages: [debian:perl-base]
 +    reason: >-
 +      No fix in Debian 13, not rated and not described yet. perl-base, which Debian needs; nothing of ours
 +      starts Perl. Read the description when it is published.
@@ -1225,6 +1356,8 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: TEMP-0000000-071C74
 +    target: solace/*
++    severity: UNKNOWN
++    packages: [debian:liblzma5]
 +    reason: >-
 +      No fix in Debian 13, not rated yet. The LZMA2 encoder of liblzma can write wrong data. We compress one
 +      file, the compiled crisis lexicon, at the build: write_compiled_lexicon reads it back and compares it with
@@ -1233,6 +1366,8 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: TEMP-0000000-6EAC3E
 +    target: solace/*
++    severity: UNKNOWN
++    packages: [debian:liblzma5]
 +    reason: >-
 +      No fix in Debian 13, not rated yet. The x86 filter of liblzma can hang or write wrong data. We use the
 +      default filter chain (LZMA2 only) and unpack only our own file, the compiled crisis lexicon, whose SHA-256
@@ -1241,25 +1376,46 @@ index d501417..a41dd92 100644
 +    expires: 2027-02-28
 +  - id: TEMP-0000000-BA0480
 +    target: solace/*
++    severity: UNKNOWN
++    packages: [debian:liblzma5]
 +    reason: >-
 +      No fix in Debian 13, not rated yet. The threaded encoder of liblzma, when it is started again. Python's
 +      lzma module has only the encoder with one thread.
 +    owner: controller
 +    expires: 2027-02-28
 diff --git a/scripts/ci/supply_chain.py b/scripts/ci/supply_chain.py
-index 9e0e67a..6232d59 100644
+index 9e0e67a..1e3d86f 100644
 --- a/scripts/ci/supply_chain.py
 +++ b/scripts/ci/supply_chain.py
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,10 @@
    all --tag TAG                      the four above, stopping at the first failure
  
  It fails closed: an audit or a scan that cannot run, or a report that is missing or unreadable, is a failure.
 +The vulnerability database is downloaded once in a scan, and no image is read with a network. Behind a proxy that signs
-+with a certificate of its own, name its bundle: `--ca-bundle FILE`, or the variable SSL_CERT_FILE.
++with a certificate of its own, name its bundle: `--ca-bundle FILE`, or the variable SSL_CERT_FILE. It reaches the database
++download and pip-audit. Docker itself does not get it: the host has to trust the proxy before `scan` and `all`, which pull
++Trivy and build pg-backup and sops-tools (their builds load Alpine packages, Go modules and PyPI packages).
  `--locks-only` leaves the images out of `sbom` and `gate`, for a machine that cannot scan them; CI never passes it.
  """
  from __future__ import annotations
-@@ -47,6 +49,7 @@ NOT_GATING = frozenset({"LOW", "MEDIUM"})  # everything else gates, an unknown s
+@@ -14,6 +18,7 @@ from __future__ import annotations
+ import argparse
+ import json
+ import os
++import re
+ import subprocess
+ import sys
+ import tempfile
+@@ -41,12 +46,16 @@ TRIVY_IMAGE = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5
+ #: one that renders the secrets on the host. The test names the Dockerfiles that are left out, and why.
+ EXTRA_IMAGES = {"pg-backup": "deploy/backup/Dockerfile", "sops-tools": "deploy/sops/Dockerfile"}
+ MAX_ACCEPT_DAYS = 90
++MAX_PACKAGES_DAYS = 30
+ IMAGE_PREFIX = "solace/"
+ ANY_IMAGE = "solace/*"
+ NOT_GATING = frozenset({"LOW", "MEDIUM"})  # everything else gates, an unknown severity included
++#: What Trivy calls a finding that nobody has fixed. Any other status, or none, counts as "has a fix": never accepted.
++NO_FIX = frozenset({"affected", "fix_deferred", "will_not_fix"})
  #: Trivy drops every severity that --severity does not name, and calls a finding without one UNKNOWN.
  SCAN_SEVERITIES = ",".join(s for s in ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL") if s not in NOT_GATING)
  TIMEOUT_SECONDS = 1800
@@ -1267,7 +1423,97 @@ index 9e0e67a..6232d59 100644
  
  
  class SupplyChainError(Exception):
-@@ -166,10 +169,11 @@ def scanned_images() -> tuple[str, ...]:
+@@ -59,6 +68,8 @@ class Finding:
+     target: str
+     severity: str
+     aliases: tuple[str, ...] = ()
++    package: str = ""  # images only: <kind>:<package>, for example debian:libacl1
++    fix: str = ""  # images only: what is known of a fix; blank when there is none
+ 
+ 
+ @dataclass(frozen=True)
+@@ -68,6 +79,8 @@ class Acceptance:
+     reason: str
+     owner: str
+     expires: date
++    severity: str = ""  # images only, as `packages`
++    packages: tuple[str, ...] = ()
+ 
+ 
+ def _target(name: str) -> str:
+@@ -77,9 +90,11 @@ def _target(name: str) -> str:
+ def _accepts(entry: Acceptance, finding: Finding) -> bool:
+     if entry.id not in (finding.id, *finding.aliases):
+         return False
+-    if entry.target == ANY_IMAGE:
+-        return finding.target.startswith(IMAGE_PREFIX)
+-    return _target(entry.target) == _target(finding.target)
++    if not finding.target.startswith(IMAGE_PREFIX):
++        return _target(entry.target) == _target(finding.target)
++    # only the finding that a person judged: no fix, the same package of the same system, the same rating
++    return (entry.target in (ANY_IMAGE, finding.target) and not finding.fix
++            and finding.package in entry.packages and finding.severity.upper() == entry.severity)
+ 
+ 
+ def gate(findings: list[Finding], accepted: list[Acceptance], today: date) -> list[str]:
+@@ -89,10 +104,20 @@ def gate(findings: list[Finding], accepted: list[Acceptance], today: date) -> li
+     live = [a for a in accepted if a.expires > today]
+     for finding in findings:
+         if finding.severity.upper() not in NOT_GATING and not any(_accepts(a, finding) for a in live):
+-            problems.append(f"{finding.id} {finding.target} {finding.severity}")
++            detail = ", ".join(filter(None, (finding.package, finding.fix)))
++            problems.append(f"{finding.id} {finding.target} {finding.severity}" + (f" ({detail})" if detail else ""))
+     return list(dict.fromkeys(problems))
+ 
+ 
++def _image_scope(entry: dict) -> dict:
++    severity, packages = entry["severity"], entry["packages"]
++    if severity not in SCAN_SEVERITIES.split(","):
++        raise ValueError(f"severity of the entry {entry['id']}: {severity}")
++    if not isinstance(packages, list) or not packages or not all(re.fullmatch(r"[^:\s]+:\S+", str(p)) for p in packages):
++        raise ValueError(f"packages of the entry {entry['id']} are not a list of <kind>:<package>")
++    return {"severity": severity, "packages": tuple(packages)}
++
++
+ def load_acceptances(path: Path) -> list[Acceptance]:
+     try:
+         entries = yaml.safe_load(path.read_text(encoding="utf-8"))["accepted"]
+@@ -103,8 +128,9 @@ def load_acceptances(path: Path) -> list[Acceptance]:
+             text = {k: str(entry[k] or "").strip() for k in ("id", "target", "reason", "owner")}
+             if not all(text.values()):
+                 raise ValueError(f"blank field in the entry {text['id'] or '?'}")
++            scope = _image_scope(entry) if text["target"].startswith(IMAGE_PREFIX) else {}
+             expires = entry["expires"]
+-            loaded.append(Acceptance(**text, expires=expires if isinstance(expires, date)
++            loaded.append(Acceptance(**text, **scope, expires=expires if isinstance(expires, date)
+                                      else date.fromisoformat(str(expires))))
+     except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
+         raise SupplyChainError(f"{path.name}: {type(exc).__name__}: {exc}") from exc
+@@ -129,6 +155,13 @@ def parse_pip_audit(text: str) -> list[Finding]:
+         raise SupplyChainError(f"unreadable pip-audit report: {type(exc).__name__}: {exc}") from exc
+ 
+ 
++def _fix(vulnerability: dict) -> str:
++    if version := vulnerability.get("FixedVersion"):
++        return f"fixed in {version}"
++    status = vulnerability.get("Status")
++    return "" if status in NO_FIX else f"status {status}"
++
++
+ def parse_trivy(text: str, target: str) -> list[Finding]:
+     try:
+         report = json.loads(text)
+@@ -137,7 +170,8 @@ def parse_trivy(text: str, target: str) -> list[Finding]:
+         # every one of our images has an operating system: without it Trivy did not understand the image
+         if not any(result.get("Class") == "os-pkgs" for result in results):
+             raise ValueError("no operating-system packages were scanned")
+-        return [Finding(v["VulnerabilityID"], target, v["Severity"])
++        return [Finding(v["VulnerabilityID"], target, v["Severity"], package=f"{result.get('Type')}:{v['PkgName']}",
++                        fix=_fix(v))
+                 for result in results for v in result.get("Vulnerabilities") or ()]
+     except (AttributeError, KeyError, TypeError, ValueError) as exc:
+         raise SupplyChainError(f"unreadable Trivy report for {target}: {type(exc).__name__}: {exc}") from exc
+@@ -166,10 +200,11 @@ def scanned_images() -> tuple[str, ...]:
  # --- the tools ----------------------------------------------------------------------------------------------
  
  
@@ -1281,7 +1527,7 @@ index 9e0e67a..6232d59 100644
      except (OSError, subprocess.TimeoutExpired) as exc:
          raise SupplyChainError(f"cannot run {' '.join(cmd[:4])}: {type(exc).__name__}: {exc}") from exc
      if proc.returncode not in ok:
-@@ -177,18 +181,28 @@ def _run(cmd: Sequence[str], ok: tuple[int, ...] = (0,), capture: bool = True) -
+@@ -177,18 +212,28 @@ def _run(cmd: Sequence[str], ok: tuple[int, ...] = (0,), capture: bool = True) -
      return proc
  
  
@@ -1314,7 +1560,7 @@ index 9e0e67a..6232d59 100644
          findings = parse_pip_audit(proc.stdout)
          if proc.returncode and not findings:
              raise SupplyChainError(f"pip-audit of {lock} failed without a finding: {(proc.stderr or '')[-3000:]}")
-@@ -196,35 +210,47 @@ def run_audit(reports: Path) -> None:
+@@ -196,35 +241,47 @@ def run_audit(reports: Path) -> None:
          print(f"audit {lock}: {len(findings)} finding(s)")
  
  
@@ -1372,7 +1618,7 @@ index 9e0e67a..6232d59 100644
          _check_cyclonedx(text, lock)
          (out / f"{lock}.cdx.json").write_text(text, encoding="utf-8")
          print(f"sbom {lock}")
-@@ -232,7 +258,7 @@ def run_sbom(out: Path, tag: str, locks_only: bool) -> None:
+@@ -232,12 +289,25 @@ def run_sbom(out: Path, tag: str, locks_only: bool) -> None:
          return
      with tempfile.TemporaryDirectory() as cache:
          for name in scanned_images():
@@ -1381,16 +1627,45 @@ index 9e0e67a..6232d59 100644
              _check_cyclonedx(text, name)
              (out / f"image-{name}.cdx.json").write_text(text, encoding="utf-8")
              print(f"sbom {name}")
-@@ -268,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
+ 
+ 
++def packages_date() -> date:
++    """The date in the Dockerfile of pg-backup that belongs to the layer with its Alpine packages.
++
++    CI builds that layer new each time; the host takes it from its cache until the date changes. So an old date means
++    that the host can run packages that this scan did not see."""
++    dockerfile = EXTRA_IMAGES["pg-backup"]
++    try:
++        return date.fromisoformat(re.search(r"(?m)^ARG PACKAGES_DATE=(\S+)$",
++                                            (ROOT / dockerfile).read_text(encoding="utf-8"))[1])
++    except (OSError, TypeError, ValueError) as exc:
++        raise SupplyChainError(f"{dockerfile}: no PACKAGES_DATE: {type(exc).__name__}: {exc}") from exc
++
++
+ def run_gate(reports: Path, locks_only: bool, today: date) -> int:
+     wanted = [(audit_report(reports, lock), None) for lock in LOCKS]
+     if not locks_only:
+@@ -252,6 +322,9 @@ def run_gate(reports: Path, locks_only: bool, today: date) -> int:
+             problems.append(f"{path.name}: no report ({type(exc).__name__})")
+         except SupplyChainError as exc:
+             problems.append(f"{path.name}: {exc}")
++    if not locks_only and not 0 <= (today - packages_date()).days <= MAX_PACKAGES_DAYS:
++        problems.append(f"{EXTRA_IMAGES['pg-backup']}: PACKAGES_DATE is not of the last {MAX_PACKAGES_DAYS} days; "
++                        "set it to today, so that every host builds the layer again")
+     problems += gate(findings, load_acceptances(ACCEPTED), today)
+     for line in problems:
+         print(line)
+@@ -268,6 +341,9 @@ def main(argv: list[str] | None = None) -> int:
      parser.add_argument("--reports", type=Path, default=REPORTS)
      parser.add_argument("--out", type=Path, help="SBOM directory (default: <reports>/sbom)")
      parser.add_argument("--locks-only", action="store_true", help="sbom and gate: leave the images out")
 +    parser.add_argument("--ca-bundle", type=Path, help="CA bundle to trust in place of the usual one, for a proxy that "
-+                        "signs with its own certificate (default: the variable SSL_CERT_FILE)")
++                        "signs with its own certificate (default: the variable SSL_CERT_FILE). Docker itself, with the "
++                        "builds of pg-backup and sops-tools, has to trust the proxy already")
      args = parser.parse_args(argv)
      if args.command in ("scan", "all") and not args.tag:
          parser.error(f"{args.command} needs --tag")
-@@ -277,12 +305,13 @@ def main(argv: list[str] | None = None) -> int:
+@@ -277,12 +353,13 @@ def main(argv: list[str] | None = None) -> int:
          parser.error("all scans the images; --locks-only is for sbom and gate")
      reports, out = args.reports.resolve(), args.out or args.reports / "sbom"
      try:
@@ -1717,10 +1992,110 @@ index 0b9b8f8..da51997 100644
  ENTRYPOINT ["/app/docker/entrypoint.sh"]
  CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]
 diff --git a/tests/build/test_mvp_113_supply_chain.py b/tests/build/test_mvp_113_supply_chain.py
-index 657eb23..81bc0cc 100644
+index 657eb23..3a315e9 100644
 --- a/tests/build/test_mvp_113_supply_chain.py
 +++ b/tests/build/test_mvp_113_supply_chain.py
-@@ -380,7 +380,7 @@ def test_mvp_113_scan_uses_a_pinned_trivy_without_the_docker_socket(tmp_path: Pa
+@@ -18,14 +18,24 @@ ROOT = Path(__file__).resolve().parents[2]
+ TODAY = date(2026, 10, 20)
+ 
+ 
++@pytest.fixture(autouse=True)
++def _packages_of_today(monkeypatch):
++    """The gate wants fresh Alpine packages (WS-01.F6). No unit test may turn red because the days pass."""
++    from scripts.ci import supply_chain as sc
++
++    monkeypatch.setattr(sc, "packages_date", date.today)
++
++
+ def test_mvp_113_gate_fails_unaccepted_and_expired_findings() -> None:
+     from scripts.ci.supply_chain import Acceptance, Finding, gate
+ 
+-    findings = [Finding("GHSA-aaaa", "pyjwt", "HIGH"), Finding("CVE-2026-1", "solace/user-service", "CRITICAL"),
++    findings = [Finding("GHSA-aaaa", "pyjwt", "HIGH"),
++                Finding("CVE-2026-1", "solace/user-service", "CRITICAL", package="debian:libc6"),
+                 Finding("CVE-2026-2", "solace/user-service", "MEDIUM")]
+-    accepted = [Acceptance("CVE-2026-1", "solace/user-service", "no fix upstream", "ops", date(2026, 11, 1))]
++    accepted = [Acceptance("CVE-2026-1", "solace/user-service", "no fix upstream", "ops", date(2026, 11, 1),
++                           "CRITICAL", ("debian:libc6",))]
+     assert gate(findings, accepted, today=date(2026, 10, 20)) == ["GHSA-aaaa pyjwt HIGH"]
+-    assert "CVE-2026-1 solace/user-service CRITICAL" in gate(findings, accepted, today=date(2026, 11, 2))
++    assert "CVE-2026-1 solace/user-service CRITICAL (debian:libc6)" in gate(findings, accepted, today=date(2026, 11, 2))
+ 
+ 
+ def test_mvp_113_acceptances_expire_within_90_days() -> None:
+@@ -169,10 +179,10 @@ def test_mvp_355_compose_images_are_digest_pinned_and_app_images_tagged() -> Non
+ # --- the gate's pure functions ------------------------------------------------------------------------------
+ 
+ 
+-def _accept(vid: str, target: str, days: int = 30):
++def _accept(vid: str, target: str, days: int = 30, severity: str = "", packages: tuple[str, ...] = ()):
+     from scripts.ci.supply_chain import Acceptance
+ 
+-    return Acceptance(vid, target, "reason", "owner", TODAY + timedelta(days=days))
++    return Acceptance(vid, target, "reason", "owner", TODAY + timedelta(days=days), severity, packages)
+ 
+ 
+ def test_mvp_113_gate_matches_by_alias_and_canonical_package_name() -> None:
+@@ -186,10 +196,13 @@ def test_mvp_113_gate_matches_by_alias_and_canonical_package_name() -> None:
+ def test_mvp_113_gate_wildcard_accepts_images_only() -> None:
+     from scripts.ci.supply_chain import Finding, gate
+ 
+-    accepted = [_accept("CVE-1", "solace/*")]
+-    images = [Finding("CVE-1", "solace/user-service", "HIGH"), Finding("CVE-1", "solace/migrate", "CRITICAL")]
++    accepted = [_accept("CVE-1", "solace/*", severity=s, packages=("debian:libc6",)) for s in ("HIGH", "CRITICAL")]
++    images = [Finding("CVE-1", "solace/user-service", "HIGH", package="debian:libc6"),
++              Finding("CVE-1", "solace/migrate", "CRITICAL", package="debian:libc6")]
+     assert gate(images, accepted, TODAY) == []
+     assert gate([Finding("CVE-1", "openssl", "UNKNOWN")], accepted, TODAY) == ["CVE-1 openssl UNKNOWN"]
++    one = [_accept("CVE-1", "solace/user-service", severity=s, packages=("debian:libc6",)) for s in ("HIGH", "CRITICAL")]
++    assert gate(images, one, TODAY) == ["CVE-1 solace/migrate CRITICAL (debian:libc6)"]
+ 
+ 
+ def test_mvp_113_gate_rejects_an_entry_more_than_90_days_ahead() -> None:
+@@ -211,6 +224,13 @@ def test_mvp_113_an_entry_is_dead_on_its_expiry_day() -> None:
+     "accepted:\n  - {id: CVE-1, target: pyjwt, owner: o, expires: 2026-11-01}\n",
+     "accepted:\n  - {id: CVE-1, target: pyjwt, reason: ' ', owner: o, expires: 2026-11-01}\n",
+     "accepted:\n  - {id: CVE-1, target: pyjwt, reason: r, owner: o, expires: soon}\n",
++    # an entry for an image names the rating that was judged and the packages, each with its kind (WS-01.F6)
++    *(f"accepted:\n  - {{id: CVE-1, target: {target}, reason: r, owner: o, expires: 2026-11-01{more}}}\n"
++      for target, more in (("solace/*", ""), ("solace/migrate", ", packages: ['debian:libc6']"),
++                           ("solace/*", ", severity: HIGH"), ("solace/*", ", severity: HIGH, packages: []"),
++                           ("solace/*", ", severity: HIGH, packages: 'debian:libc6'"),
++                           ("solace/*", ", severity: HIGH, packages: [libc6]"),
++                           ("solace/*", ", severity: SEVERE, packages: ['debian:libc6']"))),
+ ])
+ def test_mvp_113_unreadable_acceptances_fail_closed(tmp_path: Path, text: str) -> None:
+     from scripts.ci.supply_chain import SupplyChainError, load_acceptances
+@@ -230,8 +250,8 @@ AUDIT_OK = {"dependencies": [
+     {"name": "httpx", "version": "1.0", "vulns": []}]}
+ TRIVY_SEVERITIES = {"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+ TRIVY_OK = {"SchemaVersion": 2, "Results": [
+-    {"Target": "img (debian 12)", "Class": "os-pkgs", "Vulnerabilities": [
+-        {"VulnerabilityID": "CVE-2", "PkgName": "openssl", "Severity": "CRITICAL"}]},
++    {"Target": "img (debian 12)", "Class": "os-pkgs", "Type": "debian", "Vulnerabilities": [
++        {"VulnerabilityID": "CVE-2", "PkgName": "openssl", "Severity": "CRITICAL", "Status": "affected"}]},
+     {"Target": "Python", "Class": "lang-pkgs"}]}
+ 
+ 
+@@ -239,7 +259,8 @@ def test_mvp_113_report_parsers_read_findings() -> None:
+     from scripts.ci.supply_chain import Finding, parse_pip_audit, parse_trivy
+ 
+     assert parse_pip_audit(json.dumps(AUDIT_OK)) == [Finding("PYSEC-1", "pyjwt", "UNKNOWN", ("CVE-9",))]
+-    assert parse_trivy(json.dumps(TRIVY_OK), "solace/x") == [Finding("CVE-2", "solace/x", "CRITICAL")]
++    assert parse_trivy(json.dumps(TRIVY_OK), "solace/x") == [
++        Finding("CVE-2", "solace/x", "CRITICAL", package="debian:openssl")]
+ 
+ 
+ @pytest.mark.parametrize("text", [
+@@ -258,6 +279,7 @@ def test_mvp_113_unreadable_audit_reports_fail(text: str) -> None:
+     "", "not json", "[]", "{}", '{"SchemaVersion": 2}', '{"SchemaVersion": 2, "Results": []}',
+     '{"SchemaVersion": 2, "Results": [{"Target": "Python", "Class": "lang-pkgs"}]}',
+     '{"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": [{"PkgName": "a"}]}]}',
++    '{"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": [{"VulnerabilityID": "a", "Severity": "HIGH"}]}]}',
+ ])
+ def test_mvp_113_unreadable_scan_reports_fail(text: str) -> None:
+     from scripts.ci.supply_chain import SupplyChainError, parse_trivy
+@@ -380,7 +402,7 @@ def test_mvp_113_scan_uses_a_pinned_trivy_without_the_docker_socket(tmp_path: Pa
                        ["docker", "build", "-f", "deploy/sops/Dockerfile", "-t", "solace/sops-tools:ci", "."]]
      saves = [c[-1] for c in calls if c[:2] == ["docker", "save"]]
      assert saves == [f"solace/{n}:ci" for n in sc.scanned_images()]
@@ -1729,7 +2104,18 @@ index 657eb23..81bc0cc 100644
      assert len(runs) == len(sc.scanned_images())
      for run in runs:
          assert sc.TRIVY_IMAGE in run and not any("docker.sock" in a for a in run)
-@@ -437,6 +437,7 @@ def test_mvp_113_sbom_is_cyclonedx_for_each_lock_and_image(tmp_path: Path, monke
+@@ -403,8 +425,8 @@ def test_mvp_113_a_finding_that_gates_survives_the_scan(
+         # as Trivy's pkg/result/filter.go: no severity becomes UNKNOWN, then what --severity does not name is dropped
+         rated = severity or "UNKNOWN"
+         wanted = cmd[cmd.index("--severity") + 1].split(",") if "--severity" in cmd else TRIVY_SEVERITIES
+-        vulns = [{"VulnerabilityID": "CVE-9", "Severity": rated}] if rated in wanted else []
+-        report = {"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": vulns}]}
++        vulns = [{"VulnerabilityID": "CVE-9", "PkgName": "zlib1g", "Severity": rated}] if rated in wanted else []
++        report = {"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Type": "debian", "Vulnerabilities": vulns}]}
+         return subprocess.CompletedProcess(cmd, 0, json.dumps(report), "")
+ 
+     _clean_reports(tmp_path)
+@@ -437,6 +459,7 @@ def test_mvp_113_sbom_is_cyclonedx_for_each_lock_and_image(tmp_path: Path, monke
      assert sc.main(["sbom", "--out", str(tmp_path), "--tag", "ci"]) == 0
      assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
          [f"{lock}.cdx.json" for lock in sc.LOCKS] + [f"image-{n}.cdx.json" for n in sc.scanned_images()])
@@ -1737,7 +2123,7 @@ index 657eb23..81bc0cc 100644
      audits = [c for c in calls if c[1:3] == ["-m", "pip_audit"]]
      assert [c[c.index("-f") + 1] for c in audits] == ["cyclonedx-json"] * len(sc.LOCKS)
      assert all(c[c.index("-f") + 1] == "cyclonedx" for c in calls if c[:2] == ["docker", "run"])
-@@ -450,6 +451,93 @@ def test_mvp_113_an_sbom_that_is_not_cyclonedx_fails(tmp_path: Path, monkeypatch
+@@ -450,6 +473,103 @@ def test_mvp_113_an_sbom_that_is_not_cyclonedx_fails(tmp_path: Path, monkeypatch
      assert list(tmp_path.iterdir()) == []
  
  
@@ -1828,15 +2214,25 @@ index 657eb23..81bc0cc 100644
 +    assert calls == [] and "no.pem" in capsys.readouterr().err
 +
 +
++def test_ws01f6_the_help_says_that_the_bundle_does_not_reach_docker(capsys) -> None:
++    from scripts.ci import supply_chain as sc
++
++    with pytest.raises(SystemExit):
++        sc.main(["--help"])
++    text = " ".join(capsys.readouterr().out.split())
++    assert text.count("Docker itself") == 2  # in the description and at the option
++    assert all(name in text.split("Docker itself")[1] for name in sc.EXTRA_IMAGES)
++
++
  # --- the cryptography upgrade (ledger ruling: part of this task) ---------------------------------------------
  
  
 diff --git a/tests/build/test_ws01_f6_image_findings.py b/tests/build/test_ws01_f6_image_findings.py
 new file mode 100644
-index 0000000..c112288
+index 0000000..3525ce9
 --- /dev/null
 +++ b/tests/build/test_ws01_f6_image_findings.py
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,343 @@
 +"""WS-01.F6: what the first real scan of our images found, and what keeps it out."""
 +from __future__ import annotations
 +
@@ -1848,9 +2244,11 @@ index 0000000..c112288
 +import sys
 +import threading
 +import tomllib
++from datetime import date, timedelta
 +from pathlib import Path
 +
 +import pytest
++import yaml
 +
 +from scripts.ci import dockerfiles
 +from scripts.ci.images import IMAGES, probe_env
@@ -2072,6 +2470,51 @@ index 0000000..c112288
 +    assert re.search(r"^COPY --from=\w+ /out/gosu /usr/local/bin/gosu$", stage, re.M)
 +
 +
++def test_dependabot_watches_every_module_of_the_go_programs() -> None:
++    """All of them are "// indirect" in go.mod, and by default Dependabot raises direct ones only."""
++    updates = yaml.safe_load(_text(".github/dependabot.yml"))["updates"]
++    go, = (u for u in updates if u["package-ecosystem"] == "gomod")
++    assert set(go["directories"]) == {f"/{p.parent.relative_to(ROOT).as_posix()}" for p in (ROOT / "deploy").rglob("go.mod")}
++    assert {"dependency-type": "all"} in go["allow"] and "ignore" not in go
++    # as a group: with one pull request for each module, the limit of five would hold most of them back
++    assert [g["patterns"] for g in go["groups"].values()] == [["*"]]
++
++
++def test_the_date_of_the_alpine_packages_is_an_input_of_their_layer() -> None:
++    from scripts.ci import supply_chain as sc
++
++    stage = _runtime(BACKUP)
++    arg, run = stage.index(f"\nARG PACKAGES_DATE={sc.packages_date()}\n"), stage.index("apk upgrade")
++    assert arg < run
++
++
++@pytest.mark.parametrize(("age", "problems"), [(0, 0), (30, 0), (31, 1), (-1, 1)])
++def test_the_gate_wants_alpine_packages_of_the_last_30_days(tmp_path: Path, monkeypatch, capsys, age: int, problems: int) -> None:
++    from scripts.ci import supply_chain as sc
++
++    today = date(2027, 3, 1)
++    monkeypatch.setattr(sc, "packages_date", lambda: today - timedelta(days=age))
++    for lock in sc.LOCKS:
++        sc.audit_report(tmp_path, lock).write_text(
++            json.dumps({"dependencies": [{"name": "httpx", "version": "1", "vulns": []}]}), encoding="utf-8")
++    for name in sc.scanned_images():
++        sc.scan_report(tmp_path, name).write_text(
++            json.dumps({"SchemaVersion": 2, "Results": [{"Class": "os-pkgs"}]}), encoding="utf-8")
++    assert sc.run_gate(tmp_path, False, today) == problems
++    assert ("PACKAGES_DATE" in capsys.readouterr().out) == bool(problems)
++    assert sc.run_gate(tmp_path, True, today) == 0  # --locks-only says nothing about an image
++
++
++@pytest.mark.parametrize("text", ["FROM a\n", "ARG PACKAGES_DATE=soon\n", "ARG PACKAGES_DATE\n"])
++def test_a_backup_image_without_a_date_of_its_packages_is_a_failure(tmp_path: Path, monkeypatch, text: str) -> None:
++    from scripts.ci import supply_chain as sc
++
++    (tmp_path / "Dockerfile").write_text(text, encoding="utf-8")
++    monkeypatch.setitem(sc.EXTRA_IMAGES, "pg-backup", str(tmp_path / "Dockerfile"))
++    with pytest.raises(sc.SupplyChainError):
++        sc.packages_date()
++
++
 +# --- the accepted findings ----------------------------------------------------------------------------------------------
 +
 +
@@ -2087,6 +2530,52 @@ index 0000000..c112288
 +    ours = [a for a in load_acceptances(ACCEPTED) if a.target.startswith(IMAGE_PREFIX)]
 +    assert ours and all("no fix" in a.reason.lower() and len(a.reason) > 80 for a in ours)
 +    assert len({(a.id, a.target) for a in ours}) == len(ours)
++
++
++def _image_entries():
++    from scripts.ci.supply_chain import ACCEPTED, IMAGE_PREFIX, load_acceptances
++
++    return [a for a in load_acceptances(ACCEPTED) if a.target.startswith(IMAGE_PREFIX)]
++
++
++def _problems(entry, image: str = "user-service", kind: str = "", package: str = "", **vulnerability: str) -> list[str]:
++    """What the gate says to a report of Trivy with the finding of this entry, as changed by the arguments."""
++    from scripts.ci import supply_chain as sc
++
++    own_kind, own_package = entry.packages[0].split(":", 1)
++    found = {"VulnerabilityID": entry.id, "PkgName": package or own_package, "Severity": entry.severity,
++             "Status": "affected", **vulnerability}
++    report = {"SchemaVersion": 2, "Results": [
++        {"Class": "os-pkgs", "Type": kind or own_kind, "Vulnerabilities": [{k: v for k, v in found.items() if v}]}]}
++    return sc.gate(sc.parse_trivy(json.dumps(report), f"solace/{image}"), [entry], entry.expires - timedelta(days=1))
++
++
++def test_an_acceptance_covers_only_the_finding_that_was_judged() -> None:
++    entries = _image_entries()
++    assert entries
++    for entry in entries:
++        assert _problems(entry) == [], entry.id
++        for change in ({"FixedVersion": "9.9-1"}, {"FixedVersion": "9.9-1", "Status": "fixed"}, {"Status": "fixed"},
++                       {"Status": ""}, {"Status": "end_of_life"}, {"Severity": "CRITICAL"}, {"package": "openssl"},
++                       {"kind": "alpine", "image": "pg-backup"}, {"kind": "python-pkg"}):
++            assert len(_problems(entry, **change)) == 1, (entry.id, change)
++
++
++def test_the_gate_names_the_package_and_the_version_with_the_fix() -> None:
++    line, = _problems(_image_entries()[0], "pg-backup", "alpine", "krb5-libs", FixedVersion="1.22.5-r0", Status="fixed")
++    assert "solace/pg-backup" in line and "alpine:krb5-libs" in line and "1.22.5-r0" in line
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_reason_for_libacl_names_every_program_that_links_it() -> None:
++    script = 'for f in /usr/bin/* /usr/sbin/*; do ldd "$f" 2>/dev/null | grep -q libacl && basename "$f"; done; true'
++    base = dockerfiles.parse(ROOT / SLIM[0]).from_images[-1]
++    done = subprocess.run(["docker", "run", "--rm", "--network", "none", base, "sh", "-c", script],  # noqa: S603, S607
++                          capture_output=True, text=True, timeout=600, check=True)
++    programs = done.stdout.split()
++    reason, = (a.reason for a in _image_entries() if a.id == "CVE-2026-54369")
++    assert "useradd" in programs and [p for p in programs if not re.search(rf"\b{p}\b", reason)] == []
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
 index 79a8737..135e5bf 100644
 --- a/tests/deploy/test_mvp_037_backup_restore.py
