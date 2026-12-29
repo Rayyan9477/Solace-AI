@@ -192,7 +192,7 @@ index 82fce96..19072a3 100644
          }
      }
 diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
-index 8656863..b53c871 100644
+index 8656863..5d830c7 100644
 --- a/deploy/env/env-contract.yaml
 +++ b/deploy/env/env-contract.yaml
 @@ -672,8 +672,8 @@ variables:
@@ -206,7 +206,13 @@ index 8656863..b53c871 100644
    - {name: DOMAIN, source: DOMAIN, services: [compose], required_in_strict: true, dev_default: "", group: edge, notes: "primary domain; strict Caddy serves api.<DOMAIN> and auth.<DOMAIN> with automatic HTTPS. Blank in dev: localhost"}
    - name: DOMAIN
      source: DOMAIN
-@@ -709,7 +709,7 @@ variables:
+@@ -704,12 +704,13 @@ variables:
+     notes: "bcrypt hash for the ops dashboards (caddy hash-password). In a dev env file put it in single quotes ('$2a$14$...'), because unquoted every $ starts an interpolation and the hash arrives mangled (MVP-117); the strict file holds the bare hash. The dev default is the hash of a discarded random password."
+   - {name: CADDY_API_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://api.localhost:8088", group: edge, notes: "the orchestrator site address. Strict: always api.<DOMAIN> (a plain host, so automatic HTTPS applies; the env file cannot change it). Dev: CADDY_API_SITE, default http://api.localhost:8088"}
+   - {name: CADDY_AUTH_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://auth.localhost:8088", group: edge, notes: "the user-service site address. Strict: always auth.<DOMAIN>. Dev: CADDY_AUTH_SITE, default http://auth.localhost:8088"}
++  - {name: GOMEMLIMIT, services: [caddy], profiles: [strict], strict_default: 800MiB, group: edge, notes: "read by the Go runtime: Caddy frees memory sooner near this. Keep it below 85% of the memory limit of the container (WS-13.F11)"}
+   - {name: CADDY_API_SITE, source: CADDY_API_SITE, services: [compose], profiles: [dev], dev_default: "http://api.localhost:8088", group: edge, notes: "dev and test only: Caddy's orchestrator site address (an explicit http:// address); strict ignores it and uses api.<DOMAIN>"}
+   - {name: CADDY_AUTH_SITE, source: CADDY_AUTH_SITE, services: [compose], profiles: [dev], dev_default: "http://auth.localhost:8088", group: edge, notes: "dev and test only: Caddy's user-service site address; strict ignores it and uses auth.<DOMAIN>"}
    - {name: CORS_ALLOWED_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [compose], format: csv, required_in_strict: true, dev_default: "", group: edge, notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null'). Blank in dev: http://localhost:3000"}
    - name: CORS_ALLOWED_ORIGINS
      source: CORS_ALLOWED_ORIGINS
@@ -215,7 +221,7 @@ index 8656863..b53c871 100644
      format: csv
      required_in_strict: true
      dev_default: http://localhost:3000
-@@ -717,7 +717,7 @@ variables:
+@@ -717,7 +718,7 @@ variables:
      group: edge
      notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null')."
    - {name: ORCHESTRATOR_CORS_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [orchestrator-service], format: csv, required_in_strict: true, dev_default: http://localhost:3000, group: legacy, notes: equals CORS_ALLOWED_ORIGINS}

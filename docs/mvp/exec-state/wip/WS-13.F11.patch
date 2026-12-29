@@ -192,7 +192,7 @@ index 82fce96..19072a3 100644
          }
      }
 diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
-index 8656863..b53c871 100644
+index 8656863..5d830c7 100644
 --- a/deploy/env/env-contract.yaml
 +++ b/deploy/env/env-contract.yaml
 @@ -672,8 +672,8 @@ variables:
@@ -206,7 +206,13 @@ index 8656863..b53c871 100644
    - {name: DOMAIN, source: DOMAIN, services: [compose], required_in_strict: true, dev_default: "", group: edge, notes: "primary domain; strict Caddy serves api.<DOMAIN> and auth.<DOMAIN> with automatic HTTPS. Blank in dev: localhost"}
    - name: DOMAIN
      source: DOMAIN
-@@ -709,7 +709,7 @@ variables:
+@@ -704,12 +704,13 @@ variables:
+     notes: "bcrypt hash for the ops dashboards (caddy hash-password). In a dev env file put it in single quotes ('$2a$14$...'), because unquoted every $ starts an interpolation and the hash arrives mangled (MVP-117); the strict file holds the bare hash. The dev default is the hash of a discarded random password."
+   - {name: CADDY_API_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://api.localhost:8088", group: edge, notes: "the orchestrator site address. Strict: always api.<DOMAIN> (a plain host, so automatic HTTPS applies; the env file cannot change it). Dev: CADDY_API_SITE, default http://api.localhost:8088"}
+   - {name: CADDY_AUTH_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://auth.localhost:8088", group: edge, notes: "the user-service site address. Strict: always auth.<DOMAIN>. Dev: CADDY_AUTH_SITE, default http://auth.localhost:8088"}
++  - {name: GOMEMLIMIT, services: [caddy], profiles: [strict], strict_default: 800MiB, group: edge, notes: "read by the Go runtime: Caddy frees memory sooner near this. Keep it below 85% of the memory limit of the container (WS-13.F11)"}
+   - {name: CADDY_API_SITE, source: CADDY_API_SITE, services: [compose], profiles: [dev], dev_default: "http://api.localhost:8088", group: edge, notes: "dev and test only: Caddy's orchestrator site address (an explicit http:// address); strict ignores it and uses api.<DOMAIN>"}
+   - {name: CADDY_AUTH_SITE, source: CADDY_AUTH_SITE, services: [compose], profiles: [dev], dev_default: "http://auth.localhost:8088", group: edge, notes: "dev and test only: Caddy's user-service site address; strict ignores it and uses auth.<DOMAIN>"}
    - {name: CORS_ALLOWED_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [compose], format: csv, required_in_strict: true, dev_default: "", group: edge, notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null'). Blank in dev: http://localhost:3000"}
    - name: CORS_ALLOWED_ORIGINS
      source: CORS_ALLOWED_ORIGINS
@@ -215,7 +221,7 @@ index 8656863..b53c871 100644
      format: csv
      required_in_strict: true
      dev_default: http://localhost:3000
-@@ -717,7 +717,7 @@ variables:
+@@ -717,7 +718,7 @@ variables:
      group: edge
      notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null')."
    - {name: ORCHESTRATOR_CORS_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [orchestrator-service], format: csv, required_in_strict: true, dev_default: http://localhost:3000, group: legacy, notes: equals CORS_ALLOWED_ORIGINS}
@@ -385,10 +391,10 @@ index 4cf8460..ab4f09b 100644
  | 503 | `HTTP_503` | The service is starting or stopping | Try again |
 diff --git a/docs/mvp/exec-state/reports/WS-13.F11-report.md b/docs/mvp/exec-state/reports/WS-13.F11-report.md
 new file mode 100644
-index 0000000..7f847a4
+index 0000000..55612fa
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-13.F11-report.md
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,298 @@
 +# WS-13.F11: the public edge of notification-service
 +
 +Base tree `bb6db7260b796bdec8f23dee7af2f86fc0ff9af4`.
@@ -606,6 +612,87 @@ index 0000000..7f847a4
 +
 +Files of this round: `Caddyfile`, `rate_limit.py`, `runtime/http.py`, `API-HANDOFF.md`, `KNOWN-LIMITATIONS.md`, `crisis-escalation.md`,
 +`test_ws13_f11_crisis_alert_limits.py`, `test_ws13_f11_browser_through_the_edge.py`, `test_ws13_f11_links_leave_connections_pg.py`.
++
++## Fix round 3
++
++All four findings are closed in the code, but **two tests of `tests/deploy` stay red until the hand-offs below are applied**: their files are not in the list of this task. The reviewed tree is `96044dce`; RED ran on a copy of it with the new tests.
++
++- **R2-CRITICAL-1, the edge is killed.** A refusal is held for 2 to 6 s (before: up to 22 s), and at most 3000 at once (before: 5120). The strict limit of Caddy is 1 GB (before: 256 MB), with `GOMEMLIMIT` 800 MiB.
++  - Not 1000 at once with 256 MB: 1000 held and the rest answered at once made a flood of 2000 connections hold a detection up for about 9 s.
++  - Without `GOMEMLIMIT`, Caddy was killed at 1 GB and once at 1.5 GB (500 connections that hang up).
++  - New test: Caddy with the CPU and memory of `docker-compose.prod.yml`, 40 s of requests that leave after 0.1 s. RED: killed over HTTP/1.1 and over HTTP/2. GREEN: neither. All cases of that file now run with these limits.
++- **R2-SPEC-1, bodies of unknown length.** The route of the edge lets 128 KB through, which is what the service reads and drops while it holds a refusal.
++  - **Not the 30000 bytes of the finding.** With those, the case `33-kb-of-unknown-length` failed: the edge answers such a flood at once, and the detection ended in a `TimeoutError`. My hand-off of round 2 was wrong there; I had not run the floods with it.
++  - Without a CPU limit for Caddy, three runs each: RED 302, 365 and 289 MB more; GREEN 18, 29 and 28 MB. With the strict limits: 19 to 57 MB in nine runs.
++- **R0-CRITICAL-3, memory of refusals that are held.** The declared length was already checked before the wait (round 2), and the edge answers 413 from 30000 bytes. 3000 bodies of 990 KB of an address over its limit: 0 MB more in every run. The number that is held is now bounded by count too.
++  - No bound for each address: above a bound the answer goes out at once, which is what slows the pager. The bound in all is the one that protects the memory.
++- **Found on the way**
++  - The two log lines of a refusal took 0.8 of its 0.9 ms. The refusals of the crisis-alert routes now write one line a second, with their number (`refusals`); the metrics still count each one.
++  - The edge kept the headers it does not pass on, twice, while a request waited. It now drops them first.
++
++### Numbers
++
++Peak memory of Caddy at 0.5 CPU, clients that leave after 0.1 s, 25 to 40 s (load 5 to 20):
++
++| Flood | Reviewed tree, 256 MB | Now, 1 GB |
++|---|---|---|
++| 30 connections | killed | 142 MB |
++| 60 connections | killed | 435 MB |
++| 200 connections | killed | 732 to 808 MB |
++| 500 connections | not run (the base tree is killed) | 812 MB |
++| One HTTP/2 connection, 250 streams | killed | 659 MB |
++| Four of them | killed | 756 MB |
++| 30 connections, 1800 small headers each | not run (the base tree is killed) | 555 MB |
++| 60 connections, 1800 small headers each | not run | **killed** |
++
++The pager floods (2000 connections, 3000 for the preflights): a detection takes 4 to 13 ms in the median and at most 0.7 s with the strict limits, and at most 1 s without a CPU limit for Caddy.
++
++### Left open, in KNOWN-LIMITATIONS 2.7
++
++- Several hundred requests a second with a thousand headers or more each still kill Caddy. This is older than the task and not only on this route: the base tree dies at 30 connections, and the chat route of this tree at 120.
++- More than about 3000 open requests of one address (before: 4500), or some hundred Mbit/s of bodies over 128 KB of unknown length: a detection takes seconds or fails.
++- The flood that "stopped without an end" in round 2 is explained: after a detection timed out, the pool of the test waited for its connection while it closed. It is the test, not the service.
++
++### Hand-offs (both lines ran on a copy: 165 passed with real infrastructure)
++
++- `tests/deploy/test_mvp_115_caddy_limits.py`, `test_adapted_limits_cover_every_app_site_and_proxy`: `== [MAX_BODY], host` becomes `== {"api.example.test": [MAX_BODY, 128 * 1024], "auth.example.test": [MAX_BODY]}[host], host`.
++- `tests/deploy/test_mvp_250_caddy_edge.py`, `test_caddy_runs_in_both_profiles_with_minimal_env`: add `"GOMEMLIMIT"` to the set of names.
++
++### Proposed rulings of this round
++
++1. The edge may use 1 GB - it has to carry what the limiter holds back - cost if wrong: 768 MB more on the host in a flood; without one it uses about 20 MB.
++2. 128 KB and not 30000 bytes for bodies of unknown length - a lower limit makes the edge answer a flood at once - cost if wrong: up to 57 MB more in the service.
++3. One log line a second for refused crisis-alert requests - the lines took the time of the pager - cost if wrong: the log shows how many were refused, but not each one.
++
++### Changed cases of this lane
++
++- `test_the_more_are_held_the_longer_...`: from 1 to 6 s by the share of the places in use; `HELD_ANSWERS_PER_SECOND` is gone.
++- The fixture `edge` runs Caddy with the strict limits, and logs as the runtime does.
++
++### Regression
++
++2026-12-29, one process at a time (load 5 to 20). After the full run of tests/deploy only the row of `GOMEMLIMIT` in the env contract changed; the part that reads it ran again.
++
++| Suite | Result |
++|---|---|
++| services/notification-service/tests | 1754 passed |
++| services/user-service/tests -k "cors or body or limit or bootstrap" | 132 passed |
++| tests/bootstrap | 818 passed, 185 skipped |
++| tests/security, tests/solace_infrastructure, tests/solace_security | 105, 1054, 5630 passed |
++| tests/deploy | 1192 passed, 117 skipped, 2 failed: the missing row of the env contract (added, now green) and `test_mvp_250` (hand-off) |
++| tests/deploy -k "env or registry or secret or render or contract", final code | 478 passed, 35 skipped, 1 failed (`test_mvp_250`, hand-off) |
++| services/orchestrator_service/tests -k "rate or limit or cors or body or client_contract or bootstrap" | 471 passed |
++| tests/build/test_mvp_038_ci_workflow.py | 8 passed |
++| Real infrastructure: notification-alert-delivery, final code | 164 passed |
++| Real infrastructure: test_mvp_042, 115, 225 and 250 of tests/deploy | 163 passed, 2 failed (the two hand-offs); 165 passed on the copy with them |
++
++### Not verified in this round
++
++- The whole strict stack under a flood: the app ran on this host with its stores in memory (the detections on a real Postgres), without its own memory limit.
++- uvloop, which the image uses: the tests run on the loop of asyncio.
++
++Files of this round: `Caddyfile`, `docker-compose.prod.yml`, `env-contract.yaml`, `rate_limit.py`, `runtime/http.py`, `API-HANDOFF.md`, `KNOWN-LIMITATIONS.md`,
++`test_ws13_f11_crisis_alert_limits.py`, `test_ws13_f11_browser_through_the_edge.py`, `test_mvp_042_notification_env.py`.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
 index 0b87f1a..492c3cf 100644
 --- a/docs/runbooks/crisis-escalation.md

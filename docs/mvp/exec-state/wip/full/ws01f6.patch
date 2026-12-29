@@ -4946,7 +4946,7 @@ index c279ea3..dc4450b 100644
  **Escalate** to the on-call clinical lead, and to the platform owner if more lines follow.
  
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index c6251a5..fac7b42 100644
+index c6251a5..e749928 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -365,13 +365,14 @@ done.
@@ -4978,20 +4978,24 @@ index c6251a5..fac7b42 100644
  - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
    ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
    else on call.
-@@ -396,7 +398,12 @@ as_admin "$V1/users/on-call-clinicians"
+@@ -396,9 +398,14 @@ as_admin "$V1/users/on-call-clinicians"
    ([onboarding](clinician-onboarding.md#1-create-the-account)). It gets in with the second block below.
  - `state=no_primary_on_call`: nobody would be paged first. Put somebody on call as a primary.
  - `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do
 -  not start Caddy before it is done. `state=not_in_the_list` needs a look, and no command removes an assignment either.
+-
+-For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
 +  not start Caddy before it is done. `state=not_in_the_list` needs a look: the assignment was ended after the restored time, or somebody
 +  made it since. Ask the clinical lead, and end it only when they say so:
 +  `as_admin -X DELETE "$V1/admin/assignments?clinician_id=<CLINICIAN_ID>&user_id=<USER_ID>"`
 +- **Who may register** is of the restored time too: a withdrawn admission works again, and one that was made since is gone. Compare
 +  `scripts.admissions list` with your own file, then withdraw and admit
 +  ([onboarding](clinician-onboarding.md#5-admit-the-people-of-the-pilot)), before Caddy starts.
- 
- For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
++
++For a new ADMIN, after the first four lines of the block above, which define `IP`, `api`, `as_admin` and `V1`. The password is set with the
  token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
+ authenticator app, and the last one has ten recovery codes and the `access_token` for the block with the changes. Keep the codes as
+ [the onboarding](clinician-onboarding.md#4-second-factor) says, and clear the terminal.
 @@ -466,7 +473,33 @@ shred -u /etc/solace/restore-list*.json
  ## The drill, every month
  
@@ -26575,6 +26579,20 @@ index 0000000..6ae4678
 +        assert KEY not in done.stdout + done.stderr
 +    finally:
 +        beat.close()
+diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
+index 79a8737..135e5bf 100644
+--- a/tests/deploy/test_mvp_037_backup_restore.py
++++ b/tests/deploy/test_mvp_037_backup_restore.py
+@@ -95,7 +95,8 @@ def test_the_image_is_the_base_services_postgres(render):
+     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
+     args = dict(re.findall(r"^ARG (\w+)=(\S+)$", dockerfile, re.M))   # the base is a build argument with a default
+     bases = [Template(ref).substitute(args) for ref in re.findall(r"^FROM (\S+)", dockerfile, re.M)]
+-    assert bases == [render("strict").services["postgres"]["image"]]
++    gosu, *rest = bases   # WS-01.F6: the first stage only builds gosu
++    assert gosu.startswith("golang:") and rest == [render("strict").services["postgres"]["image"]]
+     r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"])
+     assert {r.services[n]["image"] for n in ("pg-backup", "pg-restore", "backup")} == {"solace/pg-backup:dev"}
+ 
 diff --git a/tests/deploy/test_mvp_043_cfn_template.py b/tests/deploy/test_mvp_043_cfn_template.py
 index 5c6f952..774ae45 100644
 --- a/tests/deploy/test_mvp_043_cfn_template.py
@@ -26614,6 +26632,40 @@ index ea5b13c..0c11594 100644
      assert "--require-hashes" in text
  
  
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index dbbe176..8a44d2e 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -806,10 +806,13 @@ def _against_a_server(tmp_path, *blocks):
+     Thread(target=server.serve_forever, daemon=True).start()
+     try:
+         script = "".join(blocks).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
+-            "http://127.0.0.1:8001", f"http://127.0.0.1:{server.server_port}")
++            "http://$IP:8001", f"http://$IP:{server.server_port}")
+         script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{TYPED[m[1]]}'", script)
+         log = tmp_path / "argv"
+-        res = _as_operator(tmp_path, script, f'echo "$*" >> {log}\nshift 4\n"$@"')
++        # the container of user-service has the address of the server; what curl gets is written down as well (WS-01.F6)
++        script = f'curl() {{ echo "curl $*" >> {log}; command curl "$@"; }}\n' + script
++        res = _as_operator(tmp_path, script, f'''echo "$*" >> {log}
++case "$*" in "compose ps -q user-service") echo c0;; "inspect -f "*" c0") echo 127.0.0.1; echo 192.0.2.7;; *) return 1;; esac''')
+     finally:
+         server.shutdown()
+         server.server_close()
+diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
+index d7e28fc..3993498 100644
+--- a/tests/deploy/test_mvp_355_image_pins.py
++++ b/tests/deploy/test_mvp_355_image_pins.py
+@@ -56,7 +56,8 @@ def test_postgres_is_the_platform_image():
+     assert _services("docker-compose.prod.yml").get("postgres", {}).get("image", POSTGRES_IMAGE) == POSTGRES_IMAGE
+     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
+     assert re.findall(r"^ARG POSTGRES_IMAGE=(\S+)$", dockerfile, re.M) == [POSTGRES_IMAGE]
+-    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == ["${POSTGRES_IMAGE}"]
++    gosu, *rest = re.findall(r"^FROM (\S+)", dockerfile, re.M)   # WS-01.F6: the first stage only builds gosu
++    assert rest == ["${POSTGRES_IMAGE}"] and re.fullmatch(r"golang:\S+@sha256:[0-9a-f]{64}", gosu)
+ 
+ 
+ @pytest.mark.integration
 diff --git a/tests/deploy/test_ws06_f10_events_runbooks.py b/tests/deploy/test_ws06_f10_events_runbooks.py
 new file mode 100644
 index 0000000..aa73632

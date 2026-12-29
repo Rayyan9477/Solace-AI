@@ -6,14 +6,13 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-28 21:05 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
+*Edit this section by hand when the phase changes. Last updated 2026-12-29 12:36 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
 
-- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc` (landed `05d9c47`). HEAD is `26228fc` (paused on the owner's word). `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
-- **Final round:** the bug hunt over W1 to W5 is closed: 64 findings, 57 confirmed (20 important, 37 minor), 7 refuted. Completeness audit: 398 tasks, 97 real gaps, 8 important.
-- **Joined in `w4fix`, not landed:** WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7 (merge tests green).
-- **Running:** WS-12.F6, WS-13.F11, WS-17.F3, WS-11.F6, WS-06.F10, WS-04.F6.
-- **Not started:** WS-09.F7, WS-03.F10, WS-15.F7, WS-01.F6, WS-12.F7, WS-09.F6, WS-03.F11, WS-11.F7, WS-13.F12.
-- **Owner pauses:** 2026-12-28 01:06 to 18:17 UTC and 19:30 to 21:03 UTC; the machine restarted both times; nothing was lost.
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc` (landed `05d9c47`). HEAD is `042933a`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
+- **Final round:** 11 of 21 fix lanes are joined in `w4fix` with green merge tests, not landed (WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6, WS-09.F7, WS-06.F10, WS-09.F6).
+- **Running:** WS-12.F6, WS-13.F11, WS-04.F6, WS-15.F7, WS-11.F7, WS-01.F6.
+- **Not started:** WS-03.F10, WS-13.F12, WS-03.F11, WS-12.F7.
+- **Weekly usage limit:** the lanes stopped from about 01:00 to 02:00 UTC on 2026-12-29 and resumed at 10:27 UTC; nothing was lost.
 - **Owner only:** WS-05.19 (AWS); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
 
 ## Progress

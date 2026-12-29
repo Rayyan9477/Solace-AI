@@ -786,7 +786,7 @@ index 2ff79e6..6f884c9 100644
      {
        "action": "CONVERT",
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index b85a0ed..fac7b42 100644
+index b85a0ed..e749928 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -365,13 +365,14 @@ done.
@@ -808,6 +808,15 @@ index b85a0ed..fac7b42 100644
  read -rsp '{"email": "...", "password": "..."}: ' LOGIN; echo
  printf '%s' "$LOGIN" | api -d @- "$V1/auth/login"
  read -rsp '{"mfa_token": "...", "code": "<code of the app>"}: ' FACTOR; echo
+@@ -404,7 +405,7 @@ as_admin "$V1/users/on-call-clinicians"
+   `scripts.admissions list` with your own file, then withdraw and admit
+   ([onboarding](clinician-onboarding.md#5-admit-the-people-of-the-pilot)), before Caddy starts.
+ 
+-For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
++For a new ADMIN, after the first four lines of the block above, which define `IP`, `api`, `as_admin` and `V1`. The password is set with the
+ token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
+ authenticator app, and the last one has ten recovery codes and the `access_token` for the block with the changes. Keep the codes as
+ [the onboarding](clinician-onboarding.md#4-second-factor) says, and clear the terminal.
 diff --git a/infrastructure/test/stub-oidc/Dockerfile b/infrastructure/test/stub-oidc/Dockerfile
 index 8b620d2..f08e7e8 100644
 --- a/infrastructure/test/stub-oidc/Dockerfile
@@ -2078,6 +2087,20 @@ index 0000000..c112288
 +    ours = [a for a in load_acceptances(ACCEPTED) if a.target.startswith(IMAGE_PREFIX)]
 +    assert ours and all("no fix" in a.reason.lower() and len(a.reason) > 80 for a in ours)
 +    assert len({(a.id, a.target) for a in ours}) == len(ours)
+diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
+index 79a8737..135e5bf 100644
+--- a/tests/deploy/test_mvp_037_backup_restore.py
++++ b/tests/deploy/test_mvp_037_backup_restore.py
+@@ -95,7 +95,8 @@ def test_the_image_is_the_base_services_postgres(render):
+     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
+     args = dict(re.findall(r"^ARG (\w+)=(\S+)$", dockerfile, re.M))   # the base is a build argument with a default
+     bases = [Template(ref).substitute(args) for ref in re.findall(r"^FROM (\S+)", dockerfile, re.M)]
+-    assert bases == [render("strict").services["postgres"]["image"]]
++    gosu, *rest = bases   # WS-01.F6: the first stage only builds gosu
++    assert gosu.startswith("golang:") and rest == [render("strict").services["postgres"]["image"]]
+     r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"])
+     assert {r.services[n]["image"] for n in ("pg-backup", "pg-restore", "backup")} == {"solace/pg-backup:dev"}
+ 
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
 index ea5b13c..0c11594 100644
 --- a/tests/deploy/test_mvp_348_secrets_store.py
@@ -2095,3 +2118,37 @@ index ea5b13c..0c11594 100644
      assert "--require-hashes" in text
  
  
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index dbbe176..8a44d2e 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -806,10 +806,13 @@ def _against_a_server(tmp_path, *blocks):
+     Thread(target=server.serve_forever, daemon=True).start()
+     try:
+         script = "".join(blocks).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
+-            "http://127.0.0.1:8001", f"http://127.0.0.1:{server.server_port}")
++            "http://$IP:8001", f"http://$IP:{server.server_port}")
+         script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{TYPED[m[1]]}'", script)
+         log = tmp_path / "argv"
+-        res = _as_operator(tmp_path, script, f'echo "$*" >> {log}\nshift 4\n"$@"')
++        # the container of user-service has the address of the server; what curl gets is written down as well (WS-01.F6)
++        script = f'curl() {{ echo "curl $*" >> {log}; command curl "$@"; }}\n' + script
++        res = _as_operator(tmp_path, script, f'''echo "$*" >> {log}
++case "$*" in "compose ps -q user-service") echo c0;; "inspect -f "*" c0") echo 127.0.0.1; echo 192.0.2.7;; *) return 1;; esac''')
+     finally:
+         server.shutdown()
+         server.server_close()
+diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
+index d7e28fc..3993498 100644
+--- a/tests/deploy/test_mvp_355_image_pins.py
++++ b/tests/deploy/test_mvp_355_image_pins.py
+@@ -56,7 +56,8 @@ def test_postgres_is_the_platform_image():
+     assert _services("docker-compose.prod.yml").get("postgres", {}).get("image", POSTGRES_IMAGE) == POSTGRES_IMAGE
+     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
+     assert re.findall(r"^ARG POSTGRES_IMAGE=(\S+)$", dockerfile, re.M) == [POSTGRES_IMAGE]
+-    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == ["${POSTGRES_IMAGE}"]
++    gosu, *rest = re.findall(r"^FROM (\S+)", dockerfile, re.M)   # WS-01.F6: the first stage only builds gosu
++    assert rest == ["${POSTGRES_IMAGE}"] and re.fullmatch(r"golang:\S+@sha256:[0-9a-f]{64}", gosu)
+ 
+ 
+ @pytest.mark.integration

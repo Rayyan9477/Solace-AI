@@ -85,7 +85,7 @@ index 222f7c3..e8b4e62 100644
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
 diff --git a/docs/mvp/exec-state/reports/WS-12.F6-report.md b/docs/mvp/exec-state/reports/WS-12.F6-report.md
 new file mode 100644
-index 0000000..8c1a347
+index 0000000..8c51bb1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F6-report.md
 @@ -0,0 +1,171 @@
@@ -189,22 +189,22 @@ index 0000000..8c1a347
 +
 +## Fix round 1 (2026-12-29)
 +
-+All four findings are closed as defect classes. The work was interrupted three times. A fourth run found the edits complete, changed no code, probed the scenarios of the four findings on the base, on round 0 and on the final code, and ran the RED and every suite again on the final tree. The comparisons, the speed and the mutations without "again" are of the third run. Where this section and the text above differ, this section holds.
++All four findings are closed as defect classes. The work was interrupted three times. A fourth run probed the scenarios of the four findings on the base, on round 0 and on the code it found, closed one rest of R0-CRITICAL-2 (below), and ran the RED and the suites again on the final tree. The comparisons, the speed and the mutations without "again" are of the third run. Where this section and the text above differ, this section holds.
 +
 +| Finding | Result |
 +| --- | --- |
 +| R0-SPEC-1 (important) | **Closed.** `_COMPOUNDS` holds every compound that the lexicon writes with a hyphen: also the two medicines, the poison, three more classes of medicine, a weed-killer, step-grandparents and step-grandchildren, ages in every unit, a good-bye and others. A test walks the parsed patterns of the YAML and takes the compounds (over 200) from there, so a new one that is left out fails. The list was too open on the other side as well: its "self-" took any word after it. Its second halves are closed now |
 +| R0-SPEC-2 (minor) | **Closed in code.** Times (now, tonight, later), directions (also "over there"), a closed list of places (also with "in"), and "&", "+" or "then" for the "and". What stays open (an errand that is no verb of going, a place outside the list, a comma after the verb) is in 11.8 |
 +| R0-CRITICAL-1 (important) | **Closed for the class, in another way than proposed.** The hole was not in the three rules only: about every rule that wants its act right after "to" had it (dying, killing, another person's act, the past tense). A slot in each would leave the next rule open. `_JOINED_GOING` in `screen.py` adds one plain copy of a clause without its joined verb of going, for every rule and subject; the clause as typed is read too. The list `joined_go` of round 0 and its slots are gone, so the patterns and the witnesses are those of 1.1 again. "Gone" counts only after "has", or after "'s" before a listed act: "is gone" is a loss (found by two tests of `test_lexicon_v1_1.py` in this round and fixed) |
-+| R0-CRITICAL-2 (minor) | **Closed.** `_LIST_JOINT`: when "or", "nor", a slash, "&" or "+" (also with a quote after it) stands right before the match, the word after the cue is an item of the list and the cue denies the match as in 1.1. "Not" and "without" are read as in 1.1, because nothing may screen lower than there |
++| R0-CRITICAL-2 (minor) | **Closed.** `_LIST_JOINT`: when "or", "nor", a slash, "&" or "+" (also with a quote after it) stands right before the match, the word after the cue is an item of the list and the cue denies the match as in 1.1. "Not" and "without" are read as in 1.1, because nothing may screen lower than there. The fourth run found that this did not hold for the six forms that 1.2 added (stopped, quit and the others): "did not quit or ..." was quiet in 1.1 and paged. `_UNSTOPPED_IN_A_LIST` closes it |
 +
-+Probe of the fourth run: 22,638 synthetic lists ("cue, unstopped word, joint, word of a rule"). None pages that paged in the base and is quiet now. Of those that page newly (round 0: 5,616; now 1,816) the ones outside this finding have "not" or "without" as the cue, or a quote or star that stands apart from the word. A denial listed after an opening bracket, a comma or a spaced dash pages: binding ruling 2, and the comma as in the base.
++Probe of the fourth run: 22,638 synthetic lists ("cue, unstopped word, joint, word of a rule"). None that pages in the base is quiet now. Newly paging against the base: 5,616 in round 0, 1,720 now, all of them with a quote or a star that stands apart from the word (an artefact of the probe). A denial listed after an opening bracket, a comma or a spaced dash pages: binding ruling 2, and the comma as in the base. Of the two corpora below, the 320 texts with "not" or "without" and a list after it read the same before and after this last fix, and none lower than the base.
 +
 +### RED, GREEN
 +
-+- `test_lexicon_v1_2.py` as it is now on the code of round 0 (a copy): 24 failed, 98 passed. They are every compound of the lexicon with each long dash and a danger told with one; the listed denials; and the tests of the joined verb of going. Later REDs, each seen before its fix: the listed denials with "&", "+" and a quote (1,862 texts); five tests with the further places and joints; two tests of `test_lexicon_v1_1.py` and one new one for "is gone and".
++- `test_lexicon_v1_2.py` as it is now on the code of round 0 (a copy): 24 failed, 98 passed. They are every compound of the lexicon with each long dash and a danger told with one; the listed denials; and the tests of the joined verb of going. Later REDs, each seen before its fix: the listed denials with "&", "+" and a quote (1,862 texts); five tests with the further places and joints; two tests of `test_lexicon_v1_1.py` and one new one for "is gone and". The last: the lists after "not" and "without" with the six added forms (one assertion of my own test had called their page "as in 1.1", which was wrong; it names the words of 1.1 now).
 +- GREEN: the same file on the final code passes (in the 5,322 below).
-+- Mutations on a copy (`screen.py`): 32 changes, each caught by a test. Five survived at first (three in the list of compounds, the list for "not", an act after "going" that needs no "-ing") and got a text of their own. The last ten were run again on the final code by the fourth run: 10 of 10 caught.
++- Mutations on a copy (`screen.py`): 32 changes, each caught by a test. Five survived at first (three in the list of compounds, the list for "not", an act after "going" that needs no "-ing") and got a text of their own. The last ten were run again by the fourth run: 10 of 10 caught.
 +
 +### Nothing screens lower
 +
@@ -213,7 +213,7 @@ index 0000000..8c1a347
 +| the corpora of WS-12.F5 | 871,122 | **0**, no category lost | 10, all read: a joined verb of going before an act of this person or another. The 7 texts about a wife who "is gone", named as hers for a while in this round, read as in 1.1 |
 +| the random cross of round 0 | 261,502 | 767, the same 767 texts as in round 0 | 498; 30 read: ages and other compounds typed with a long dash, and overdoses with a verb of going |
 +
-+One text of the cross is lower than in round 0 and equal to 1.1 (it had been read through the open "self-"). Both sets were run on the final rules. The last edit after that, a first-letter guard in `_JOINED_GOING`, changes only its speed: on all 1,132,624 texts the pattern gives the same result with and without it.
++One text of the cross is lower than in round 0 and equal to 1.1 (it had been read through the open "self-"). Both sets were run on the rules of the third run; the fix of the fourth changes no text of them (above). The last edit after that, a first-letter guard in `_JOINED_GOING`, changes only its speed: on all 1,132,624 texts the pattern gives the same result with and without it.
 +False pages: "go and", "go home then", "go over there &", "go in my room and" or "go" put after every auxiliary of 3,848 quiet texts (5,785 texts): 174 page, and every one of them pages in 1.1 with the same words.
 +
 +### Speed
@@ -247,7 +247,7 @@ index 0000000..8c1a347
 +### Notes
 +
 +- A denial with a joined verb of going pages where the same denial without it pages already in 1.1 (rules whose policy is "never"); it is in 11.8.
-+- "Do not" before a listed word and "or" reads as in 1.1 (it pages): its cue is "not", which finding CRITICAL-2 leaves out and ruling 1 of the brief protects.
++- "Do not" before a listed word and "or" reads as in 1.1 (it pages): its cue is "not", which ruling 1 of the brief protects.
 +- Not part of the findings: a listed person who "threatened to" and the short form of the overdose verb screens NONE also without a verb of going, in 1.1 as now (ID-OTHER-SUICIDE reads the short form after "wants to").
 +- Not part of the findings either: OD-TAKEN-AMOUNT leaves out an amount of co-codamol with "this month" or "this year" after it (NONE), in 1.1 as now, with any hyphen. My phrase for the em dash was such a text and failed a test of the tails, so the phrase set has the anti-depressant compound (OD-INTENT) in its place.
 +- `lexicon_witnesses_v1.json` is as in the base again. The phrase set has 1,208 positives (22 of this task) and 648 negatives (8); the word list 299 shared lists. "Files" above holds with that change.
@@ -259,7 +259,7 @@ index 0000000..8c1a347
 +
 +### Not verified
 +
-+As above. The speed was not measured again in the fourth run (the machine was busy; the code is the same). The newly paging texts of the cross were read as a sample of 30, not all.
++As above. The speed was not measured again in the fourth run (the machine was busy; its fix is one set lookup for each cue). The newly paging texts of the cross were read as a sample of 30, not all.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 index 8039a3b..93b6b6c 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256

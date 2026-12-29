@@ -2,32 +2,26 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-> **Final round RUNNING (2026-12-29, 10:27 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`); the fixes of the
-> final round are not landed, they are saved as patches.
+> **Final round RUNNING (2026-12-29, 12:36 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`). The fixes of the final round are NOT landed; they are saved as patches. Do not apply the patches in `pending/` or `wip/` that have landed.
 >
-> - **Joined and tested, not landed** (worktree `w4fix`, `wip/full/w4fix.patch`): WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3 (migration 023 after 022), WS-11.F6.
-> - **Running** (stopped by the weekly usage limit from about 01:00 to 02:00 UTC, resumed 10:27 UTC; run ids in `wip/README.md`): WS-12.F6 (fix round 1), WS-13.F11 (fix round 3),
->   WS-06.F10 (fix round 2), WS-04.F6 (fix round 1), WS-09.F7 (fix round 1), WS-15.F7 (implementation). In the same session: `Workflow` with `resumeFromRunId`. In a new one: apply the
->   patch in a worktree on its base and start the lane again with `task-lane-w3.js`; tell the implementer that its edits are there.
-> - **Not started, in this order:** WS-03.F10 (the three AWS parts as one, also the hand-offs of WS-09.F7), WS-13.F12 (page for clinicians, brief written, after WS-13.F11), WS-11.F7
->   (session events, with two hand-offs of WS-11.F6), WS-01.F6 (image scan), WS-03.F11 (full disk), WS-09.F6 (tests), WS-12.F7 (documents, last). Points and rulings:
->   `reviews/final-round/lanes.json`; `mkfinal.py` there makes the briefs.
-> - **At the join:** the time ratio in `test_dense_pronouns_and_person_words_with_a_failing_end_cost...` is noisy under load, measure it again before it counts; `RENEW_LINT_DIGEST` once
->   after WS-12.F6; the images `solace/user-service:dev`, `solace/pg-backup:dev` and `solace/migrate:dev` were overwritten by WS-04.F6 and are rebuilt with the live round.
-> - **Then:** full test round, live run in strict and dev (all of `tests/e2e`: registration now needs an admission in strict), landing in one commit, a rehearsal of the release gate.
+> - **Joined and tested, not landed** (worktree `w4fix`, `wip/full/w4fix.patch`), 11 of 21 fix lanes: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6; and WS-09.F7 (LLM on Bedrock), WS-06.F10 (events: 7 days, last flush, dead-letter command), WS-09.F6 (missing tests). Merge tests green. The controller's time limit cut one test run (tests/deploy): rerun it in full.
+> - **Running** (stopped by the weekly usage limit from about 01:00 to 02:00 UTC on 2026-12-29, then the machine restarted; resumed 10:27 UTC; nothing lost; run ids in `wip/README.md`): WS-12.F6 (fix round 1); WS-13.F11 (fix round 3); WS-04.F6 (fix round 1); WS-15.F7 (fix round 1); WS-11.F7 and WS-01.F6 (implementation).
+> - **Not started:** WS-03.F10 (after WS-04.F6); WS-13.F12 (after WS-13.F11; brief written; a static staff page of notification-service, not an operator command); WS-03.F11 (after WS-04.F6; a full disk); WS-12.F7 (last).
+> - **Controller notes:** `test_ws06_f9_consumer_restarts` no longer depends on luck. user-service masks a one-letter address in its log.
+> - **At the join (controller):** WS-12.F6: run `RENEW_LINT_DIGEST` once, and make the time ratio in `test_dense_pronouns_and_person_words_with_a_failing_end_cost...` measure again before it
+>   counts. WS-04.F6: add the alert KafkaRetentionNotShortened (text in the report of WS-06.F10, section Hand-off). WS-15.F7: `response_generator.with_resources` adds the list unless the reply
+>   names ALL contacts (now any). The images `solace/user-service:dev`, `solace/pg-backup:dev` and `solace/migrate:dev` hold unmerged code: all images are built again for the live round.
+> - **Then:** loss check against `05d9c47`, full test round, live run in strict and dev (all of `tests/e2e`: registration needs an admission in strict; rebuild fake-llm), landing in one commit,
+>   a rehearsal of the release gate (commands in `reports/WS-05.F5-report.md`).
 > - After a restart of the machine: start `dockerd`, run one container, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
 > - 16 cases of `tests/scripts/test_aws_setup.py` are red in `w4fix` on purpose until WS-03.F10.
+> - **Owner only, unchanged:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch. No pull request, no AWS run, no clinical sign-off for now.
 
-## 1. Where things stand (21:05 UTC, 2026-12-28)
+## 1. Where things stand (12:36 UTC, 2026-12-29)
 
-- **The block at the top of this file is the newest state. Read it first.** HEAD is `26228fc` (paused on the owner's word). `main` is `1a720d3`; do not touch it. No pull request, no AWS run, no clinical sign-off for now. [git log; owner]
-- **Bug hunt over W1 to W5 is closed** (`reviews/final-round/bug-hunt.json`): 64 findings; 57 confirmed (20 important, 37 minor); 7 refuted. [ledger 2026-12-27 23:03]
-- **Completeness audit** (`reviews/final-round/completeness-audit.json`): 398 tasks; 97 real gaps; 8 important. [ledger]
-- **Joined in worktree `w4fix`, all merge tests green, NOT landed on the branch:** WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7. [ledger; block above]
-- **Owner pauses:** the work paused 01:06 to 18:17 UTC and 19:30 to 21:03 UTC on 2026-12-28. The machine restarted both times; nothing was lost. [ledger]
-- **Running:** WS-12.F6 (fix round 1); WS-13.F11 and WS-17.F3 (review after fix round 1); WS-11.F6 (fix round 2); WS-06.F10 and WS-04.F6 (implementation). [controller]
-- **Not started, in this order:** WS-09.F7, WS-03.F10, WS-15.F7, WS-01.F6, WS-12.F7, WS-09.F6, WS-03.F11, WS-11.F7, WS-13.F12. [controller]
-- **Owner only, unchanged:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch. [owner]
+- **The block at the top of this file is the newest state. Read it first.** HEAD is `042933a` ("Final round: ten fix lanes joined and tested, six un..."). `main` is `1a720d3`; do not touch it. [git log; controller]
+- **Final round:** 11 of 21 fix lanes are joined in `w4fix` with green merge tests, not landed. Six lanes are running; four are not started. [controller]
+- **Weekly usage limit:** the six lanes stopped from about 01:00 to 02:00 UTC on 2026-12-29; the machine restarted; they resumed at 10:27 UTC; nothing was lost. [ledger 10:26]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
@@ -45,7 +39,7 @@ Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-2
 
 ## 3. What is running now
 
-The lanes are paused or in review as listed above. Each lane's base and patch are in `exec-state/wip/README.md`. The six lanes in the block resume with `resumeFromRunId` (run ids in `wip/README.md`). Joined, not landed: the six in `w4fix` (`wip/full/w4fix.patch`).
+Running (resume with `resumeFromRunId`; run ids in `exec-state/wip/README.md`): WS-12.F6 (fix round 1); WS-13.F11 (fix round 3); WS-04.F6 (fix round 1); WS-15.F7 (fix round 1); WS-11.F7 and WS-01.F6 (implementation). Joined, not landed: the eleven in `w4fix` (`wip/full/w4fix.patch`), listed in the block at the top.
 
 ## 4. Held patches and landed history
 
@@ -55,11 +49,10 @@ The lanes are paused or in review as listed above. Each lane's base and patch ar
 
 ## 5. Next steps (in line with the block at the top)
 
-1. Finish the six running lanes (WS-12.F6, WS-13.F11, WS-17.F3, WS-11.F6, WS-06.F10, WS-04.F6); then join the six `w4fix` lanes.
-2. Raise the limit of `test_promtool_rule_unit_tests_pass` from 180 s to fit a busy machine (about 200 s); same result with the landed rules.
-3. Work the not-started list in this order: WS-09.F7, WS-03.F10, WS-15.F7, WS-01.F6 (image scan), WS-12.F7, WS-09.F6, WS-03.F11, WS-11.F7, WS-13.F12. Write each missing brief from its findings.
-4. Join all; the full test round; a live run; a release-gate rehearsal on local Docker; landing on the session branch (the controller's). No pull request.
-5. Owner only: WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06. After the launch: X-15 and X-04.
+1. Finish the running lanes (WS-12.F6, WS-13.F11, WS-04.F6, WS-15.F7, WS-11.F7, WS-01.F6); then the not-started ones: WS-03.F10, WS-13.F12, WS-03.F11 (after WS-04.F6) and WS-12.F7 (last).
+2. Rerun the `tests/deploy` group in full on `w4fix` (the controller's time limit cut one run).
+3. The join of the remaining lanes; the full test round; a live run; a release-gate rehearsal on local Docker; the landing on the session branch (the controller's). No pull request.
+4. Owner only: WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06. After the launch: X-15 and X-04.
 
 ## 6. Waiting for the owner (other work continues)
 

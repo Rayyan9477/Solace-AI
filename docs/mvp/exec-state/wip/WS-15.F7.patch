@@ -67,10 +67,10 @@ index e36d61f..d4e8e7b 100644
  
  ## 2. Stepped care and treatment response
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 95afb01..9cf4d6a 100644
+index 95afb01..63502b0 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -128,6 +128,16 @@ the level of the plan is.
+@@ -128,6 +128,18 @@ the level of the plan is.
  - A therapy session stays 14 days in the encrypted session store (Redis), so
    that the first message after a pause can still end it. Users are not told
    this yet ([release/PRR.md](release/PRR.md)).
@@ -81,7 +81,9 @@ index 95afb01..9cf4d6a 100644
 +  stored stays until the process stops, without its messages after 14 days; a
 +  calm one that could not be stored stays for up to 14 days. Above 1024 sessions
 +  the service stores such a calm one before it goes. Only what Redis cannot take
-+  at that moment is lost then, up to the whole session. The diagnosis
++  at that moment is lost then, up to the whole session, and a session that Redis
++  itself has lost and that was last stored more than 110 minutes ago: the person
++  may have deleted it. The diagnosis
 +  service does the same after the same time, but there every session that could
 +  not be stored stays as it is until the process stops.
  - Beside the session, the risk of a person stays in the same store, encrypted,
@@ -89,10 +91,10 @@ index 95afb01..9cf4d6a 100644
    the ids of the chats in which it was seen, but nothing of what the person
 diff --git a/docs/mvp/exec-state/reports/WS-15.F7-report.md b/docs/mvp/exec-state/reports/WS-15.F7-report.md
 new file mode 100644
-index 0000000..5f6b057
+index 0000000..af909c4
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.F7-report.md
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,149 @@
 +# WS-15.F7 report: score bands, the window over all chats, old sessions in memory
 +
 +Base tree: `7883628603396618bbac536243407db18b5104a5` (the first "WS-15.F7:base", before any edit; lane base
@@ -164,8 +166,9 @@ index 0000000..5f6b057
 +- A copy whose risk is not stored stays until the process stops, but without its words after 14 days - the risk is what
 +  must not get lost, and the store keeps nobody's words for longer - an end after 14 days records such a session without
 +  its conversation.
-+- A calm copy that the store does not have goes above the limit of 1024 sessions - else a store that is down has no limit
-+  at all - the words of a calm chat are lost while more than 1024 people write during an outage of Redis.
++- A calm copy that the store does not have goes above the limit of 1024 sessions, but it is stored first (fix round 1);
++  without that only when the store cannot take it - else a store that is down has no limit at all - the words of a calm
++  chat are lost while more than 1024 people write during an outage of Redis.
 +- A calm message to an unreadable session is a 404, an end of it stays a 500 - only the message has a caller that starts
 +  another session at a 404 - none known.
 +- What step 1 found counts also when the turn ran out of time, and replaces the list of the client in the answer - as in a
@@ -194,6 +197,53 @@ index 0000000..5f6b057
 +## Checkpoints
 +
 +"WS-15.F7:head" follows this file; its tree id is in `snapshots.log`.
++
++## Fix round 1
++
++Start: `085651fa9d64c8101f8705236227d5f15f11b546` ("WS-15.F7:head"). All six findings are right and closed.
++
++| Finding | Change |
++|---|---|
++| SPEC-1 | The texts of PHQ-9 and GAD-7 in `severity.py` are one entry per band, chosen by `score_band`. Brother: the flag "severe depression" of the outcome tracker had its own 20 and reads the table now. Tests: the text of every score, and a changed table that text, level and flag have to follow. |
++| SPEC-3 | A test for each of the five parts: room after a message; a session that has only a flag, at the limit (store up and down) and after 14 days; a session that ends while the progress is read; an old crisis while the store does not answer; a symptom that is named again in a late turn. |
++| CRITICAL-1 | The class is "this release cannot use the stored value", not one error type. `_dict_to_session` raises only `ValueError` now, which the service already gives up on. It also refuses a list, a number or a flag of another kind: `null` messages or flags parsed before and broke the turn later. The delete no longer needs the flags and windows of such a value (it then counts as HIGH). `UNREADABLE_SESSION` did not need `AttributeError`. Twelve kinds of values, each through message, risk, delete, sweep and start. |
++| CRITICAL-2 | `get_active_sessions` leaves out and logs what it cannot read; an error of Redis is still raised. When a session is given up, `_hand_on_risk_of_person` hands on the level, the flags and the windows of the person's record, also when they are over, through the same `_hand_on_risk` as a normal idle end. It has 2 s at most, and the 404 comes also when it fails. |
++| CRITICAL-3 | Above the limit a calm copy that the store does not have is stored before it goes. It goes without that only when the store cannot take it. A newer turn of another worker is kept, a copy that is used meanwhile stays, one that nobody can confirm any more (110 minutes) is not written again, and one whose stored value cannot be read stays. An entry in `_unanswered_ends` goes with its session. KNOWN-LIMITATIONS 2.5 is corrected. |
++| CRITICAL-4 | `update_outcome_score` works out the level of care first, so a refused score changes nothing. |
++
++**RED** (on the sources of the start): score bands 5 failed of 163; sessions in memory 5 of 46; unreadable session 53 of 89.
++The cases of SPEC-3 pass there, because the code was right. Their RED comes from mutations on a copy: no room after a message
++1 failed; a flag counts as calm 3; the removed session in the progress 1; `expired` without an answer 1; `named_again` lost 1.
++Mutations of the new code: not stored before it goes 4; an unconfirmed copy is written again 1; no merge with a newer turn 1;
++used meanwhile and dropped 1; the unanswered end stays 1; the unreadable copy is dropped 1; no risk handed on 12; one
++unreadable session hides the others 24. The control passed.
++
++**GREEN and regression** (final sources, 2026-12-29):
++
++| Suite | Result |
++|---|---|
++| `services/therapy_service/tests` | 3221 passed |
++| `services/diagnosis_service/tests` | 9072 passed |
++| `tests/realinfra/therapy-service` (`SOLACE_REQUIRE_REALINFRA=1`) | 110 passed, two of them new |
++| `tests/contracts` | 142 passed |
++| `tests/clinical` without `test_screen_text_properties.py` | 5333 passed |
++| `tests/deploy/test_env_contract.py` with `tests/solace_infrastructure` | 1069 passed |
++| `tests/deploy/test_mvp_242_docs_truth.py` | 81 passed |
++
++`ruff`: no new finding in the changed files, none in the new ones.
++
++**Proposed rulings**
++
++- A session that is given up as unreadable hands on the risk of the person, whichever chat it was seen in - nobody can say
++  whether that session had it - a new session can carry a level from another chat, which only withholds advice.
++- A calm copy whose stored value cannot be read stays also above the limit, for 14 days at most - nobody could bring it
++  back, and only a rollback makes such values - a few sessions more than 1024 in memory.
++- Storing a session at the limit is a write like any other: its pause and its 14 days count from there - the store stamps
++  every write - an idle end can come later than 60 minutes after the last turn for such a session.
++
++**Not verified:** as above; `test_screen_text_properties.py` was not run again, as nothing that it reads has changed.
++
++Checkpoint: "WS-15.F7:fix1-head"; its tree id is in `snapshots.log`.
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
 index d0ebf2c..8bc7e75 100644
 --- a/services/diagnosis_service/src/domain/service.py
@@ -825,7 +875,7 @@ index fe37ce6..5e1118d 100644
              if metric.measure_type == MeasureType.THERAPEUTIC_ALLIANCE:
                  if metric.current_score < 30:
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..96ca6ac 100644
+index c648063..e17e8fe 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -131,6 +131,20 @@ MAX_UNANSWERED_ENDS = 1024
@@ -857,7 +907,7 @@ index c648063..96ca6ac 100644
          self._initialized = False
          self._stats = {
              "sessions_started": 0,
-@@ -585,6 +600,125 @@ class TherapyOrchestrator(ServiceBase):
+@@ -585,6 +600,127 @@ class TherapyOrchestrator(ServiceBase):
              return self._reconcile(session, durable)
          return None if self._is_unconfirmed(session) else session
  
@@ -928,7 +978,8 @@ index c648063..96ca6ac 100644
 +        that only this copy may know. Any other copy with a risk stays, however old: it may be the only one. A calm one
 +        goes when the store would have dropped it by now; until then an end can still make its record. After that time a
 +        copy that stays loses its words. ``beyond_limit`` a calm one goes at once, but it is stored first
-+        (:meth:`_store_unused`): what is lost is only what the store cannot take. One whose stored copy is not
++        (:meth:`_store_unused`): what is lost is only what the store cannot take, or has lost for so long that it may have
++        been removed (:meth:`_is_unconfirmed`). One whose stored copy is not
 +        ``readable`` stays, because nobody could bring it back. Without ``answers`` of the store nobody knows any of that,
 +        and only the limit counts."""
 +        from ..infrastructure.redis_session_repository import has_all_of
@@ -955,7 +1006,8 @@ index c648063..96ca6ac 100644
 +        if (stored is not None and has_all_of(stored, session)) or (calm() and expired):
 +            return drop()
 +        if calm() and beyond_limit and readable:
-+            if answers and not self._is_unconfirmed(session):
++            # A stored session was not removed, however old this copy is. Without one nobody could tell.
++            if answers and (stored is not None or not self._is_unconfirmed(session)):
 +                session = session if stored is None else self._reconcile(session, stored)
 +                if not await self._store_unused(session):
 +                    return self._session_manager.last_used(session_id) is None  # removed meanwhile, or in use again
@@ -983,7 +1035,7 @@ index c648063..96ca6ac 100644
      async def _newest_copy(self, session: Any, *, timeout: float) -> Any:
          """The session as another request, on any worker, has left it while this turn waited; ``session`` when nobody
          has a newer one, or the store does not answer within ``timeout`` seconds."""
-@@ -1062,6 +1196,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1062,6 +1198,7 @@ class TherapyOrchestrator(ServiceBase):
              return await self._start_session(user_id, treatment_plan_id, context)
          finally:
              self._forget_refused(user_id)
@@ -991,7 +1043,7 @@ index c648063..96ca6ac 100644
  
      async def _start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
          from ..infrastructure.redis_session_repository import take_risk
-@@ -1231,6 +1366,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1231,6 +1368,7 @@ class TherapyOrchestrator(ServiceBase):
              for sharing in turn.sharing:
                  await asyncio.shield(sharing)
              self._forget_refused(user_id)
@@ -999,7 +1051,7 @@ index c648063..96ca6ac 100644
  
      async def take_risk_report(
          self, user_id: UUID, chat_session_id: UUID, level: RiskLevel, flags: Iterable[str], message_at: datetime,
-@@ -1328,14 +1464,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1328,14 +1466,16 @@ class TherapyOrchestrator(ServiceBase):
              logger.error("session_store_unavailable", session_id=str(session_id), error_type=type(e).__name__)
              session = self._session_manager.get_session(session_id)
              unknown = session is None and session_id not in self._removed_sessions
@@ -1020,7 +1072,7 @@ index c648063..96ca6ac 100644
                  return failure(f"Session {session_id} cannot be read", "SESSION_NOT_FOUND")
              if unknown:
                  # The session may well exist. The crisis reply needs nothing from it.
-@@ -1638,6 +1776,26 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1638,6 +1778,26 @@ class TherapyOrchestrator(ServiceBase):
          if not await self._persist_session(waiting, timeout=left):
              raise RuntimeError("the risk of an idle session could not be handed on")
  
@@ -1047,7 +1099,7 @@ index c648063..96ca6ac 100644
      async def _handed_on_sessions(self, user_id: UUID) -> list[SessionState]:
          """The user's sessions that have a risk and no message: only :meth:`_hand_on_risk` makes one. Most wait for
          their start; the answer of a start can also have been lost, and the next start must still find the risk.
-@@ -2091,12 +2249,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2091,12 +2251,18 @@ class TherapyOrchestrator(ServiceBase):
      def _take_risk_of_person(session: SessionState, person: SessionState) -> None:
          """Bring the risk of ``person`` into their ``session`` while its window runs. When the orchestrator saw it in the
          chat of a session that was already there, it stays until that session ends, however late the next message comes:
@@ -1068,7 +1120,7 @@ index c648063..96ca6ac 100644
          session.risk_seen_here = session.risk_seen_here or seen_here
  
      async def _share_turn_risk(self, user_id: UUID, turn: _Turn) -> None:
-@@ -2768,7 +2932,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2768,7 +2934,7 @@ class TherapyOrchestrator(ServiceBase):
  
          if self._session_manager:
              # Get user's active session history
@@ -1077,7 +1129,7 @@ index c648063..96ca6ac 100644
              completed_sessions += len(user_sessions)
  
              for session in user_sessions:
-@@ -2822,6 +2986,21 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2822,6 +2988,21 @@ class TherapyOrchestrator(ServiceBase):
              "engagement_score": round(avg_engagement, 2),
          }
  
@@ -1327,7 +1379,7 @@ index 16793ff..f5ed130 100644
      def _label_to_severity(self, label: str) -> SeverityLevel:
          """Map threshold label to SeverityLevel."""
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index 0680016..a1cbcd4 100644
+index 0680016..c19c841 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
 @@ -32,7 +32,8 @@ session state to this store on every mutation and reads-through on a cache miss
@@ -1340,26 +1392,72 @@ index 0680016..a1cbcd4 100644
    5. only the newest ``max_messages`` messages are kept, so the blob does not grow with every turn;
    6. every write also sets ``session_version:{id}`` to ``"<version>:<stamp of the write>"``, in the same
       transaction. A worker whose copy has that version AND that stamp has no need of the blob
-@@ -180,8 +181,37 @@ def _risk_chats_of(data: dict[str, Any]) -> dict[UUID, datetime]:
-     return {UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
+@@ -56,6 +57,7 @@ from collections.abc import Iterable, Sequence
+ from dataclasses import replace
+ from datetime import datetime, timezone
+ from hashlib import sha256
++from types import NoneType
+ from typing import Any
+ from uuid import UUID, uuid4
+ 
+@@ -164,6 +166,15 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
+     }
  
  
++def _time_of(text: str) -> datetime:
++    """A stored time. ``ValueError`` without its zone: it cannot be compared with the clock, and nobody can say which one
++    was meant."""
++    moment = datetime.fromisoformat(text)
++    if moment.tzinfo is None:
++        raise ValueError("a stored time has no zone")
++    return moment
++
++
+ def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
+     """The crisis watch and the time of the check-in in a stored value, and whether its risk was seen in that session. One
+     of an older version has neither time, and does not say where: then it was there, which keeps the strict side."""
+@@ -171,35 +182,76 @@ def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
+     for name in CRISIS_WINDOWS:
+         until = data.get(f"{name}_until")
+         fields[f"{name}_turns_left"] = data.get(f"{name}_turns_left", 0)
+-        fields[f"{name}_until"] = datetime.fromisoformat(until) if until else None
++        fields[f"{name}_until"] = _time_of(until) if until else None
+     return fields
+ 
+ 
+ def _risk_chats_of(data: dict[str, Any]) -> dict[UUID, datetime]:
+     """In which chats the risk of a stored value was seen, and when. One of an older version names none."""
+-    return {UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
++    return {UUID(chat): _time_of(at) for chat, at in data.get("risk_chats", {}).items()}
++
++
 +# What the code needs of the fields that are taken over as they are. A field that is missing has its default.
 +_KINDS: tuple[tuple[Any, tuple[str, ...]], ...] = (
-+    (list, ("agenda_items", "topics_covered", "skills_practiced", "insights_gained", "messages", "phase_history")),
 +    (int, ("session_number", "crisis_watch_turns_left", "checkin_turns_left", "version")),
 +    ((int, float), ("engagement_score",)),
++    ((int, NoneType), ("mood_rating",)),
++    ((int, float, NoneType), ("session_rating",)),
 +)
++# The same for the lists: what each entry has to be.
++_ENTRIES: tuple[tuple[type, tuple[str, ...]], ...] = (
++    (str, ("agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags")),
++    (dict, ("messages", "phase_history")),
++)
++
++
++def _list_of(data: dict[str, Any], name: str, kind: type) -> list[Any]:
++    """A list of a stored value; ``TypeError`` when it is none, or has an entry of another ``kind``."""
++    entries = data.get(name, [])
++    if not isinstance(entries, list) or not all(isinstance(entry, kind) for entry in entries):
++        raise TypeError(name)
++    return entries
 +
 +
 +def _flags_of(data: dict[str, Any]) -> list[str]:
 +    """The flags of a stored value; ``TypeError`` when they are no list of codes."""
-+    flags = data.get("safety_flags", [])
-+    if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
-+        raise TypeError("safety_flags")
-+    return flags
-+
-+
++    return _list_of(data, "safety_flags", str)
+ 
+ 
  def _dict_to_session(data: dict[str, Any]) -> SessionState:
 -    """Reconstruct a ``SessionState`` from its serialized form."""
 +    """Reconstruct a ``SessionState`` from its serialized form. ``ValueError``, and nothing else, when this release cannot
@@ -1376,19 +1474,46 @@ index 0680016..a1cbcd4 100644
 +        for name in names:
 +            if name in data and not isinstance(data[name], kind):
 +                raise TypeError(name)
++    lists = {name: _list_of(data, name, kind) for kind, names in _ENTRIES for name in names}
++    # Every turn counts the messages and their length, and how long the session has worked since its user went on.
++    if not all(isinstance(message[part], str) for message in lists["messages"] for part in ("role", "content")):
++        raise TypeError("messages")
++    for step in lists["phase_history"]:
++        if step.get("trigger") == "user_goes_on":
++            _time_of(step["timestamp"])
      return SessionState(
          session_id=UUID(data["session_id"]),
          user_id=UUID(data["user_id"]),
-@@ -199,7 +229,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
-         messages=data.get("messages", []),
-         phase_history=data.get("phase_history", []),
+         treatment_plan_id=UUID(data["treatment_plan_id"]),
+         session_number=data.get("session_number", 1),
+         current_phase=SessionPhase(data["current_phase"]),
+-        started_at=datetime.fromisoformat(data["started_at"]),
++        started_at=_time_of(data["started_at"]),
+         mood_rating=data.get("mood_rating"),
+-        agenda_items=data.get("agenda_items", []),
+-        topics_covered=data.get("topics_covered", []),
+-        skills_practiced=data.get("skills_practiced", []),
+-        insights_gained=data.get("insights_gained", []),
++        **lists,
+         techniques_used=[TechniqueDTO(**t) for t in data.get("techniques_used", [])],
+         homework_assigned=[HomeworkDTO(**h) for h in data.get("homework_assigned", [])],
+-        messages=data.get("messages", []),
+-        phase_history=data.get("phase_history", []),
          current_risk=known_risk(data.get("current_risk")),
 -        safety_flags=data.get("safety_flags", []),
-+        safety_flags=_flags_of(data),
          **_windows_of(data),
          chat_session_id=UUID(data["chat_session_id"]) if data.get("chat_session_id") else None,
          risk_chats=_risk_chats_of(data),
-@@ -255,12 +285,20 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+@@ -207,7 +259,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+         session_rating=data.get("session_rating"),
+         version=data.get("version", 0),
+         updated_at=(
+-            datetime.fromisoformat(data["updated_at"])
++            _time_of(data["updated_at"])
+             if data.get("updated_at")
+             else datetime.now(timezone.utc)
+         ),
+@@ -255,12 +307,20 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
      target.risk_seen_here = target.risk_seen_here or committed.risk_seen_here
  
  
@@ -1411,7 +1536,7 @@ index 0680016..a1cbcd4 100644
      if known.risk_chats:
          chats = {**known.risk_chats, **target.risk_chats}
          for chat, at in known.risk_chats.items():
-@@ -268,6 +306,12 @@ def take_risk(target: SessionState, known: SessionState) -> None:
+@@ -268,6 +328,12 @@ def take_risk(target: SessionState, known: SessionState) -> None:
          target.risk_chats = dict(sorted(chats.items(), key=lambda seen: seen[1])[-MAX_RISK_CHATS:])
  
  
@@ -1424,7 +1549,7 @@ index 0680016..a1cbcd4 100644
  def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
      """Bring a newer watch of ``committed`` into ``target``. Each watch has its own end; None is older than any.
  
-@@ -601,7 +645,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -601,7 +667,8 @@ class RedisSessionRepository(SessionRepository):
              return None
  
      async def get_active_sessions(self, user_id: UUID | None = None) -> list[SessionState]:
@@ -1434,7 +1559,7 @@ index 0680016..a1cbcd4 100644
          if not self._initialized:
              return []
          if user_id is not None:
-@@ -619,8 +664,13 @@ class RedisSessionRepository(SessionRepository):
+@@ -619,8 +686,13 @@ class RedisSessionRepository(SessionRepository):
          sessions: list[SessionState] = []
          for key in keys:
              data = await self._client.get(key)
@@ -1450,7 +1575,7 @@ index 0680016..a1cbcd4 100644
          return sessions
  
      async def remove_session(
-@@ -646,10 +696,11 @@ class RedisSessionRepository(SessionRepository):
+@@ -646,10 +718,11 @@ class RedisSessionRepository(SessionRepository):
                      stored, marker, _ = await self._watch(pipe, session_id)
                      try:
                          data = self._open(stored, session_id) if stored else {}
@@ -1464,7 +1589,7 @@ index 0680016..a1cbcd4 100644
                      if stored and expected_version is not None and (
                              data.get("version", 0) != expected_version
                              or (written_at is not None and data.get("updated_at") != written_at.isoformat())):
-@@ -660,9 +711,7 @@ class RedisSessionRepository(SessionRepository):
+@@ -660,9 +733,7 @@ class RedisSessionRepository(SessionRepository):
                      owner = _owner(session_id, data["user_id"]) if data.get("user_id") else None
                      pipe.multi()
                      if marker != _ERASED:
@@ -1651,10 +1776,10 @@ index 45b169c..3a092ab 100644
      def test_score_clamping(self) -> None:
 diff --git a/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
 new file mode 100644
-index 0000000..0b099c2
+index 0000000..1ef06c7
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f7_sessions_in_memory.py
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,499 @@
 +"""WS-15.F7: a session leaves the memory of the worker when nobody has used it for the pause that ends it, plus a margin.
 +
 +The words of a session are in clear in the process, and encrypted in Redis. What Redis has as well goes. A crisis that it
@@ -1988,8 +2113,12 @@ index 0000000..0b099c2
 +    assert set(worker._session_manager._active_sessions) == {sessions[0]}
 +
 +
-+async def _unsaved(world: _World, monkeypatch, missing: str):  # noqa: F811
-+    """A worker above its limit, whose least recently used session is calm and not stored as it is here."""
++# The marker of a removal is still there after the first pause, and may have expired after the second one.
++each_pause = pytest.mark.parametrize("minutes", [0, 120], ids=["soon", "after two hours"])
++
++
++async def _unsaved(world: _World, monkeypatch, missing: str, minutes: float = 0):  # noqa: F811
++    """A worker above its limit, whose least recently used session is calm and not stored as it is here since ``minutes``."""
 +    worker = world.worker()
 +    save, works = worker._session_store.save_session_cas_merge, missing == "the last turn"
 +    if not works:
@@ -1998,15 +2127,17 @@ index 0000000..0b099c2
 +    worker._session_store.save_session_cas_merge = _down
 +    await world.turn(worker, WORDS)
 +    worker._session_store.save_session_cas_merge = save
++    await _pause(world, minutes)
 +    await _people(world, worker, 1)
 +    monkeypatch.setattr(service_module, "MAX_CACHED_SESSIONS", 1)
 +    return worker
 +
 +
++@each_pause
 +@pytest.mark.parametrize("missing", ["the last turn", "the whole session"])
-+async def test_the_limit_stores_a_calm_session_before_it_goes(world, monkeypatch, missing) -> None:  # noqa: F811
++async def test_the_limit_stores_a_calm_session_before_it_goes(world, monkeypatch, missing, minutes) -> None:  # noqa: F811
 +    """A short fault of Redis was the reason. The store answers again, so nothing need be lost."""
-+    worker = await _unsaved(world, monkeypatch, missing)
++    worker = await _unsaved(world, monkeypatch, missing, minutes)
 +    assert await worker.drop_unused_sessions() == 1 and _words(worker) == []
 +    assert WORDS in [m["content"] for m in (await world.stored()).messages]
 +    assert (await world.turn(worker)).success and WORDS in _words(worker)
@@ -2031,12 +2162,14 @@ index 0000000..0b099c2
 +    assert WORDS in _words(worker)
 +
 +
-+async def test_the_limit_overwrites_no_later_turn_of_another_worker(world, monkeypatch) -> None:  # noqa: F811
++@each_pause
++async def test_the_limit_overwrites_no_later_turn_of_another_worker(world, monkeypatch, minutes) -> None:  # noqa: F811
 +    """The copy here has a window that the store lacks, and a turn less."""
 +    here = await _talked(world, WORDS)
 +    there = world.worker()
 +    await world.turn(there, NORMAL)
 +    await world.turn(there, "later words")
++    await _pause(world, minutes)
 +    copy = here._session_manager.get_session(world.sid)
 +    copy.checkin_turns_left, copy.checkin_until = 2, service_module.window_end()
 +    await _people(world, here, 1)
@@ -2291,10 +2424,10 @@ index 0000000..581da30
 +        await _start(monkeypatch)
 diff --git a/services/therapy_service/tests/test_ws_15_f7_unreadable_session.py b/services/therapy_service/tests/test_ws_15_f7_unreadable_session.py
 new file mode 100644
-index 0000000..d2998eb
+index 0000000..6d72ec8
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws_15_f7_unreadable_session.py
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,287 @@
 +"""WS-15.F7: a stored session that no longer parses is given up like one whose key is lost.
 +
 +That is what an older release finds after a rollback, when the newer one has stored a value that it does not know. With an
@@ -2337,12 +2470,28 @@ index 0000000..d2998eb
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +
++NO_ZONE = "2026-12-29T10:00:00"
 +TECHNIQUE = {"technique_id": str(uuid4()), "name": "n", "modality": "a_new_modality", "category": "c", "description": "d"}
 +NEWER = {"modality": {"techniques_used": [TECHNIQUE]}, "phase": {"current_phase": "a_new_phase"},
 +         "no chats": {"risk_chats": None}, "list of chats": {"risk_chats": []}, "number as id": {"chat_session_id": 7},
 +         "no plan": {"treatment_plan_id": None}, "no messages": {"messages": None}, "no flags": {"safety_flags": None},
 +         "flags with details": {"safety_flags": [{"code": "synthetic"}]}, "no version": {"version": None},
-+         "no turns": {"checkin_turns_left": None}, "end of a watch": {"crisis_watch_until": 7}}
++         "no turns": {"checkin_turns_left": None}, "end of a watch": {"crisis_watch_until": 7},
++         # A list, but not of what the code reads in it
++         "sealed messages": {"messages": ["synthetic"]}, "sealed content": {"messages": [{"role": "user", "content": None}]},
++         "content in parts": {"messages": [{"role": "user", "content": [{"text": "synthetic"}]}]},
++         "nobody's message": {"messages": [{"content": "synthetic"}]}, "role as number": {"messages": [{"role": 1, "content": "s"}]},
++         "steps by name": {"phase_history": ["working"]}, "step without a time": {"phase_history": [{"trigger": "user_goes_on"}]},
++         "step at a number": {"phase_history": [{"trigger": "user_goes_on", "timestamp": 7}]},
++         "insights with details": {"insights_gained": [{"text": "synthetic"}]},
++         "skills with details": {"skills_practiced": [{"name": "synthetic"}]},
++         "agenda with details": {"agenda_items": [{"text": "synthetic"}]}, "topics with details": {"topics_covered": [["s"]]},
++         "mood in words": {"mood_rating": "good"}, "rating in words": {"session_rating": "good"},
++         # A time that cannot be compared with the clock
++         "start without a zone": {"started_at": NO_ZONE}, "write without a zone": {"updated_at": NO_ZONE},
++         "watch without a zone": {"crisis_watch_until": NO_ZONE}, "check-in without a zone": {"checkin_until": NO_ZONE},
++         "chat without a zone": {"risk_chats": {str(uuid4()): NO_ZONE}},
++         "step without a zone": {"phase_history": [{"trigger": "user_goes_on", "timestamp": NO_ZONE}]}}
 +each_change = pytest.mark.parametrize("change", NEWER.values(), ids=NEWER)
 +
 +
@@ -2555,6 +2704,17 @@ index 0000000..d2998eb
 +    chats.look._client.get = _down
 +    with pytest.raises(ConnectionError):
 +        await chats.look.get_active_sessions(user)
++
++
++async def test_a_risk_of_the_person_with_a_time_without_a_zone_counts_as_high(chats) -> None:
++    """No turn could compare that time with the clock, so it would break every one of them."""
++    user, thread = await chats.begin(text=ELEVATED_TEXT)
++    key = chats.look._risk_key(user)
++    stored = json.loads(await chats.look._client.get(key))
++    await chats.look._client.set(key, json.dumps({**stored, "checkin_until": NO_ZONE}))
++    risk = await chats.look.share_risk(SessionState(user_id=user))
++    assert risk.current_risk == RiskLevel.HIGH and risk_changes_therapy(risk)
++    assert (await chats.says(user, thread)) and chats.calls[-1] == ("message", 200)
 diff --git a/services/therapy_service/tests/test_ws_15_f7_window_over_all_chats.py b/services/therapy_service/tests/test_ws_15_f7_window_over_all_chats.py
 new file mode 100644
 index 0000000..121c4cc

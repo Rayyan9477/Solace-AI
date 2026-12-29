@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-29 (12:36 UTC): final round: 11 of 21 fix lanes joined in `w4fix`, not landed; six lanes running; four not started
+- HEAD `042933a`. The landed branch holds W0 to W5 (`05d9c47`). The fixes of the final round are saved as patches, not landed.
+- Joined and tested in `w4fix` (merge tests green), not landed: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6, WS-09.F7, WS-06.F10, WS-09.F6. That is 11 of 21 fix lanes. The controller's time limit cut one `tests/deploy` run; rerun it in full.
+- Weekly usage limit: the six lanes stopped from about 01:00 to 02:00 UTC on 2026-12-29; the machine restarted; they resumed at 10:27 UTC; nothing was lost.
+- Running: WS-12.F6 (fix round 1); WS-13.F11 (fix round 3); WS-04.F6 (fix round 1); WS-15.F7 (fix round 1); WS-11.F7 and WS-01.F6 (implementation).
+- Not started: WS-03.F10 (after WS-04.F6); WS-13.F12 (after WS-13.F11); WS-03.F11 (after WS-04.F6); WS-12.F7 (last).
+- Controller: `test_ws06_f9_consumer_restarts` no longer depends on luck. user-service masks a one-letter address in its log.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-28 (21:05 UTC): bug hunt over W1 to W5 closed; six fixes joined in `w4fix`, not landed; owner pauses recorded
 - Bug hunt closed (`reviews/final-round/bug-hunt.json`): 64 findings; 57 confirmed (20 important, 37 minor); 7 refuted. Completeness audit (`reviews/final-round/completeness-audit.json`): 398 tasks; 97 real gaps; 8 important.
 - Joined in worktree `w4fix`, all merge tests green, NOT landed on the branch: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7.

@@ -4162,7 +4162,7 @@ index 479b1e2..7e6f316 100644
 -- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and X-07 (D-25, D-31) - it has never run - the release is unproven on the real host.
 +- [ ] The gate passed on the AWS staging host for the commit that is released. Ruling: [proposed, not in the ledger yet] waits for X-01 and the stack of the host (D-25, D-31); it needs no secret, so no age key either - it has never run - the release is unproven on the real host.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index c279ea3..e81f8fe 100644
+index c279ea3..149db15 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
 @@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
@@ -4336,7 +4336,23 @@ index c279ea3..e81f8fe 100644
  ## CrisisResourcesLocaleFallback
  
  **Meaning.** Within about the last hour, the service in the mail showed somebody on the crisis path the generic crisis resources (the local emergency number and an international directory), because their locale has no resources that a clinician verified. Only `en-US` has them today (D-29). It is a warning: the person was answered, and clinicians are paged as usual. The locale itself is not in the metric or the mail. Metric: `solace_crisis_resources_fallback_total`.
-@@ -439,7 +541,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
+@@ -391,11 +493,13 @@ Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to
+ Each line has two labels, `service` and `container`. Search for an id or an event name inside the line. Ask in Grafana (Explore, data source Loki), or on the host, after [Set up](#set-up):
+ 
+ ```bash
+-docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service="safety-service"} |= "safety_crisis_record_lost"' --data-urlencode since=24h --data-urlencode limit=100
++docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service="safety-service"} |= "safety_crisis_record_lost"' --data-urlencode since=24h --data-urlencode limit=1000
+ # one request through all services
+-docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} |= "<request id>"' --data-urlencode since=24h
++docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} |= "<request id>"' --data-urlencode since=24h --data-urlencode limit=1000
+ ```
+ 
++**An answer holds at most `limit` lines, the newest ones, and does not say when older ones are missing.** So count them. When there are 1000, a shorter `since` shows the same lines again. Ask for the older ones: in the place of `since`, give `start=` with the time from which you search and `end=` with the second after the oldest line that you have, both in UTC, as `2026-12-25T09:30:00Z`, and repeat that until fewer than 1000 come. In Grafana move the end of the time range back in the same way. The block in point 3 of [Before the services start again](backup-restore.md#before-the-services-start-again) does this by itself: put your own query and start into it.
++
+ A line holds user and session ids. Do not copy it into a mail, a ticket or a chat that is not meant for patient data.
+ 
+ Loki has no login and publishes no port. It is on the network `logs`, with Alloy, Grafana, Prometheus and Alertmanager only: whoever reaches it can read every line and stop it, so put nothing else on that network. Limits of the copy:
+@@ -439,7 +543,7 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
  
  1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
  2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
@@ -4345,7 +4361,7 @@ index c279ea3..e81f8fe 100644
  4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
  
     ```bash
-@@ -652,6 +754,35 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -652,6 +756,35 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  **Escalate** to the platform owner at once: people in need cannot chat.
  
@@ -4381,7 +4397,7 @@ index c279ea3..e81f8fe 100644
  ## HostDiskUsage
  
  **Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops, and no crisis can be recorded. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
-@@ -677,7 +808,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -677,7 +810,7 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  
  1. `docker compose ps node-exporter` and its log.
  2. `docker compose up -d node-exporter`. If it does not start, the error names the cause.
@@ -4390,7 +4406,7 @@ index c279ea3..e81f8fe 100644
  
  **Escalate** to the platform owner if it is not back within an hour.
  
-@@ -690,10 +821,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
+@@ -690,10 +823,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
  **First checks**
  
  1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown, and the backup may be fine. Work on that first.
@@ -4403,7 +4419,7 @@ index c279ea3..e81f8fe 100644
  
  On the first start of a new environment the alert can fire until the first backup is finished.
  
-@@ -705,12 +836,26 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -705,12 +838,26 @@ On the first start of a new environment the alert can fire until the first backu
  
  **First checks**
  
@@ -4431,7 +4447,7 @@ index c279ea3..e81f8fe 100644
  ## AuditWriteFailures
  
  **Meaning.** Within about the last hour, the service in the mail could not write at least one row of the audit trail. What the user did was carried out, so the trail (D-10) now has a gap that nothing fills later. Metric: `solace_audit_write_failures_total`. The service name `unconfigured` means that a service writes no rows at all, because its audit trail was not set up at the start.
-@@ -740,7 +885,7 @@ On the first start of a new environment the alert can fire until the first backu
+@@ -740,7 +887,7 @@ On the first start of a new environment the alert can fire until the first backu
     ```
  
     Exit code 0 and `"ok": true` mean that the rows that are there fit together. The last line on stderr has the reason and `tip_seq`.
@@ -4441,7 +4457,7 @@ index c279ea3..e81f8fe 100644
  
  **Escalate** to the security owner at once if anything says broken. Treat it as tampering until it is explained. Change and delete nothing in `audit_events`, and keep the backups of the last days: they show what was there.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
-index c6251a5..e49f337 100644
+index c6251a5..748cd78 100644
 --- a/docs/runbooks/backup-restore.md
 +++ b/docs/runbooks/backup-restore.md
 @@ -46,13 +46,18 @@ export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "d
@@ -4468,7 +4484,7 @@ index c6251a5..e49f337 100644
  ```
  
  - `status` prints the two last successes, the newest backup and `backup_target=local` or `s3`. It fails when one is too old, when
-@@ -92,23 +97,31 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
+@@ -92,23 +97,38 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
    episodes included, and what was taken away since then comes back: erased accounts, old passwords and second factors, consents
    that were withdrawn, the on-call list of that time.
  
@@ -4500,15 +4516,22 @@ index c6251a5..e49f337 100644
 +  second command, which reads the file back, runs only after the first one has worked. It may name differences, but it must not say `the list cannot be read`. A file that is empty
 +  or that was cut off, for example after Ctrl-C, is no list: remove it and repeat the block.
 +- **Look into a file that cannot be read before you remove it.** When some lines of a log come first and then a line with `{` alone, the
-+  list is in it, whole. It may be the only one, so keep it, take the lines off
-+  (`sed -n '/^{$/,$p' /etc/solace/restore-list.json > /etc/solace/restore-list-new.json`, then move the new file into its place) and
-+  read it back with the last command of the block.
++  list is in it, whole. It may be the only one, so keep it. Take the lines off into a new file, and read that one back:
++
++  ```bash
++  ( umask 077; sed -n '/^{$/,$p' /etc/solace/restore-list.json > /etc/solace/restore-list-new.json )
++  [ -s /etc/solace/restore-list-new.json ] \
++    && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list-new.json
++  ```
++
++  Only when that ends with `was written at` and the time at which you wrote the list, put the new file in the place of the old one:
++  `mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json`. When it prints nothing, there was no list in the file.
 +- `cannot overwrite existing file`: an existing file is never replaced, and is not read back either: it can hold what no database knows any more. When there is one of the same incident, go on
 +  with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away and repeat the block.
  - `this database was restored after that time`: nothing was written. When there is a list from before that restore, go on with
    [the second restore](#a-second-restore-in-the-same-incident). When there was none, repeat the block with
    `--since <TARGET_TIME> --first`.
-@@ -143,10 +156,10 @@ have changes of its own since the first restore. It has to run, with point 1 of
+@@ -143,10 +163,10 @@ have changes of its own since the first restore. It has to run, with point 1 of
  ```bash
  cd /opt/solace
  docker compose stop caddy
@@ -4522,7 +4545,7 @@ index c6251a5..e49f337 100644
  ```
  
  `<TARGET_TIME>` is the time of the second restore, earlier or later than the first. When the command fails, the first list stays
-@@ -183,9 +196,14 @@ number from the manifest, as above the table.
+@@ -183,9 +203,14 @@ number from the manifest, as above the table.
  
  ### Restore on the same host
  
@@ -4538,7 +4561,7 @@ index c6251a5..e49f337 100644
  ```
  
  Add `--target-time` for a point in time.
-@@ -204,7 +222,7 @@ an empty database, which the restore then refuses to overwrite.
+@@ -204,7 +229,7 @@ an empty database, which the restore then refuses to overwrite.
  ```bash
  docker compose rm -sf postgres pg-backup
  docker volume rm solace_postgres_data
@@ -4547,7 +4570,7 @@ index c6251a5..e49f337 100644
  ```
  
  A restore that ends with `Nothing was changed` has not touched the old database. All WAL is put together and checked before that
-@@ -254,7 +272,8 @@ the audit trail would no longer verify. A signing key that differs is only repor
+@@ -254,7 +279,8 @@ the audit trail would no longer verify. A signing key that differs is only repor
     render must hold the `BACKUP_ENCRYPTION_KEY` of the time of the backup, and every other key: the rows are encrypted with them.
     When the operator's age key is lost, a custodian renders with theirs ([Escrow](secrets.md#escrow)).
  2. Mount the backup volume and set `BACKUP_TARGET_DIR`, or copy the bucket: `aws s3 sync <BACKUP_S3_URI> <BACKUP_TARGET_DIR>`.
@@ -4557,7 +4580,7 @@ index c6251a5..e49f337 100644
  
  ### Before the services start again
  
-@@ -263,8 +282,10 @@ until then no person can reach the restored accounts. The commands are safe to r
+@@ -263,8 +289,10 @@ until then no person can reach the restored accounts. The commands are safe to r
  something only say what they would do, so look at that first. `ops.jane` stands for your operator name, which goes into the
  audit trail.
  
@@ -4570,7 +4593,7 @@ index c6251a5..e49f337 100644
  
  **1. Start only the database, and give it the present passwords.** The restored roles have those of the restored time, and no
  command below gets in when one was rotated since. It harms nothing when none was. This is "Database passwords" of the secrets
-@@ -272,6 +293,7 @@ runbook without its last line, which would start everything.
+@@ -272,6 +300,7 @@ runbook without its last line, which would start everything.
  
  ```bash
  cd /opt/solace
@@ -4578,7 +4601,7 @@ index c6251a5..e49f337 100644
  docker compose up -d --force-recreate --wait postgres
  docker compose exec -T postgres sh -c '
    APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
-@@ -294,12 +316,12 @@ SQL
+@@ -294,12 +323,12 @@ SQL
  
  ```bash
  docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
@@ -4593,7 +4616,7 @@ index c6251a5..e49f337 100644
  - `<TARGET_TIME>` is the `--target-time` of the restore. **Look first that `recovered_to`, in the last line of the restore, is close to
    it.** The command only knows the time that you type. When `recovered_to` is much earlier although people used the app until
    `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again. That is more than one restore, so give
-@@ -328,6 +350,20 @@ decides about each one:
+@@ -328,6 +357,32 @@ decides about each one:
    that nobody was told about:** give the user id to the clinician on call by phone.
  - *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback
    mailbox in the first minute. Tell them before point 8, and let a clinician acknowledge those that are over.
@@ -4602,19 +4625,31 @@ index c6251a5..e49f337 100644
 +  with `docker compose up -d loki grafana`, and then:
 +
 +  ```bash
-+  docker compose exec -T grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|retry_error|left_at_stop|not_paged|not_screened|screen_failed|not_published|not_kept|not_reported)|.*crisis.*_failed|safety_manual_escalation_failed|risk_alert_undeliverable|user_pii_unreadable|care_team_patient_unreadable"' --data-urlencode since=24h --data-urlencode limit=1000
++  end=$(date -u +%s)000000000
++  while
++    page=$(docker compose exec -T grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|retry_error|left_at_stop|not_paged|not_screened|screen_failed|not_published|not_kept|not_reported)|.*crisis.*_failed|safety_manual_escalation_failed|risk_alert_undeliverable|user_pii_unreadable|care_team_patient_unreadable" | event!~"crisis_(page_sweep|repage_sweep|unacknowledged_count)_failed"' --data-urlencode start=<START_OF_THE_OUTAGE> --data-urlencode "end=$end" --data-urlencode limit=1000 < /dev/null)
++    printf '%s\n' "$page"
++    times=$(printf '%s\n' "$page" | grep -oE '\["[0-9]{19}"' | tr -dc '0-9\n' | sort)
++    [ "$(printf '%s\n' "$times" | wc -l)" -ge 1000 ]
++  do end=$(( $(printf '%s\n' "$times" | head -n 1) + 1 )); done
++  case $page in '{"status":"success"'*) echo "search=complete";; *) echo "search=FAILED";; esac
 +  ```
++
++  `<START_OF_THE_OUTAGE>` is in UTC, as `2026-12-25T09:30:00Z`, at most 30 days ago. Loki gives at most 1000 lines at a time, the newest first, so the
++  block asks again for the older ones until it has reached that start. Go on only when it ends with `search=complete`. With
++  `search=FAILED` the last answer says why, or Loki is not up yet: repeat the block. It leaves out three events of notification-service that
++  come every few seconds while the database is away and name nobody.
 +
 +  Each line with a `user_id` that has no row in the tables is a crisis that perhaps nobody was told about: phone as above
 +  ([Finding logs](alerting.md#finding-logs), [from a user id to help](alerting.md#from-a-user-id-to-help)). For a line without a `user_id`,
 +  such as `chat_refused_messages_left_at_stop` or `diagnosis_unread_crises_lost`, look for the person
 +  ([from a line to a person](alerting.md#from-a-line-to-a-person)), and tell the clinical lead the service and the time also when you find
-+  nobody. The answer ends at 1000 lines: when there are as many, ask again for a shorter time. When the logs are gone too (a new host), tell the clinical
++  nobody. When the logs are gone too (a new host), tell the clinical
 +  lead the time of the outage, and that somebody may have been missed.
  - `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
  - `state=closed_again`: when the list was written, this alert was open, and nobody had acknowledged it since the last page. The
    restored one is closed, so **nothing pages it any more.** Give the user id to the clinician on call by phone, now.
-@@ -337,24 +373,25 @@ decides about each one:
+@@ -337,24 +392,25 @@ decides about each one:
  **4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so replace the key that
  signs the user tokens (`AUTH_PRIVATE_KEY_PEM`). Do it as after a compromise of the user key, never with `new_jwt_key`, which keeps the
  old tokens valid: [Rotate a secret](secrets.md#rotate-a-secret), up to and including the render. **Leave out its last step,
@@ -4645,7 +4680,7 @@ index c6251a5..e49f337 100644
  ```
  
  These accounts then open only with a new link of "Forgot password". The command also removes their links to Google accounts, one that
-@@ -387,8 +424,9 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
+@@ -387,8 +443,9 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
  as_admin "$V1/users/on-call-clinicians"
  ```
  
@@ -4657,7 +4692,7 @@ index c6251a5..e49f337 100644
  - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
    ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
    else on call.
-@@ -396,7 +434,12 @@ as_admin "$V1/users/on-call-clinicians"
+@@ -396,7 +453,12 @@ as_admin "$V1/users/on-call-clinicians"
    ([onboarding](clinician-onboarding.md#1-create-the-account)). It gets in with the second block below.
  - `state=no_primary_on_call`: nobody would be paged first. Put somebody on call as a primary.
  - `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do
@@ -4671,7 +4706,7 @@ index c6251a5..e49f337 100644
  
  For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
  token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
-@@ -419,10 +462,11 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
+@@ -419,10 +481,11 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
  one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
  
  ```bash
@@ -4687,7 +4722,7 @@ index c6251a5..e49f337 100644
  ```
  
  **Repeat the last command until it exits 0**, without a list as `scripts.restore_list --no-list`. Then every service has confirmed
-@@ -434,7 +478,7 @@ within about an hour. An account that the restored database does not know shows
+@@ -434,7 +497,7 @@ within about an hour. An account that the restored database does not know shows
  
  ```bash
  as_admin "$V1/users/on-call-clinicians"
@@ -4696,7 +4731,7 @@ index c6251a5..e49f337 100644
  ```
  
  Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
-@@ -442,8 +486,9 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
+@@ -442,8 +505,9 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
  **10. Start Caddy,** and look whether the database is backed up again:
  
  ```bash
@@ -4708,7 +4743,7 @@ index c6251a5..e49f337 100644
  ```
  
  The agent takes a new base backup at once, because the database is on a new timeline. `status` fails until that is done, so
-@@ -466,11 +511,37 @@ shred -u /etc/solace/restore-list*.json
+@@ -466,11 +530,37 @@ shred -u /etc/solace/restore-list*.json
  ## The drill, every month
  
  It proves that the backups can be restored, without touching the running stack: another project name has volumes of its
@@ -17354,10 +17389,10 @@ index dbbe176..f172c36 100644
          assert found and "docs/runbooks/" + STOP_LINK in head, name
 diff --git a/tests/deploy/test_ws04_f6_documented_commands.py b/tests/deploy/test_ws04_f6_documented_commands.py
 new file mode 100644
-index 0000000..2d06ac4
+index 0000000..060f95c
 --- /dev/null
 +++ b/tests/deploy/test_ws04_f6_documented_commands.py
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,611 @@
 +"""WS-04.F6: what the documented compose commands really do, with the compose files and the compose of this repository."""
 +from __future__ import annotations
 +
@@ -17689,6 +17724,111 @@ index 0000000..2d06ac4
 +    point = " ".join(_part("docs/runbooks/backup-restore.md", "### Before the services start again").split("\n**3. ", 1)[1].split("\n**4. ", 1)[0].split())
 +    nobody = re.split(r"line without a `user_id`", point, maxsplit=1)[1]
 +    assert "(alerting.md#from-a-line-to-a-person)" in nobody and re.search(r"clinical lead the service(,| and) the time", nobody)
++
++
++def _search():
++    """The block that searches Loki in point 3 of the checklist, as an operator pastes it."""
++    point = _part("docs/runbooks/backup-restore.md", "### Before the services start again").split("\n**3. ", 1)[1].split("\n**4. ", 1)[0]
++    block, = (found for found in re.findall(r"^ *```bash\n(.*?)^ *```$", point, re.M | re.S) if "query_range" in found)
++    return block
++
++
++def _asks(block, start, docker):
++    script = block.replace("<START_OF_THE_OUTAGE>", start)
++    assert not re.search(r"<[A-Z_]+>", script)
++    return subprocess.run(["bash", "-c", f"docker() {{\n{docker}\n}}\n{script}"], stdin=subprocess.DEVNULL, capture_output=True, text=True,  # noqa: S603, S607
++                          timeout=120, check=False)
++
++
++def _utc(seconds):
++    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
++
++
++def test_the_search_leaves_out_only_lines_that_name_nobody():
++    """notification-service writes them every few seconds while Postgres is away: they would bury the others."""
++    out = {event for pattern in re.findall(r'event!~"([^"]+)"', _search()) for event in _logged() if re.fullmatch(pattern, event)}
++    assert out == {"crisis_page_sweep_failed", "crisis_repage_sweep_failed", "crisis_unacknowledged_count_failed"}
++    assert not out & _missed()
++    code = _read("services/notification-service/src/domain/crisis_paging.py")
++    for event in out:
++        assert re.findall(rf'"{event}"(.*)', code) == [", error_type=type(exc).__name__)"], event
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_search_goes_back_to_the_start_of_the_outage(tmp_path):
++    """Loki answers with the newest lines and says nothing of the others: a shorter time shows the same ones again."""
++    image = yaml.load(_read("docker-compose.observability.yml"), Loader=_Compose)["services"]["loki"]["image"]  # noqa: S506
++    name, now = f"ws04f6-loki-{secrets.token_hex(4)}", int(time.time())
++    began = now - 2 * 3600
++
++    def stream(service, lines):
++        return {"stream": {"service": service, "container": service}, "values": [[str(at), json.dumps(line)] for at, line in lines]}
++
++    # an event that must stay in the search although it comes each second and names nobody, and the sweeps
++    noise = [((began + n) * 10**9, {"event": "therapy_crisis_publish_retry_error", "error_type": "KeyError"}) for n in range(0, 7100, 2)]
++    sweeps = [((began + n) * 10**9 + k, {"event": event, "error_type": "ConnectionError"}) for n in range(0, 7100, 15)
++              for k, event in enumerate(("crisis_page_sweep_failed", "crisis_repage_sweep_failed", "crisis_unacknowledged_count_failed"))]
++    crises = [((began + 60 * n) * 10**9 + 7, {"event": "safety_manual_escalation_failed", "user_id": f"synthetic-{n}"}) for n in range(1, 5)]
++    (tmp_path / "push.json").write_text(json.dumps({"streams": [
++        stream("therapy-service", noise), stream("notification-service", sweeps), stream("safety-service", crises)]}), encoding="utf-8")
++    curl = f"command docker run --rm -i --network container:{name} -v {tmp_path}:/in:ro buildpack-deps:trixie-curl"
++
++    def shell(command):
++        return subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=120, check=False)  # noqa: S603, S607
++
++    try:
++        begun = shell(f"docker run -d --name {name} --add-host loki:127.0.0.1 --tmpfs /loki:uid=10001 "
++                      f"-v {REPO}/infrastructure/grafana/loki/loki-config.yml:/etc/loki/local-config.yaml:ro {image} "
++                      "-config.file=/etc/loki/local-config.yaml")
++        assert begun.returncode == 0, begun.stderr[-1500:]
++        limit = time.monotonic() + 90
++        while shell(f"{curl} curl -fsS http://loki:3100/ready").returncode != 0:
++            assert time.monotonic() < limit, shell(f"docker logs --tail 20 {name}").stderr
++            time.sleep(2)
++        pushed = shell(f"{curl} curl -fsS -H 'Content-Type: application/json' --data-binary @/in/push.json http://loki:3100/loki/api/v1/push")
++        assert pushed.returncode == 0, pushed.stderr
++        # `docker compose exec -T grafana curl ...` becomes the same curl beside this Loki
++        done = _asks(_search(), _utc(began - 60), f'shift 4; {curl} "$@"')
++    finally:
++        shell(f"docker rm -f -v {name}")
++    assert {f"synthetic-{n}" for n in range(1, 5)} <= set(re.findall(r"synthetic-\d", done.stdout)), (done.stderr[-1500:], done.stdout[:300])
++    assert len(set(re.findall(r'\["(\d{19})"', done.stdout))) == len(noise) + len(crises)
++    assert "_sweep_failed" not in done.stdout and done.stdout.rstrip().endswith("search=complete")
++
++
++@pytest.mark.parametrize("answer", ["", "Ingester not ready: waiting for 15s after being ready", "parse error at line 1, col 9: syntax error"])
++def test_a_search_that_got_no_answer_is_not_taken_for_an_empty_one(answer):
++    done = _asks(_search(), "2026-12-25T09:30:00Z", f"echo '{answer}'")
++    assert done.stdout.rstrip().endswith("search=FAILED") and "search=complete" not in done.stdout
++    empty = _asks(_search(), "2026-12-25T09:30:00Z", """echo '{"status":"success","data":{"resultType":"streams","result":[]}}'""")
++    assert empty.stdout.rstrip().endswith("search=complete")
++
++
++def test_no_runbook_takes_the_newest_lines_for_all_lines():
++    for name in DOCS:
++        for command in re.findall(r"loki/api/v1/query_range(?:[^\n]|(?<=\\)\n)*", _read(name)):
++            assert "limit=1000" in command, (name, command)
++        assert not re.search(r"ask again for a shorter time", " ".join(_read(name).split())), name
++    said = " ".join(_part("docs/runbooks/alerting.md", "## Finding logs").split())
++    for needle in ("the newest", "does not say", "`start=`", "`end=`", "(backup-restore.md#before-the-services-start-again)"):
++        assert needle in said, needle
++
++
++def test_a_list_with_log_lines_in_front_is_repaired_and_read_back_before_it_replaces_the_only_one(tmp_path):
++    choose = _part("docs/runbooks/backup-restore.md", "### Choose the point")
++    assert not re.search(r"(last|third) command of the block", " ".join(choose.split()))
++    bullet, = re.findall(r"^- \*\*Look into a file.*?(?=^- )", choose, re.M | re.S)
++    repair, = re.findall(r"^ *```bash\n(.*?)^ *```$", bullet, re.M | re.S)
++    assert "mv " not in repair and "`mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json`" in " ".join(bullet.split())
++    for case, there, read in (("log lines", "#1 building\n#2 DONE\n" + SAYS, SAYS), ("no list", "#1 building\n", None)):
++        home = tmp_path / case.replace(" ", "-")
++        (home / "etc").mkdir(parents=True)
++        (home / "etc/restore-list.json").write_text(there, encoding="utf-8")
++        done = _operator(home, repair, """case "$*" in *"scripts.restore_list --compare -") echo "READ BACK:"; cat;; esac""")
++        assert done.stdout == (f"READ BACK:\n{read}" if read else ""), (case, done.stderr)
++        assert (home / "etc/restore-list.json").read_text(encoding="utf-8") == there, case
++        assert (home / "etc/restore-list-new.json").stat().st_mode & 0o077 == 0, case
 +
 +
 +def _list_blocks():

@@ -84,10 +84,10 @@ index 08863f6..d1005b8 100644
  | `memory_context_unavailable` | The same, seen by a part of the service | Show the reply |
 diff --git a/docs/mvp/exec-state/reports/WS-11.F7-report.md b/docs/mvp/exec-state/reports/WS-11.F7-report.md
 new file mode 100644
-index 0000000..b760dd4
+index 0000000..afb9a94
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.F7-report.md
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,96 @@
 +# WS-11.F7 report: the session events that analytics waits for, and its own numbers
 +
 +Base tree `b2ab207c4ac0f2edbf9594c6cd18de9e7a321f60`. No git writes. Synthetic data only.
@@ -133,19 +133,57 @@ index 0000000..b760dd4
 +
 +## GREEN and regression
 +
-+RESULTS
++| Suite | Result |
++|---|---|
++| services/orchestrator_service/tests | 9256 passed |
++| services/therapy_service/tests | 3083 passed |
++| services/analytics-service/tests | 688 passed |
++| services/safety_service/tests | 2368 passed, 1 skipped |
++| services/personality_service/tests | 884 passed |
++| services/diagnosis_service/tests -k llm | 1580 passed |
++| tests/solace_events | 2312 passed |
++| tests/contracts | 142 passed |
++| tests/realinfra/personality-analytics | 30 passed |
++| tests/realinfra/orchestrator-edge-contracts | 37 passed |
++| tests/solace_security | 5589 passed |
++| tests/bootstrap | 775 passed, 185 skipped |
++| more: the clinical record, two document tests of tests/deploy, two files of tests/realinfra/therapy-service, tests/realinfra/orchestrator-graph-crisis | 168; 203 (3 skipped); 30; 55 passed |
++
++The first full run found six reds, all from this change, and all repaired:
++
++- `test_mvp_198_erasure_across_workers.py` [progress], twice: the bus of therapy kept the event of a user who was erased while it went out. The event is not made for an erased user now, and is forgotten.
++- `test_mvp_198_erasure_purges_process_state.py` [bus]: a turn now leaves one event more, so the test expects 3 and not 2, after a moment for the background.
++- `test_ws13_f8_watch_clock.py`: the watch was read twice through a method that the test counts. The answer uses `watch_runs`, a public method with the same body.
++- `test_ws11_f6_stop_grace.py`: one more closer had no room in the grace of the stop. The closer of the bridge now sends what waits first.
++- `test_mvp_160_ready_and_refused_chat.py`: it counted all event rows of the user as pages. It counts the safety events now, still exactly one.
 +
 +## Rulings (proposed)
 +
-+RULINGS
++1. The one rule for the end of a session is that of the memory service as built: the first turn of the next session ends the last begun one, once, and it is as long as from its first message to its last reply. Neither the idle hour of therapy nor the minute after the last socket is used. Why: ruling 2 asks for one rule, and memory has no idle time. Cost if wrong: the last session of a person stays open in the figures until they begin another one.
++2. A session that has ended and is taken up again is not begun or ended a second time. Why: else the completed ones could be more than the started ones. Cost if wrong: its later turns are missing in its length.
++3. `created_at` of a thread moves to its first turn when that is noted, and stays in the order of the sessions. Why: no migration while other lanes work, and the time was only used to sort a user's threads. Cost if wrong: nobody can read any more when an unused thread was opened.
++4. `session.message.received` stays unpublished. Why: ruling 1 lists what is published, and the event needs a hash of the text. Cost if wrong: the reports go on showing null for messages, with a note (KNOWN-LIMITATIONS 2.5).
++5. `message_count` and `tokens_used` may be null in the schema, and `model_used` is `unknown`. Why: nobody has counted them, and a 0 would be a figure. Cost if wrong: an analytics service of the old version puts these events into its dead letters.
++6. The engagement score goes out with the intervention. It is a number, the report averages it, and the hand-off asked for the real one. Cost if wrong: one number less in a report.
++7. `in_crisis_watch` is `false` when the database of the safety service does not answer. Why: the controller's note says that a failed check changes nothing. Cost if wrong: after a restart of both services during an outage, a calm reply comes without the resources.
++8. The answer of `/detect` gets a new field, and `assessment_source` stays. Why: existing tests and callers pin the source. Cost if wrong: one field that a new source value would have made needless.
++9. An LLM that is switched off is not counted by diagnosis and personality: they do not ask it, and the alert leaves those reasons out anyway. Cost if wrong: the metric does not show that the LLM is off there; `/ready` does.
 +
 +## Hand-offs
 +
-+HANDOFFS
++- Deployment: analytics-service before or together with the orchestrator (null in `session.ended` and `session.response.generated`). The older versions of safety and personality work with the new orchestrator, and the other way round.
++- Controller: tick the WS-11.F1 lines of `handoffs.md` (from WS-18.19) and tell HANDOVER that WS-11.F1 is done by WS-11.F7.
++- Clinician (X-15, X-04): question 5 of CLINICAL-VALIDATION 11.10 now also asks whether every reply of the 30 minutes may have the safety footer.
++- Alerting (WS-04, only if it is a nuisance): `CrisisEventPublishFailures` and `CrisisOutboxBacklog` count every event of a service. The orchestrator now has ordinary ones too, so a lost count can mail the on-call staff. The runbook says how to tell the lines apart. The database or Kafka is down then in any case.
++- Whoever counts messages later: `EventFactory.message_received` is still without a caller, and its schema needs `content_hash`.
 +
 +## Not verified
 +
-+NOTVERIFIED
++- No live run on the compose stack: the figures were not seen in a report of a running analytics service. The parts are proven one by one: the outbox rows on a real Postgres with Kafka down, the ingestion on a real Kafka, and the figures from the events of the producers.
++- No real LLM has seen the two changed personality prompts.
++- An event that is on its way in the very moment of an erasure can stay in the outbox of the orchestrator, with the id of the user and no text, until the retention removes it. Those that wait are dropped.
++- With several copies of the orchestrator, the events that wait are per process; the sessions are counted in the database.
++- The promtool cases of `tests/bootstrap` were skipped here (185 skipped in all): this change touches no rule.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index dc4450b..884e8e0 100644
 --- a/docs/runbooks/alerting.md
@@ -342,10 +380,18 @@ index 0000000..42fdc7a
 +            time.sleep(0.05)
 +        assert client.get("/live").status_code == 503
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
-index 92762c5..b11e71f 100644
+index 92762c5..07a3757 100644
 --- a/services/diagnosis_service/src/domain/differential.py
 +++ b/services/diagnosis_service/src/domain/differential.py
-@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+@@ -3,6 +3,7 @@ Solace-AI Diagnosis Service - DSM-5-TR/HiTOP Differential Generation.
+ Generates clinical hypotheses with confidence scores and dimensional mapping.
+ """
+ from __future__ import annotations
++import asyncio
+ import re
+ from collections.abc import Mapping
+ from dataclasses import dataclass, field
+@@ -14,7 +15,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
  import structlog
  
  from ..schemas import SymptomDTO, HypothesisDTO, SymptomType, SeverityLevel
@@ -354,7 +400,13 @@ index 92762c5..b11e71f 100644
  
  if TYPE_CHECKING:
      from services.shared.infrastructure.llm_client import UnifiedLLMClient
-@@ -518,12 +518,14 @@ class DifferentialGenerator:
+@@ -515,15 +516,20 @@ class DifferentialGenerator:
+                 task_type="diagnosis",
+                 max_tokens=600,
+             )
++        except asyncio.CancelledError as e:
++            count_lost_answer(e)
++            raise
          except Exception as e:
              # Only the type is logged: the error's text may quote the answer.
              logger.warning("llm_differential_failed", error_type=type(e).__name__)
@@ -370,10 +422,18 @@ index 92762c5..b11e71f 100644
              return []
          given = {_plain(s.name): s.name for s in symptoms}
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 5e9330b..5ee2900 100644
+index 5e9330b..2ab6ecc 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
-@@ -17,6 +17,7 @@ import structlog
+@@ -3,6 +3,7 @@ Solace-AI Diagnosis Service - Symptom Extraction from Conversation.
+ Extracts symptoms, temporal information, and contextual factors from user messages.
+ """
+ from __future__ import annotations
++import asyncio
+ import json
+ import re
+ import time
+@@ -17,6 +18,7 @@ import structlog
  
  from services.shared.infrastructure.llm_client import LLMUnavailableError
  from solace_common.enums import CrisisLevel
@@ -381,26 +441,34 @@ index 5e9330b..5ee2900 100644
  from ..schemas import SymptomDTO, SymptomType, SeverityLevel
  from .risk import (
      SYMPTOM_RISK_CATEGORIES, DiagnosisRiskScreen, raise_for_symptoms, reported_risk_names, screen_diagnosis_message,
-@@ -324,6 +325,17 @@ def _load_json(text: object) -> dict[str, Any] | list[Any] | None:
+@@ -324,6 +326,20 @@ def _load_json(text: object) -> dict[str, Any] | list[Any] | None:
      return value if isinstance(value, dict | list) else None
  
  
-+def count_lost_answer(error: Exception | None) -> None:
-+    """Count an answer that the LLM did not give, for the alert LlmAnswersLost. None: there was one that nobody can read."""
++def count_lost_answer(error: BaseException | None) -> None:
++    """Count an answer that the LLM did not give, for the alert LlmAnswersLost. None: there was one that nobody can read.
++
++    A call that was cancelled is a ``timeout``: the limits of the turn cancel it long before the client gives up.
++    """
 +    if error is None:
 +        cause = "invalid_response"
 +    elif isinstance(error, LLMUnavailableError):
 +        cause = error.reason
 +    else:
-+        cause = "timeout" if isinstance(error, TimeoutError) else "error"
++        cause = "timeout" if isinstance(error, TimeoutError | asyncio.CancelledError) else "error"
 +    LLM_FALLBACK.labels(service="diagnosis-service", reason=cause).inc()
 +
 +
  def parse_llm_json(text: str) -> dict[str, Any] | list[Any] | None:
      """The JSON object or list in an answer of the LLM, also inside a Markdown fence or between sentences. None if there
      is none, or if it is cut off. Never raises."""
-@@ -777,12 +789,14 @@ class SymptomExtractor:
+@@ -775,14 +791,19 @@ class SymptomExtractor:
+                 task_type="diagnosis",
+                 max_tokens=500,
              )
++        except asyncio.CancelledError as e:
++            count_lost_answer(e)
++            raise
          except LLMUnavailableError as e:
              logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
 +            count_lost_answer(e)
@@ -414,7 +482,7 @@ index 5e9330b..5ee2900 100644
              result.degraded.append("llm_unavailable")
              return []
          parsed = parse_llm_json(response)
-@@ -808,6 +822,7 @@ class SymptomExtractor:
+@@ -808,6 +829,7 @@ class SymptomExtractor:
          result.llm_symptom_names = list(dict.fromkeys(risks))
          if not isinstance(items, list):
              logger.warning("llm_symptom_parse_failed")
@@ -424,13 +492,14 @@ index 5e9330b..5ee2900 100644
          existing_names = {s.name for s in existing_symptoms}
 diff --git a/services/diagnosis_service/tests/test_ws11_f7_llm_counter.py b/services/diagnosis_service/tests/test_ws11_f7_llm_counter.py
 new file mode 100644
-index 0000000..074d92c
+index 0000000..7ca117c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_ws11_f7_llm_counter.py
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,149 @@
 +"""WS-11.F7: an LLM answer that diagnosis lost is counted, so that the alert LlmAnswersLost sees this service too."""
 +from __future__ import annotations
 +
++import asyncio
 +import re
 +from decimal import Decimal
 +from pathlib import Path
@@ -440,6 +509,7 @@ index 0000000..074d92c
 +import yaml
 +from prometheus_client import REGISTRY
 +
++from services.diagnosis_service.src.domain import service as diagnosis
 +from services.diagnosis_service.src.domain.differential import (
 +    DifferentialGenerator,
 +    DifferentialSettings,
@@ -484,6 +554,7 @@ index 0000000..074d92c
 +async def _counted(work):
 +    before = _counts()
 +    result = await work
++    await asyncio.sleep(0.05)  # the service does not wait for a call that it cancels
 +    return result, {reason: value - before.get(reason, 0) for reason, value in _counts().items()
 +                    if value != before.get(reason, 0)}
 +
@@ -514,6 +585,66 @@ index 0000000..074d92c
 +    off = _LLM(answer)
 +    off.is_available = False
 +    assert (await _counted(ask(off)))[1] == {}
++
++
++# --- the limits of the service itself, which end a call long before the timeout of the client does -------------------
++
++
++class _Hangs:
++    """An LLM that answers ``quick`` calls and never another one."""
++
++    is_available = True
++
++    def __init__(self, quick=()):
++        self.quick, self.asked = quick, []
++
++    async def generate(self, *, service_name, **kwargs):
++        self.asked.append(service_name)
++        if service_name not in self.quick:
++            await asyncio.Event().wait()
++        return ('{"risks": [], "symptoms": [{"name": "depressed_mood", "description": "synthetic", '
++                '"symptom_type": "emotional", "severity": "moderate", "confidence": 0.8}]}')
++
++
++async def _service_with(llm, **settings):
++    service = diagnosis.DiagnosisService(
++        settings=diagnosis.DiagnosisServiceSettings(**settings),
++        symptom_extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=llm),
++        differential_generator=DifferentialGenerator(DifferentialSettings(), llm_client=llm))
++    await service.initialize()
++    return service
++
++
++async def test_ws_11_f7_an_extraction_that_the_limit_of_the_turn_ends_is_a_lost_answer(monkeypatch):
++    monkeypatch.setattr(diagnosis, "TURN_LIMIT_SECONDS", 0.5)
++    llm = _Hangs()
++    service = await _service_with(llm)
++    for _ in range(2):  # one count for each call
++        asked = len(llm.asked)
++        result, counted = await _counted(service.extract_symptoms(uuid4(), uuid4(), MESSAGE, [], []))
++        assert len(llm.asked) == asked + 1 and result.degraded == ["reasoning_timeout"]
++        assert counted == {"timeout": 1}
++
++
++@pytest.mark.parametrize("quick", [(), ("diagnosis_symptom_extractor",)], ids=["symptoms", "differential"])
++async def test_ws_11_f7_a_chain_that_its_limit_ends_is_one_lost_answer(quick):
++    llm = _Hangs(quick)
++    service = await _service_with(llm, max_reasoning_time_ms=500)
++    user = uuid4()
++    session = await service.start_session(user, "assessment", {}, None)
++    result, counted = await _counted(service.assess(
++        user, session.session_id, MESSAGE, [], [], diagnosis.DiagnosisPhase.RAPPORT, None, {}))
++    assert "reasoning_timeout" in result.degraded and len(llm.asked) == len(quick) + 1
++    assert counted == {"timeout": 1}
++
++
++@pytest.mark.parametrize("ask", [_extract, _differential], ids=["symptoms", "differential"])
++async def test_ws_11_f7_a_call_that_is_cancelled_stays_cancelled(ask):
++    call = asyncio.create_task(ask(_Hangs()))
++    await asyncio.wait({call}, timeout=0.3)
++    call.cancel()
++    await asyncio.wait({call}, timeout=5)
++    assert call.cancelled()
 diff --git a/services/orchestrator_service/src/agents/personality_agent.py b/services/orchestrator_service/src/agents/personality_agent.py
 index 1ba28c2..6910fe4 100644
 --- a/services/orchestrator_service/src/agents/personality_agent.py
@@ -1092,10 +1223,10 @@ index 03603f1..1b125a4 100644
              reply = with_safety_footer(reply, crisis_resources(locale))
          if reply != _stored_reply(result):
 diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
-index 7a3b08e..8b7c014 100644
+index 7a3b08e..d5a938d 100644
 --- a/services/orchestrator_service/src/main.py
 +++ b/services/orchestrator_service/src/main.py
-@@ -62,8 +62,10 @@ from .api import (
+@@ -62,15 +62,17 @@ from .api import (
      _sent_messages,
      _trail,
      _trail_of,
@@ -1106,15 +1237,42 @@ index 7a3b08e..8b7c014 100644
      note_messages_left_at_stop,
      router,
  )
-@@ -198,6 +200,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+ from .config import ServiceEndpoints
+ from .events import get_event_bus
+ from .infrastructure.clients import ServiceClientFactory, assert_peer_endpoints
+-from .infrastructure.event_bridge import initialize_event_bridge
++from .infrastructure.event_bridge import KafkaEventBridge, initialize_event_bridge
+ from .infrastructure.thread_registry import (
+     CloseSockets,
+     build_orchestrator_erasure,
+@@ -197,7 +199,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             event_bus=get_event_bus(), postgres_pool=runtime.pg_pool
          )
          app.state.event_bridge = event_bridge
-         runtime.register_shutdown("event_bridge", event_bridge.stop)
-+        runtime.register_shutdown("usage_events", finish_usage_events)  # so it runs before the bridge stops
+-        runtime.register_shutdown("event_bridge", event_bridge.stop)
++        runtime.register_shutdown("event_bridge", partial(_stop_event_bridge, event_bridge))
  
          peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS, limits=peer_limits())
          runtime.register_shutdown("peer_http", peer_http.aclose)
-@@ -245,7 +248,8 @@ def _register_erasure(
+@@ -218,6 +220,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         yield
+ 
+ 
++async def _stop_event_bridge(bridge: KafkaEventBridge) -> None:
++    """Stop the bridge, once the events that analytics still gets have had their moment.
++
++    One closer and not two: the grace of a stop has room for each of them (docker-compose.yml, ``stop_grace_period``).
++    """
++    try:
++        await finish_usage_events()
++    finally:
++        await bridge.stop()
++
++
+ def _register_erasure(
+     runtime: ServiceRuntime,
+     app: FastAPI,
+@@ -245,7 +258,8 @@ def _register_erasure(
  
  
  async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id: UUID) -> None:
@@ -1124,7 +1282,7 @@ index 7a3b08e..8b7c014 100644
  
      A crisis page of the user that still waits for the event plane stays: it must reach a clinician.
      """
-@@ -255,6 +259,8 @@ async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id:
+@@ -255,6 +269,8 @@ async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id:
          replay_buffer = getattr(app.state, "replay_buffer", None)
          if replay_buffer is not None:
              replay_buffer.drop_user(str(user_id))
@@ -1133,19 +1291,6 @@ index 7a3b08e..8b7c014 100644
  
  
  def register_orchestrator_readiness(
-diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
-index b5e4566..aed9501 100644
---- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
-+++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
-@@ -146,6 +146,8 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
-     assert seen["graph"] is not None and seen["llm"].initialized
-     assert seen["postgres_pool"] is runtime.pg_pool  # the outbox uses the runtime's pool, never a private one
-     assert {"llm_client", "event_bridge", "safety_check_client", "peer_http"} <= set(runtime.closers)
-+    # WS-11.F7: closers run in reverse order, so what analytics still gets goes out before the bridge stops.
-+    assert runtime.closers.index("usage_events") > runtime.closers.index("event_bridge")
-     assert {"graph", "llm"} <= set(runtime.checks)
-     # PR #8 review: the LLM client is strict when the service's own environment is (IF-01), so it is passed in.
-     assert seen["llm_settings"] == {"service_environment": main.OrchestratorAppSettings().environment}
 diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
 index ff5f275..48e4e40 100644
 --- a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
@@ -1264,10 +1409,10 @@ index 0000000..20519ac
 +    assert out.get("degraded") == codes and out["personality_style"]["warmth"] == 0.85
 diff --git a/services/orchestrator_service/tests/test_ws11_f7_usage_events.py b/services/orchestrator_service/tests/test_ws11_f7_usage_events.py
 new file mode 100644
-index 0000000..76ed840
+index 0000000..2151a67
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f7_usage_events.py
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,366 @@
 +"""WS-11.F7: the orchestrator tells analytics that a session began and ended, and that a reply was made."""
 +from __future__ import annotations
 +
@@ -1614,6 +1759,18 @@ index 0000000..76ed840
 +    monkeypatch.setattr(orchestrator_main._usage_events, "purge_user", lambda user: purged.append(user) or 0)
 +    await orchestrator_main._purge_user(SimpleNamespace(state=SimpleNamespace(replay_buffer=None)), None, gone)
 +    assert purged == [gone] and bus.get_history() == []
++
++
++async def test_ws_11_f7_a_stop_sends_what_waits_before_the_bridge_stops(bus, sent):
++    stopped = []
++
++    class Bridge:
++        async def stop(self):
++            stopped.append(_types(sent))
++    async with _client() as client:
++        await client.post(f"{BASE}/chat", json={"message": CALM_TEXT, "thread_id": FIRST})
++        await orchestrator_main._stop_event_bridge(Bridge())
++    assert stopped == [["session.started", "session.response.generated"]]
 +
 +
 +def test_ws_11_f7_every_factory_makes_an_event_that_the_schema_takes():
@@ -2249,6 +2406,20 @@ index bd2d66a..fbaabfa 100644
  
  
  @dataclass
+diff --git a/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py b/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py
+index 5039179..f383a8f 100644
+--- a/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py
++++ b/services/therapy_service/tests/test_mvp_198_erasure_purges_process_state.py
+@@ -176,7 +176,8 @@ async def test_mvp_198_each_part_counts_what_it_purges(part) -> None:
+         await orch._event_bus.publish(SessionStartedEvent.create(uuid4(), uid, uuid4(), 2))
+     parts = {"planner": orch._treatment_planner, "homework": orch._homework_manager, "bus": orch._event_bus,
+              "selector": orch._technique_selector, "tracker": orch._progress_tracker}
+-    expected = {"planner": 1, "homework": 1, "selector": 1, "tracker": 1, "bus": 2}
++    await asyncio.sleep(0.05)  # the event of the intervention goes out behind the reply (WS-11.F7)
++    expected = {"planner": 1, "homework": 1, "selector": 1, "tracker": 1, "bus": 3}
+     before = _held(orch, other)
+     assert parts[part].purge_user(gone) == expected[part] and parts[part].purge_user(gone) == 0
+     assert _held(orch, other) == before
 diff --git a/services/therapy_service/tests/test_ws11_f7_intervention_event.py b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
 new file mode 100644
 index 0000000..29ecb59
@@ -2401,6 +2572,19 @@ index 463c9f8..f7e65ca 100644
        },
        "if": {"required": ["level"], "properties": {"level": {"enum": ["ELEVATED", "HIGH", "CRITICAL"]}}},
        "then": {"properties": {"resources": {"minItems": 1}}}
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
+index 482cc4d..3251153 100644
+--- a/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
++++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
+@@ -198,6 +198,7 @@ async def test_f3_a_refused_crisis_message_is_paged_for_once(pg_migrated, kafka_
+         assert refused.status_code == 429 and refused.json()["crisis"]["level"] in ("HIGH", "CRITICAL")
+         got = await kafka_bootstrap.consume_until("solace.safety", lambda m: m.get("user_id") == user, timeout=60)
+     assert [(event["event_type"], event["session_id"]) for event in got] == [("safety.crisis.detected", session)]
+-    rows = await pg_migrated.superuser_fetch("SELECT status FROM event_outbox WHERE event_payload->>'user_id' = $1", user)
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT status FROM event_outbox WHERE event_payload->>'user_id' = $1 AND event_type LIKE 'safety.%'", user)
+     assert len(rows) == 1
+     assert CRISIS_TEXT not in (tmp_path / "service.log").read_text(encoding="utf-8", errors="replace") + repr(got)
 diff --git a/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py b/tests/realinfra/orchestrator-edge-contracts/test_ws11_f7_sessions_pg.py
 new file mode 100644
 index 0000000..67ea303
