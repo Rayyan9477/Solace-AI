@@ -16882,7 +16882,7 @@ index 79a8737..af2cfaa 100644
          login = ("umask 077; printf 'postgres:5432:*:postgres:%s\\n' \"$(cat /run/secrets/POSTGRES_SUPERUSER_PASSWORD)\" > /tmp/p; "
                   "PGPASSFILE=/tmp/p psql -X -w -h {} 'sslmode={} replication=true dbname=postgres user=postgres' -c IDENTIFY_SYSTEM; rm /tmp/p")
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
-index 8b234e2..2c71ff0 100644
+index 8b234e2..2964b56 100644
 --- a/tests/deploy/test_mvp_037_backup_scripts.py
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
 @@ -11,11 +11,17 @@ import stat
@@ -16912,7 +16912,16 @@ index 8b234e2..2c71ff0 100644
               '[ -e "$STATE/server" ] || { echo "psql: error: synthetic reason" >&2; exit 2; }\n'
               # pg_switch_wal: Postgres ends the open segment and archives it, as its archive_command does
               'case "$*" in *pg_switch_wal*) cat "$STATE/open-name"; [ ! -e "$STATE/open" ] || [ -e "$STATE/archiver-hangs" ] ||\n'
-@@ -275,6 +281,73 @@ def test_the_agent_makes_a_base_and_ships_the_wal_encrypted(host):
+@@ -87,7 +93,7 @@ class Host:
+         self.ids = root / "solace" / KEY_IDS_FILE
+         self.material()
+         (self.secrets / "POSTGRES_SUPERUSER_PASSWORD").write_text(PASSWORD + "\n")
+-        (self.secrets / "postgres-ca.crt").write_text("synthetic CA\n")
++        (self.secrets / "postgres-ca.crt").write_bytes(_own_certificate(datetime(2040, 1, 1, tzinfo=UTC)))
+         self.server()
+         self.open_wal(1)
+         self.base_image(2)
+@@ -275,6 +281,74 @@ def test_the_agent_makes_a_base_and_ships_the_wal_encrypted(host):
          assert value not in host.log + (host.state / "base.log").read_text() + (host.state / "psql.log").read_text()
  
  
@@ -16958,6 +16967,7 @@ index 8b234e2..2c71ff0 100644
 +
 +def test_a_certificate_that_cannot_be_read_counts_as_ended(host):
 +    """Nobody would hear of its end: 0 fires the alert, and a missing line would not."""
++    (host.secrets / "postgres-ca.crt").write_text("synthetic CA\n")
 +    (host.state / "server.crt").write_text("-----BEGIN CERTIFICATE-----\nbm90IG9uZQ==\n-----END CERTIFICATE-----\n")
 +    host.agent()
 +    host.until(lambda: len(_expiries(host)) == 2, "no dates")
@@ -17073,6 +17083,28 @@ index 73a202d..81820df 100644
      at = [next(i for i, line in enumerate(block) if needle in line) for needle in order]
      assert at == sorted(at), block
      # the release before is in /opt/solace by now, and /opt/solace.old is gone
+diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
+index ea5b13c..c962663 100644
+--- a/tests/deploy/test_mvp_348_secrets_store.py
++++ b/tests/deploy/test_mvp_348_secrets_store.py
+@@ -799,7 +799,7 @@ def test_the_runbook_rotates_the_audit_key_with_the_retired_list():
+     assert "nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`" not in text
+     section = " ".join(re.split(r"\n#{2,3} ", text.split("\n### Rotate the audit key\n", 1)[1], maxsplit=1)[0].split())
+     for needle in ("AUDIT_HMAC_RETIRED_KEYS_JSON", "--force-recreate", "audit_runtime verify", "/app/docker/entrypoint.sh",
+-                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip",
++                   "unknown_key", "audit_chain_verify_failed", "(alerting.md#auditchainverifyfailed)", "6 years", "--expect-tip",
+                    "new escrow bundle for each custodian"):   # both values are key material (WS-03.10)
+         assert needle in section, needle
+ 
+@@ -890,7 +890,7 @@ def test_the_runbook_changes_the_database_passwords(generated_project):
+     # `docker compose` as the runbook writes it, on this project; its last line would start the whole stack
+     prelude = "docker() { shift; command " + " ".join(f"'{part}'" for part in project._cmd([])) + ' "$@"; }\n'
+     *lines, last = block.splitlines()
+-    assert last == "docker compose up -d --force-recreate"
++    assert last == "docker compose up -d --force-recreate --no-build"
+     res = subprocess.run(["bash", "-euc", prelude + "\n".join(lines)], cwd=REPO, env=_scrubbed_env(),  # noqa: S603, S607
+                          capture_output=True, text=True, timeout=600, check=False)
+     assert res.returncode == 0, res.stderr[-2000:]
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 index dbbe176..d211868 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py

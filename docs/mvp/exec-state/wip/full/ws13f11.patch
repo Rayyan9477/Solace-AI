@@ -68,7 +68,7 @@ index 0000000..3cb8975
 +      - name: Run the unit suites
 +        run: python scripts/ci/run_suites.py --tier unit
 diff --git a/Caddyfile b/Caddyfile
-index 82fce96..d6d8b2e 100644
+index 82fce96..1d65d19 100644
 --- a/Caddyfile
 +++ b/Caddyfile
 @@ -45,8 +45,11 @@
@@ -103,7 +103,7 @@ index 82fce96..d6d8b2e 100644
  (security_headers) {
      header {
          # HSTS for 6 months with preload (browsers ignore it on the plain-HTTP dev sites)
-@@ -112,27 +128,54 @@
+@@ -112,27 +128,51 @@
          max_size 1MB
      }
  
@@ -118,7 +118,7 @@ index 82fce96..d6d8b2e 100644
 +    # The matcher ignores the case and cleans the path, but the path goes on as it was sent, and the service limits
 +    # only what is spelled exactly. So any other spelling ends here. A body of 30000 bytes or more never gets to the
 +    # service, which allows 8 KB: it could fill its memory, and the service answers a slightly larger one with CORS.
-+    # max_size cuts off one of unknown length there.
++    # One of unknown length goes on, up to the 1 MB of the site: the limiter reads and drops it, or ends the connection.
 +    # Only the headers that the service reads go on, because thousands of small ones cost the pager its time and memory. That
 +    # ends WebSockets here too: the limiter counts HTTP only, and without its Upgrade header the request is an ordinary one.
 +    @crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*
@@ -144,9 +144,6 @@ index 82fce96..d6d8b2e 100644
 +        respond @other_spelling 404
 +        @too_large header_regexp Content-Length ^([3-9]\d|\d{3,})\d{3}$
 +        respond @too_large 413
-+        request_body {
-+            max_size 30000B
-+        }
 +        import find_absent Authorization
 +        import find_absent Origin
 +        import find_absent Access-Control-Request-Method
@@ -345,18 +342,19 @@ index 222f7c3..e36d61f 100644
  ### 11.11 How to change the lexicon
  
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index b5e6572..6aece15 100644
+index b5e6572..e6be21e 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -163,6 +163,15 @@ the level of the plan is.
+@@ -163,6 +163,16 @@ the level of the plan is.
    lookups of the on-call list and care team pass the request limit of
    user-service. Those pages then go to the fallback mailbox, not to the
    on-call clinicians.
 +- The public crisis-alert routes allow 60 requests a minute for one address
 +  (links) or one user (by id). A flood from very many addresses can still make
 +  the links answer "try again" and the pages come later. So can one address
-+  that keeps more than about 4,500 requests open: each step of a page then
-+  takes some seconds. A clinician who signs in can still acknowledge by id.
++  that keeps more than about 4,500 requests open, or that sends some hundred
++  Mbit/s of bodies over 128 KB without stating their length: each step of a page
++  then takes some seconds. A clinician who signs in can still acknowledge by id.
 +- While Redis is down, nobody can sign in or renew a session. The links in the
 +  pages work without one, but each address gets 60 of them a minute at first
 +  and 300 after five seconds. Behind an address that asks for more, only a
@@ -3104,7 +3102,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..1d685b1 100644
+index 4eaa41b..bfdc94a 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -20,6 +20,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -3163,8 +3161,8 @@ index 4eaa41b..1d685b1 100644
 +MAX_HELD_REFUSAL_BYTES = 160 * 1024 * 1024
 +_HELD_REQUEST_BYTES = 32 * 1024
 +_HELD_HEADER_BYTES = 200  # for one header, besides its text
-+# The body of a request that is held is read and dropped. A longer one is not held. The edge lets none through (Caddyfile).
-+_MAX_HELD_BODY_BYTES = 32 * 1024
++# The body of a request that is held is read and dropped, so it takes no memory. One that is longer than this is not held.
++_MAX_HELD_BODY_BYTES = 128 * 1024
 +
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
@@ -4286,10 +4284,10 @@ index 0000000..52b9859
 +        assert resolved.status_code == 200, f"resolve: HTTP {resolved.status_code}"
 diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
 new file mode 100644
-index 0000000..6538288
+index 0000000..005757a
 --- /dev/null
 +++ b/tests/realinfra/notification-alert-delivery/test_ws13_f11_browser_through_the_edge.py
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,334 @@
 +"""WS-13.F11: the browser app reaches the crisis alerts through the repository's Caddyfile in the pinned image.
 +
 +Behind it runs the app of notification-service as ``main`` builds it, on a port of this host, with its stores in memory.
@@ -4480,11 +4478,12 @@ index 0000000..6538288
 +
 +HOLD_BACK_THE_LAST_BYTE = """
 +import asyncio, sys
-+port, count, size, path = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
++port, count, size, path, length = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
++length = f"Content-Length: {size}\\r\\n\\r\\n" if length == "stated" else f"Transfer-Encoding: chunked\\r\\n\\r\\n{size:x}\\r\\n"
 +async def one():
 +    try:
 +        _, writer = await asyncio.open_connection("127.0.0.1", port)
-+        writer.write(f"POST {path} HTTP/1.1\\r\\nHost: api.localhost:8088\\r\\nContent-Length: {size}\\r\\n\\r\\n".encode() + b"x" * (size - 1))
++        writer.write(f"POST {path} HTTP/1.1\\r\\nHost: api.localhost:8088\\r\\n{length}".encode() + b"x" * (size - 1))
 +        await asyncio.wait_for(writer.drain(), 10)
 +        return writer
 +    except (OSError, TimeoutError):
@@ -4500,7 +4499,8 @@ index 0000000..6538288
 +    return int(re.search(r"^VmRSS:\s+(\d+) kB", Path("/proc/self/status").read_text(encoding="ascii"), re.MULTILINE)[1]) // 1024
 +
 +
-+async def test_refusals_that_are_held_back_do_not_fill_the_memory(edge) -> None:
++@pytest.mark.parametrize("length", ["stated", "unknown"])
++async def test_refusals_that_are_held_back_do_not_fill_the_memory(edge, length) -> None:
 +    """3000 bodies of an address that is already over its limit. The service runs in this process, its limit is 512 MB."""
 +    client, _ = edge
 +    path = f"{ALERTS}/{uuid4()}/acknowledge"
@@ -4508,7 +4508,7 @@ index 0000000..6538288
 +    assert codes[-1] == 429
 +    before = most = _rss_mb()
 +    flood = await asyncio.create_subprocess_exec(sys.executable, "-c", HOLD_BACK_THE_LAST_BYTE, str(client.base_url.port), "3000",
-+                                                 "990000", path)
++                                                 "990000", path, length)
 +    while flood.returncode is None:
 +        most = max(most, _rss_mb())
 +        await asyncio.sleep(0.05)
@@ -4568,6 +4568,7 @@ index 0000000..6538288
 +    "links": (2000, f"GET {ALERTS}/ack/x", {}, ""),
 +    "one-byte-of-unknown-length": (2000, ACKNOWLEDGE, {"Transfer-Encoding": "chunked"}, "1\r\nx\r\n0\r\n\r\n"),
 +    "link-with-one-byte-of-unknown-length": (2000, f"GET {ALERTS}/ack/x", {"Transfer-Encoding": "chunked"}, "1\r\nx\r\n0\r\n\r\n"),
++    "33-kb-of-unknown-length": (2000, ACKNOWLEDGE, {"Transfer-Encoding": "chunked"}, f"8235\r\n{'x' * 33333}\r\n0\r\n\r\n"),
 +    "body-of-29-kb": (2000, ACKNOWLEDGE, {"Content-Length": "29000"}, "x" * 29000),
 +    "preflight": (3000, f"OPTIONS {ALERTS}/x/acknowledge", PREFLIGHT, ""),
 +}
@@ -4952,7 +4953,7 @@ index 881f63d..0ffde66 100644
 +    assert (await raising.get(ep.alert_id)).last_update_sent_at is None
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
-index 0000000..b6a1907
+index 0000000..6c05134
 --- /dev/null
 +++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 @@ -0,0 +1,331 @@
@@ -5225,9 +5226,9 @@ index 0000000..b6a1907
 +
 +
 +@pytest.mark.parametrize("request_,kilobytes", [
-+    ({}, 36), ({"content": lambda: _bytes(1000)}, 36), ({"headers": {"content-length": "8192"}}, 36),
++    ({}, 36), ({"content": lambda: _bytes(1000)}, 36), ({"content": lambda: _bytes(100_000)}, 36), ({"headers": {"content-length": "8192"}}, 36),
 +    ({"headers": {"x-long": "y" * 20_000}}, 76), ({"headers": {f"h{n}": "" for n in range(100)}}, 58)],
-+    ids=["nothing", "a small body of unknown length", "a small body", "long headers", "many headers"])
++    ids=["nothing", "a small body of unknown length", "a large one", "a small body", "long headers", "many headers"])
 +async def test_only_so_many_refusals_are_held_and_the_others_go_out_at_once(used_up, monkeypatch, request_, kilobytes):
 +    """Each one takes memory while it waits, with its headers: without a limit a flood of them got the process killed. The
 +    body takes none, however its length is stated, because it is read and dropped."""
@@ -5239,9 +5240,9 @@ index 0000000..b6a1907
 +        assert {close for spent, _, close in answers if spent < 1.0} == {"close"}
 +
 +
-+@pytest.mark.parametrize("request_", [{"headers": {"content-length": "990000"}}, {"content": lambda: _bytes(40_000)}])
-+async def test_a_refusal_with_a_large_body_is_not_held(used_up, request_):
-+    """The server would read ahead of it. The answer ends the connection, so nothing more of it is read."""
++@pytest.mark.parametrize("request_", [{"headers": {"content-length": "990000"}}, {"content": lambda: _bytes(200_000)}])
++async def test_a_refusal_with_a_very_large_body_is_not_held(used_up, request_):
++    """The answer ends the connection, so nothing more of the body is read."""
 +    for spent, status, close in await _at_once(used_up, 3, **request_):
 +        assert (spent < 1.0, status, close) == (True, 429, "close")
 +

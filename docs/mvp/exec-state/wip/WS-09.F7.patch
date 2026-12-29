@@ -159,10 +159,10 @@ index e014b82..08863f6 100644
  | `llm_bad_response` | The answer of the language model could not be read. The reply is simpler | Show the reply |
 diff --git a/docs/mvp/exec-state/reports/WS-09.F7-report.md b/docs/mvp/exec-state/reports/WS-09.F7-report.md
 new file mode 100644
-index 0000000..ec39b48
+index 0000000..d567cf2
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-09.F7-report.md
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,113 @@
 +# WS-09.F7 report: the LLM on Bedrock
 +
 +Base tree `c1b74f8406baeb386789465691098eaada607aa8`. No AWS call was made and no credentials were used.
@@ -202,7 +202,36 @@ index 0000000..ec39b48
 +   A dev live case for a cut and a filtered reply is in `tests/e2e/test_w2_chat_journey.py`.
 +7. **Operator**: alert `LlmAnswersLost` with a runbook section and promtool cases; `DEPLOY.md` 0.4 has a model check in the shape of our client.
 +
-+@@RESULTS@@
++## RED, then GREEN
++
++| Tests (new unless said) | RED | GREEN |
++|---|---|---|
++| `tests/integration/phi-codec-audit-llm/test_ws09_f7_replies_and_settings.py` | 30 failed, 7 passed | 37 passed |
++| `services/orchestrator_service/tests/test_ws09_f7_chat_prompt.py` | 10 failed, 5 passed (run after the client part was done, so 3 of the 4 cut cases were green already) | 15 passed |
++| `services/orchestrator_service/tests/test_ws09_f7_lost_llm_answers.py` | 5 failed, 11 passed | 16 passed |
++| `services/safety_service/tests/test_ws09_f7_lost_llm_layer.py` | 24 failed | 25 passed (one case came after the mutation round) |
++| `services/therapy_service/tests/test_ws09_f7_llm_replies.py` | 9 failed, 2 passed | 12 passed |
++| `services/diagnosis_service/tests/test_ws09_f7_llm_lost_replies.py` | 3 failed, 3 passed | 6 passed |
++| `tests/deploy/test_d04_llm_provider_env.py -k ws09_f7` | 4 failed | 4 passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` (alert, runbook, promtool) | 2 failed | 200 passed with containers |
++| `tests/clinical/test_ws12_f2_clinical_record.py` | 1 failed | 168 passed |
++| `tests/solace_testing/test_mvp_039_fake_llm.py` | 12 failed | all passed |
++
++The two therapy cases "every turn once" were written after the shared code, so their RED is a mutation: without the history argument 1 fails, and
++without the look at the found turns 1 fails. Mutation round on a copy: 17 mutants, 16 killed at once; the survivor (a lost reply that stays
++reliable) got its own case and is killed now.
++
++## Regression (one process at a time)
++
++- `services/orchestrator_service/tests`: 9219 passed, 1 failed: the table of degraded codes (`test_mvp_072_client_contract.py`) did not know the new code. Its helper
++  now reads the list of the code; that file and the two new ones: 60 passed.
++- `services/safety_service/tests`: 2325 passed, 1 skipped. `services/therapy_service/tests`, whole: 3064 passed. Diagnosis `-k llm`: 1560. Personality `-k llm`: 42.
++  Memory `-k context`: 340.
++- `tests/solace_testing`: 1373. `tests/contracts`: 142. `tests/integration`: 472. `tests/deploy -k "llm or bedrock or env"`: 252 passed, 4 skipped; the runbook, docs and AWS
++  access files: 257 passed, 3 skipped. `tests/bootstrap/test_service_conformance.py`: 21.
++- With containers: the fake LLM image (`test_mvp_039_component_fixtures.py -k llm`): 7 passed.
++- `tests/build` (extra): 464 passed, 11 failed, none from this change: ten `test_f4_built_image...` cases (a plain `docker build` does not work in this VM) and
++  `test_mvp_008_...[.venv/x]` (`.venv` is a link here). Earlier reports name the same eleven (WS-12.7, WS-16.F1).
 +
 +## Proposed rulings
 +
@@ -226,6 +255,7 @@ index 0000000..ec39b48
 +  `therapy test_llm_client`, `test_mvp_030_183`, `test_strict_llm_crisis_escalation`.
 +- `test_mvp_d04` (2 cases) and `test_mvp_205` (1) keep their exact request by asking for the old settings (`send_temperature=True, reasoning_tokens=0`).
 +- `pinned_context` of the therapy fakes takes the history: `test_mvp_098`, `195`, `198`; `194` imports the note from its new place.
++- `test_mvp_072_client_contract.py`: its list of codes also reads `_LOST_LAYER_CODES`.
 +- One assertion changed: `test_mvp_073_memory_context_stays_apart_from_the_history` pinned the fault itself (memory text in `context=`, which is our own
 +  prompt). It now asks for the text as pinned data with the role user.
 +
@@ -247,10 +277,10 @@ index 0000000..ec39b48
 +  rebuild, because the fake LLM changed.
 +- The effect of the crisis instructions on a real model.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
-index a11a252..593aaee 100644
+index a11a252..295a45a 100644
 --- a/docs/runbooks/alerting.md
 +++ b/docs/runbooks/alerting.md
-@@ -440,6 +440,27 @@ Do the same when you give a stop more time than usual (`stop -t`). Afterwards lo
+@@ -440,6 +440,29 @@ Do the same when you give a stop more time than usual (`stop -t`). Afterwards lo
  
  **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
  
@@ -264,7 +294,9 @@ index a11a252..593aaee 100644
 +| `truncated` | The reply was cut: there was no room, or a model that thinks spent it on its reasoning. |
 +| `stopped` | A filter, a guardrail or a refusal of the model ended the reply. |
 +| `timeout`, `provider_error` | Bedrock was too slow, or answered with an error. |
-+| `empty_response`, `empty`, `invalid_response`, `error` | The reply had no text, or could not be read. |
++| `empty_response`, `empty`, `invalid_response` | The reply had no text, or could not be read. |
++| `error` | A fault in our own code around the call. The field `error_type` in the log of the service names it. |
++| `disabled`, `not_configured`, `unavailable` | The LLM is switched off or has no model. This alert does not count them. `therapy-service` writes `unavailable` for both. |
 +
 +**First checks**
 +
@@ -571,16 +603,19 @@ index 9cfc0ac..5e9330b 100644
              result.degraded.append("llm_unavailable")
 diff --git a/services/diagnosis_service/tests/test_ws09_f7_llm_lost_replies.py b/services/diagnosis_service/tests/test_ws09_f7_llm_lost_replies.py
 new file mode 100644
-index 0000000..029b918
+index 0000000..65d3b57
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_ws09_f7_llm_lost_replies.py
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,48 @@
 +"""WS-09.F7: a reply that was cut or stopped is no answer for diagnosis, but a risk that it has named still counts."""
 +from __future__ import annotations
 +
 +import pytest
 +
-+from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
 +from services.shared.infrastructure.llm_client import LLMUnavailableError
 +
 +MESSAGE = "It has been like that since the spring"
@@ -889,10 +924,10 @@ index a3e5af4..f56833c 100644
  
 diff --git a/services/orchestrator_service/tests/test_ws09_f7_chat_prompt.py b/services/orchestrator_service/tests/test_ws09_f7_chat_prompt.py
 new file mode 100644
-index 0000000..3338a39
+index 0000000..f21e798
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws09_f7_chat_prompt.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,170 @@
 +"""WS-09.F7: the request that the plain chat really sends: stored words are data, each turn is in it once, and the model is
 +told of a crisis. Judged on the built Bedrock request, not on a keyword argument."""
 +from __future__ import annotations
@@ -906,7 +941,10 @@ index 0000000..3338a39
 +
 +from services.memory_service.src.domain.context_assembler import ContextAssembler
 +from services.orchestrator_service.src.agents.chat_agent import CHAT_SYSTEM_PROMPT, ChatAgent
-+from services.orchestrator_service.src.langgraph.state_schema import MessageEntry, create_initial_state
++from services.orchestrator_service.src.langgraph.state_schema import (
++    MessageEntry,
++    create_initial_state,
++)
 +from services.shared.infrastructure.llm_client import (
 +    LLM_SYSTEM_PROMPTS,
 +    BedrockSettings,
@@ -1062,10 +1100,10 @@ index 0000000..3338a39
 +    assert second > first
 diff --git a/services/orchestrator_service/tests/test_ws09_f7_lost_llm_answers.py b/services/orchestrator_service/tests/test_ws09_f7_lost_llm_answers.py
 new file mode 100644
-index 0000000..d3bd97e
+index 0000000..6623a8d
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws09_f7_lost_llm_answers.py
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,92 @@
 +"""WS-09.F7: what the orchestrator does with a safety check, or an intent, that lost the LLM."""
 +from __future__ import annotations
 +
@@ -1077,7 +1115,10 @@ index 0000000..d3bd97e
 +
 +from services.orchestrator_service.src.agents.safety_agent import SafetyAgent
 +from services.orchestrator_service.src.langgraph import crisis_screen as cs
-+from services.orchestrator_service.src.langgraph.state_schema import IntentType, create_initial_state
++from services.orchestrator_service.src.langgraph.state_schema import (
++    IntentType,
++    create_initial_state,
++)
 +from services.orchestrator_service.src.langgraph.supervisor import SupervisorAgent
 +from services.safety_service.src.domain.crisis_detector import LLM_LAYER_LOST
 +from services.shared.infrastructure.llm_client import LLMUnavailableError
@@ -1365,10 +1406,10 @@ index db8877d..ff8ab86 100644
      await client.initialize()
 diff --git a/services/safety_service/tests/test_ws09_f7_lost_llm_layer.py b/services/safety_service/tests/test_ws09_f7_lost_llm_layer.py
 new file mode 100644
-index 0000000..b577efe
+index 0000000..f2c4b9d
 --- /dev/null
 +++ b/services/safety_service/tests/test_ws09_f7_lost_llm_layer.py
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,126 @@
 +"""WS-09.F7: a safety check that loses its LLM layer counts it and says so; the level of the other layers stands."""
 +import asyncio
 +from uuid import uuid4
@@ -1380,7 +1421,10 @@ index 0000000..b577efe
 +from prometheus_client import REGISTRY
 +
 +from services.safety_service.src.api import router
-+from services.safety_service.src.domain.escalation import EscalationManager, InMemoryEscalationRepository
++from services.safety_service.src.domain.escalation import (
++    EscalationManager,
++    InMemoryEscalationRepository,
++)
 +from services.safety_service.src.domain.factory import build_crisis_detector
 +from services.safety_service.src.domain.service import SafetyService, SafetyServiceSettings
 +from services.safety_service.src.ml.llm_assessor import LLMAssessor, LLMAssessorConfig
@@ -1473,6 +1517,12 @@ index 0000000..b577efe
 +def test_ws09_f7_a_lost_reply_never_vouches_for_calm():
 +    body, _ = _check(_Client(error=LLMUnavailableError("stopped", partial_text=WHOLE % ("NONE", 0.0))), HOPELESS)
 +    assert body["level"] == "ELEVATED" and body["degraded"] == [CODE]
++
++
++async def test_ws09_f7_a_lost_reply_is_unreliable_also_when_it_reads_like_a_whole_one():
++    client = _Client(error=LLMUnavailableError("stopped", partial_text=WHOLE % ("HIGH", 0.8)))
++    assessment = await LLMAssessor(LLMAssessorConfig(_env_file=None), unified_llm_client=client).assess(CALM)
++    assert (assessment.risk_level.value, assessment.reliable, assessment.lost) == ("HIGH", False, True)
 +
 +
 +@pytest.mark.parametrize("client", [_Client(reply=WHOLE % ("NONE", 0.1)), _Client(reply='{"risk_level": "LOW", "risk_score": 0.3}')],
@@ -1903,7 +1953,7 @@ index 0000000..690e046
 +
 +__all__ = ["BACKGROUND_NOTE", "crisis_prompt", "memory_messages"]
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..13888ee 100644
+index c648063..2ca8502 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -1411,7 +1411,7 @@ class TherapyOrchestrator(ServiceBase):
@@ -1923,17 +1973,23 @@ index c648063..13888ee 100644
                  ),
                  timeout=time_left(),
              )
-@@ -2379,7 +2380,9 @@ class TherapyOrchestrator(ServiceBase):
+@@ -2379,11 +2380,14 @@ class TherapyOrchestrator(ServiceBase):
              reason = "empty"
          except LLMUnavailableError as e:
              error_type = type(e).__name__
 -            reason = {"timeout": "timeout", "empty_response": "empty"}.get(e.reason, "unavailable")
 +            # A reply that was cut or filtered is no answer, so nothing of it is shown or stored (WS-09.F7).
-+            reason = {"empty_response": "empty", **{code: code for code in (
-+                "timeout", "truncated", "stopped", "setting_refused")}}.get(e.reason, "unavailable")
++            # ``unavailable`` is only an LLM that is switched off: the alert LlmAnswersLost leaves it out.
++            reason = {"empty_response": "empty", "not_configured": "unavailable", "disabled": "unavailable"}.get(
++                e.reason, e.reason)
          except TimeoutError as e:
              error_type, reason = type(e).__name__, "timeout"
          except Exception as e:
+-            error_type, reason = type(e).__name__, "unavailable"
++            error_type, reason = type(e).__name__, "error"
+ 
+         # The type only: an error can quote the message.
+         logger.warning("llm_generation_failed_using_fallback", reason=reason, error_type=error_type)
 diff --git a/services/therapy_service/src/infrastructure/__init__.py b/services/therapy_service/src/infrastructure/__init__.py
 index 880affa..df18e49 100644
 --- a/services/therapy_service/src/infrastructure/__init__.py
@@ -2067,9 +2123,27 @@ index 3e9b7c1..6373fd4 100644
  
          response = await client.generate_with_fallback(
 diff --git a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
-index 5fa9680..c7c8400 100644
+index 5fa9680..9dc3eb1 100644
 --- a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
 +++ b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
+@@ -44,7 +44,7 @@ class _LLMDown:
+     is_available = True
+ 
+     async def generate(self, **kwargs):
+-        raise LLMUnavailableError("provider down")
++        raise LLMUnavailableError("provider_error")
+ 
+ 
+ class _LLMEmpty(_LLMDown):
+@@ -125,7 +125,7 @@ def _fallbacks(reason: str) -> float:
+ 
+ 
+ def _all_fallbacks() -> dict[str, float]:
+-    return {reason: _fallbacks(reason) for reason in ("unavailable", "empty", "timeout")}
++    return {reason: _fallbacks(reason) for reason in ("unavailable", "empty", "timeout", "provider_error", "error")}
+ 
+ 
+ def _settings(max_ms: int, **kwargs) -> TherapyOrchestratorSettings:
 @@ -221,7 +221,7 @@ async def test_mvp_098_an_escalation_during_the_turn_reaches_the_fallback(when)
                  escalate()
              return MemoryContext()
@@ -2079,6 +2153,33 @@ index 5fa9680..c7c8400 100644
              return []
  
      class _LLM(_LLMRecording):
+@@ -406,10 +406,10 @@ async def test_d06_the_check_in_of_an_elevated_turn_lists_the_resources_once() -
+ @pytest.mark.asyncio
+ async def test_mvp_200_llm_failure_is_reported_and_counted() -> None:
+     orch, _, uid, start = await _started(_LLMDown())
+-    before = _fallbacks("unavailable")
++    before = _fallbacks("provider_error")
+     result = await orch.process_message(start.session_id, uid, "Work was stressful this week", [])
+     assert result.degraded == ["llm_unavailable"]
+-    assert orch.stats["llm_fallbacks"] == 1 and _fallbacks("unavailable") == before + 1
++    assert orch.stats["llm_fallbacks"] == 1 and _fallbacks("provider_error") == before + 1
+ 
+ 
+ @pytest.mark.asyncio
+@@ -424,11 +424,11 @@ async def test_mvp_200_missing_or_empty_llm_is_a_reported_fallback(llm) -> None:
+     (None, "unavailable", "llm_unavailable"),
+     (_LLMRaises(LLMUnavailableError("not_configured")), "unavailable", "llm_unavailable"),
+     (_LLMRaises(LLMUnavailableError("disabled")), "unavailable", "llm_unavailable"),
+-    (_LLMRaises(LLMUnavailableError("provider_error")), "unavailable", "llm_unavailable"),
++    (_LLMRaises(LLMUnavailableError("provider_error")), "provider_error", "llm_unavailable"),
+     (_LLMRaises(LLMUnavailableError("empty_response")), "empty", "llm_unavailable"),
+     (_LLMRaises(LLMUnavailableError("timeout")), "timeout", "llm_timeout"),
+     (_LLMRaises(TimeoutError()), "timeout", "llm_timeout"),
+-    (_LLMRaises(RuntimeError("PHI-MARK")), "unavailable", "llm_unavailable"),
++    (_LLMRaises(RuntimeError("PHI-MARK")), "error", "llm_unavailable"),
+     (_LLMRecording(""), "empty", "llm_unavailable"),
+     (_LLMRecording(" \n"), "empty", "llm_unavailable"),
+     (_LLMRecording(None), "empty", "llm_unavailable"),
 diff --git a/services/therapy_service/tests/test_mvp_194_memory_context_contract.py b/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
 index a19fbe2..739a193 100644
 --- a/services/therapy_service/tests/test_mvp_194_memory_context_contract.py
@@ -2136,25 +2237,39 @@ index adefa31..82e5e32 100644
      def clear_cache(self, user_id=None) -> None:
 diff --git a/services/therapy_service/tests/test_ws09_f7_llm_replies.py b/services/therapy_service/tests/test_ws09_f7_llm_replies.py
 new file mode 100644
-index 0000000..8a775bc
+index 0000000..57836ee
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws09_f7_llm_replies.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,189 @@
 +"""WS-09.F7: therapy never shows or stores a reply that was cut or filtered, and a turn goes to the LLM once."""
 +from __future__ import annotations
 +
-+from datetime import UTC, datetime, timedelta
++import re
++from pathlib import Path
 +from types import SimpleNamespace
 +from uuid import uuid4
 +
 +import pytest
++import yaml
++from botocore.exceptions import ClientError
 +from prometheus_client import REGISTRY
 +
-+from services.shared.infrastructure.llm_client import BedrockSettings, LLMClientSettings, UnifiedLLMClient
-+from services.therapy_service.src.domain.service import TherapyOrchestrator, TherapyOrchestratorSettings
++from services.shared.infrastructure.llm_client import (
++    BedrockSettings,
++    LLMClientSettings,
++    LLMUnavailableError,
++    UnifiedLLMClient,
++)
++from services.therapy_service.src.domain.service import (
++    TherapyOrchestrator,
++    TherapyOrchestratorSettings,
++)
 +from services.therapy_service.src.domain.session_manager import SessionManager
 +from services.therapy_service.src.domain.technique_selector import TechniqueSelector
-+from services.therapy_service.src.infrastructure.context_assembler import ContextAssembler, MemoryContext
++from services.therapy_service.src.infrastructure.context_assembler import (
++    ContextAssembler,
++    MemoryContext,
++)
 +from services.therapy_service.src.schemas import RiskLevel, SessionPhase
 +from solace_clinical import crisis_resources, screen_text
 +
@@ -2175,7 +2290,10 @@ index 0000000..8a775bc
 +
 +    def converse(self, **request):
 +        self.requests.append(request)
-+        text, stop = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
++        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
++        if isinstance(reply, Exception):
++            raise reply
++        text, stop = reply
 +        return {"output": {"message": {"role": "assistant", "content": [{"text": text}]}}, "stopReason": stop}
 +
 +
@@ -2228,6 +2346,48 @@ index 0000000..8a775bc
 +    result, kept, stats = await _turn(bedrock)
 +    assert result.response_text == WHOLE and result.degraded == [] and "FRAGMENT" not in kept
 +    assert (stats["llm_responses"], stats["llm_fallbacks"]) == (1, 0)
++
++
++def _alert_reasons():
++    """The reasons that the alert LlmAnswersLost counts."""
++    rules = yaml.safe_load((Path(__file__).resolve().parents[3] / "infrastructure/prometheus/rules/solace.yml").read_text())
++    [expr] = [rule["expr"] for group in rules["groups"] for rule in group["rules"] if rule["alert"] == "LlmAnswersLost"]
++    return set(re.search(r'reason=~"([^"]+)"', expr)[1].split("|"))
++
++
++def _all_fallbacks():
++    return {sample.labels["reason"]: sample.value for metric in REGISTRY.collect() for sample in metric.samples
++            if sample.name == "solace_llm_fallback_total" and sample.labels["service"] == "therapy-service"}
++
++
++async def _counted(bedrock):
++    """The reasons that one turn counts."""
++    before = _all_fallbacks()
++    result, _, stats = await _turn(bedrock)
++    assert result.success and result.response_text and result.degraded and stats["llm_fallbacks"] == 1
++    return {reason: value - before.get(reason, 0) for reason, value in _all_fallbacks().items() if value != before.get(reason, 0)}
++
++
++@pytest.mark.parametrize("code", ["ThrottlingException", "AccessDeniedException", "ResourceNotFoundException", "InternalServerException"])
++async def test_ws09_f7_an_error_of_the_provider_is_counted_as_one(code):
++    bedrock = _Bedrock(ClientError({"Error": {"Code": code, "Message": "synthetic"}}, "Converse"))
++    assert await _counted(bedrock) == {"provider_error": 1} and "provider_error" in _alert_reasons()
++
++
++@pytest.mark.parametrize(("error", "is_off"), [
++    *((LLMUnavailableError(reason), False) for reason in (
++        "timeout", "provider_error", "setting_refused", "empty_response", "truncated", "stopped")),
++    (TimeoutError(), False), (RuntimeError("synthetic"), False),
++    (LLMUnavailableError("not_configured"), True), (LLMUnavailableError("disabled"), True),
++], ids=lambda value: value if isinstance(value, bool) else getattr(value, "reason", type(value).__name__))
++async def test_ws09_f7_the_alert_sees_every_failure_and_not_an_llm_that_is_off(error, is_off, monkeypatch):
++    async def generate(*_, **__):
++        raise error
++
++    monkeypatch.setattr(UnifiedLLMClient, "generate", generate)
++    counted = await _counted(_Bedrock((WHOLE, "end_turn")))
++    assert list(counted.values()) == [1]
++    assert counted.keys() <= {"unavailable"} if is_off else counted.keys() <= _alert_reasons()
 +
 +
 +def _context(turns):

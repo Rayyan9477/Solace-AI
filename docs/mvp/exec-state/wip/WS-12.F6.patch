@@ -227,7 +227,7 @@ index 4aab7ee..9d8acb8 100644
  #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
  LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index 49e3014..4766f67 100644
+index 49e3014..5076ecc 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -6,24 +6,28 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -322,7 +322,7 @@ index 49e3014..4766f67 100644
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
  #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
-@@ -177,6 +219,36 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
+@@ -177,6 +219,37 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
  #: no act back (fix round 2). "Rather not" stays as it is.
  _RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very|much|far|way|a lot|really|honestly|just|frankly|infinitely"
                            r"|(?:a |one )?(?:\d{2,}|hundred|thousand|million) times)){0,3} (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
@@ -349,7 +349,8 @@ index 49e3014..4766f67 100644
 +_GONE = r"(?:(?<=has )|(?<=have )|(?<=had )|(?<='ve )|(?<=\bive )|(?<='d )|(?<=\bi ))gone"
 +_DONE = "over-?dosed|od'?d|killed|hanged|hung|shot|cut|slit|hurt|harmed|taken|took|swallowed|drunk|tried|jumped|drowned|poisoned|stabbed|strangled"
 +_JOINED_GOING = re.compile(
-+    rf"\b(?:(?:(?:go|went|{_GONE})(?: ahead)?(?: {_GOING_PLACE})?|(?:head|run|walk|drive|come|headed|ran|walked|drove|came) {_GOING_PLACE})"
++    r"\b(?=[cdghrw])(?:"  # the first letters of all of them: most words are passed at once
++    rf"(?:(?:go|went|{_GONE})(?: ahead)?(?: {_GOING_PLACE})?|(?:head|run|walk|drive|come|headed|ran|walked|drove|came) {_GOING_PLACE})"
 +    rf"(?: (?:{_GOING_TIME}))? {_GOING_JOINT}(?=[a-z])"
 +    rf"|(?:(?<='s )|(?<=hes ))gone(?: ahead)?(?: {_GOING_PLACE})?(?: (?:{_GOING_TIME}))? {_GOING_JOINT}(?=(?:{_DONE})\b)"
 +    rf"|go(?: ahead)? (?=(?:{_GONE_FOR})\b)"
@@ -359,7 +360,7 @@ index 49e3014..4766f67 100644
  _POLITE_WORDS = frozenset({"like", "love", "prefer", "rather", "sooner", "ready"})
  #: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
  #: are real words and are not read as contractions here.
-@@ -231,7 +303,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
+@@ -231,7 +304,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
  _LONE_HEDGES = frozenset(word for word in HEDGE_WORDS + EXPLETIVES if " " not in word) - {"just", "simply", "ever",
                                                                                           "damn", "bloody"}
  _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
@@ -370,7 +371,7 @@ index 49e3014..4766f67 100644
  #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
  _WORD_EDGES = str.maketrans(dict.fromkeys("\"()[]{}<>*_~/|\\+=&%#-", " "))
  _WORD_CHAR = re.compile(r"[^\W_]")
-@@ -264,10 +338,17 @@ class ScreenResult:
+@@ -264,10 +339,17 @@ class ScreenResult:
      lexicon_version: str
  
  
@@ -389,7 +390,7 @@ index 49e3014..4766f67 100644
          return " "
      if category[0] == "M" or category in ("Co", "Cn"):
          return ""
-@@ -297,7 +378,8 @@ def _normalize(text: str) -> str:
+@@ -297,7 +379,8 @@ def _normalize(text: str) -> str:
  
  
  def screening_form(text: str) -> str:
@@ -399,7 +400,7 @@ index 49e3014..4766f67 100644
      return _fold(_normalize(mark_line_breaks(text)))
  
  
-@@ -311,18 +393,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+@@ -311,18 +394,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
  
  def _mark_inner_symbols(match: re.Match[str]) -> str:
      """One mark for the symbols between two letters; other characters stay."""
@@ -445,7 +446,7 @@ index 49e3014..4766f67 100644
  
  
  def _fold(normalized: str) -> str:
-@@ -418,7 +521,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
+@@ -418,7 +522,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
          words = set(clause.translate(_WORD_EDGES).split(" "))
          if _PLAIN_TRIGGERS.isdisjoint(words) and "'" not in clause:
              continue
@@ -459,7 +460,7 @@ index 49e3014..4766f67 100644
              copy = copy.strip()
              if copy and copy not in seen:
                  added[copy] = None
-@@ -445,7 +553,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
+@@ -445,7 +554,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
              goes_on = _DREAM_LEAD.match(clause) is None and _AFTER_A_DREAM.fullmatch(clause) is None
  
  
@@ -469,7 +470,7 @@ index 49e3014..4766f67 100644
      """The two texts that are screened: the message as written, and every clause that another reading of it adds.
  
      The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form, the ``repaired`` copies
-@@ -453,12 +562,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -453,12 +563,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
      not be screened again (W123-S4-ENG-2).
      """
@@ -488,7 +489,7 @@ index 49e3014..4766f67 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -470,12 +582,14 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -470,12 +583,14 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      return variants
  
  
@@ -508,7 +509,7 @@ index 49e3014..4766f67 100644
      if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
          return True  # "I don't know if I can not ..."
      for before in reversed(tokens[:position]):
-@@ -486,8 +600,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
+@@ -486,8 +601,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
      return False
  
  
@@ -519,7 +520,7 @@ index 49e3014..4766f67 100644
          return False
      after = tokens[position + 1:position + 3]
      if after and after[0] in AFFIRMING_FRAMES:
-@@ -496,8 +610,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
+@@ -496,8 +611,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
  
  
  def split_clauses(text: str) -> list[str]:
@@ -530,7 +531,7 @@ index 49e3014..4766f67 100644
  
  
  class _Variant:
-@@ -599,18 +713,22 @@ class _Variant:
+@@ -599,18 +714,22 @@ class _Variant:
          clause_start = self.starts[index]
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
@@ -558,7 +559,7 @@ index 49e3014..4766f67 100644
  
      def denied(self, index: int, match: re.Match[str]) -> bool:
          """Whether a perfect-tense cue denies ``match`` (``PERFECT_CUES``) and the message ends there."""
-@@ -734,15 +852,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+@@ -734,15 +853,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
  
  
  def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None,
@@ -577,7 +578,7 @@ index 49e3014..4766f67 100644
      candidates = _candidates(lexicon, variants, prefilter)
      for variant in variants:
          for rule, patterns in candidates:
-@@ -765,14 +883,16 @@ def screen_text(text: str) -> ScreenResult:
+@@ -765,14 +884,16 @@ def screen_text(text: str) -> ScreenResult:
      """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
      lexicon = load_lexicon()
      normalized = _normalize(mark_line_breaks(text))
