@@ -2882,7 +2882,7 @@ index e139d6e..22aec60 100644
 +and can set a new second factor up in the app. Often "Forgot password" is enough and needs no operator: the first reset by email
 +takes the second factor of a patient off, and the app says so. That of a clinician or an admin stays.
 diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
-index 46996ad..2977794 100644
+index 46996ad..f21d0b9 100644
 --- a/docs/runbooks/crisis-escalation.md
 +++ b/docs/runbooks/crisis-escalation.md
 @@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
@@ -3011,7 +3011,7 @@ index 46996ad..2977794 100644
 +- `--id` can be repeated. `--group` takes every parked row of a group, at most 200 in one run. Without `--confirm` nothing changes: look at the column `result` first.
 +- **`send-again`** gives the row back to its service, which handles it within about a minute. Repair the cause first, or the row is parked again after 10 more tries. An event that could not be read (`parked_because` is `event cannot be read` or `unknown event type`) needs a release that can read it. The first page about an old crisis is late: compare `Detected at`.
 +- **A crisis event is held back when a page for its episode reached a clinician** (`page_went_out` is `t`): a second page would send them to a case that they have. If you are not sure that they took the person over, phone them: nothing else makes sure. `--although-paged` is no second page: notification-service gets the event once more, never pages a turn that has an alert already, and seldom pages an open episode again. `f` means that no page at this level arrived: phone first, then send it again.
-+- **For a row whose `result` has `pages nobody`, nobody is told when you send it again. Phone the clinician.** A row of `solace-group-notifications` whose turn has an alert already is held back in any case, because sending it again does nothing: once a clinician has the person, close it with `by-hand`, or with `paged` when `page_went_out` is `t`.
++- **For a row whose `result` has `pages nobody`, nobody is paged when you send it again. Phone the clinician.** With `the clinician who took over gets an update`, a clinician has acknowledged the alert already and gets at most a mail with an update: phone them all the same. A row of `solace-group-notifications` whose turn has an alert already is held back in any case, because sending it again does nothing: once a clinician has the person, close it with `by-hand`, or with `paged` when `page_went_out` is `t`.
 +- **`close`** ends the alert for good and sends nothing. The reasons: `by-hand`, the work is done: for a crisis, a clinician has taken the person over; `paged`, a page for the episode went out; `not-needed`, nobody misses the event. A crisis without a page, an event that nobody can read, and a `user.deleted` or `user.erasure.completed` close with `by-hand` only. For `user.deleted` that means that the service of the group has erased the person: sending it again is the way to get there.
 +- A closed row is deleted after 30 days, with its content. An open one stays, also when the account is erased, if it is a crisis.
 +
@@ -6113,10 +6113,10 @@ index cc8fc0a..e54a814 100644
      monkeypatch.setattr(episodes, "owed_updates", stale)
 diff --git a/services/notification-service/tests/test_ws06_f10_dead_letters_command.py b/services/notification-service/tests/test_ws06_f10_dead_letters_command.py
 new file mode 100644
-index 0000000..909afdb
+index 0000000..5d43550
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws06_f10_dead_letters_command.py
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,374 @@
 +"""WS-06.F10: the operator's way out of a parked dead letter: list it, have it sent again, or close it after the work.
 +
 +The queries run on Postgres in tests/realinfra/notification-alert-delivery/test_ws06_f10_dead_letters_pg.py.
@@ -6483,6 +6483,14 @@ index 0000000..909afdb
 +    assert "not sure that they took the person over, phone them:" in line and "`--although-paged` is no second page" in line
 +    (nobody,) = (line for line in section.splitlines() if "`pages nobody`" in line)
 +    assert "Phone the clinician" in nobody and "`by-hand`" in nobody and "`paged`" in nobody
++
++
++def test_the_runbook_says_who_is_told_as_the_command_does() -> None:
++    """After an acknowledgement the clinician who took over gets an update, so "nobody is told" would contradict ``result``."""
++    text = (RUNBOOKS / "crisis-escalation.md").read_text(encoding="utf-8")
++    (line,) = (line for line in text.splitlines() if "`pages nobody`" in line)
++    assert "nobody is told" not in line and "nobody is paged" in line
++    assert f"`{cli._PAGES_NOBODY[cli.EpisodeAction.UPDATE]}`" in line and "phone them all the same" in line
 diff --git a/services/notification-service/tests/test_ws12_f2_clinical_record.py b/services/notification-service/tests/test_ws12_f2_clinical_record.py
 index 0267253..dc047c7 100644
 --- a/services/notification-service/tests/test_ws12_f2_clinical_record.py
@@ -7147,7 +7155,7 @@ index d594d9f..ee54778 100644
      "record_risk": lambda r: r.record_risk(user_id=ID, level="ELEVATED", categories=[], now=NOW),
      "due_risk_windows": lambda r: r.due_risk_windows(now=NOW, window_seconds=900),
 diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
-index bbf4dbe..b7ffa13 100644
+index bbf4dbe..57cc828 100644
 --- a/services/safety_service/src/domain/service.py
 +++ b/services/safety_service/src/domain/service.py
 @@ -18,7 +18,7 @@ from hashlib import blake2b
@@ -7428,7 +7436,12 @@ index bbf4dbe..b7ffa13 100644
          finally:
              for entry in self._pending_records.values():
                  logger.critical("safety_crisis_record_lost", **_ids(entry.decision))
-@@ -1120,7 +1234,10 @@ class SafetyService(ServiceBase):
+@@ -1117,10 +1231,15 @@ class SafetyService(ServiceBase):
+             try:
+                 await publisher.publish(event)
+             except Exception as e:
++                if cast("asyncio.Task[Any]", asyncio.current_task()).cancelling():  # by an erasure: nothing was lost
++                    return
                  logger.warning(failure_log, error_type=type(e).__name__, correlation_id=str(event.correlation_id),
                                 user_id=str(event.user_id))
  
@@ -7564,10 +7577,10 @@ index 6b1f40b..03c0844 100644
      assert "synthetic detail" not in str(logs) and _failure_count() == before
 diff --git a/services/safety_service/tests/test_ws06_f10_elevated_notice.py b/services/safety_service/tests/test_ws06_f10_elevated_notice.py
 new file mode 100644
-index 0000000..56fda95
+index 0000000..80d905d
 --- /dev/null
 +++ b/services/safety_service/tests/test_ws06_f10_elevated_notice.py
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,426 @@
 +"""WS-06.F10: the event of an ELEVATED check is tried again until it is stored, behind every crisis.
 +
 +It is the only thing that puts the person into the monitoring summary of a clinician (D-06). A crisis has its own retry.
@@ -7848,7 +7861,7 @@ index 0000000..56fda95
 +
 +@pytest.mark.parametrize("level", [L.ELEVATED, L.LOW])
 +async def test_an_erasure_ends_the_first_publish_that_runs_and_keeps_nothing_for_the_retry(level):
-+    pub, gone, other = _Slow(), uuid4(), uuid4()
++    pub, gone, other = _Slow(seconds=1.0), uuid4(), uuid4()
 +    svc = _svc(pub, level)
 +    before = _failures()
 +    with capture_logs() as logs:
@@ -7856,7 +7869,7 @@ index 0000000..56fda95
 +        await _check(svc, other)
 +        await _erase(svc, gone)
 +        assert svc.pending_notices() == 0
-+        await asyncio.sleep(0.25)
++        await asyncio.sleep(1.2)
 +    assert [event.user_id for event in pub.stored] == [other]
 +    assert svc.pending_notices() == 0 and _failures() == before
 +    assert "safety_assessment_publish_failed" not in {entry["event"] for entry in logs}
@@ -7864,19 +7877,63 @@ index 0000000..56fda95
 +
 +async def test_a_first_publish_that_fails_during_the_erasure_leaves_no_notice():
 +    """The publisher does not have to stop at a cancellation: its failure can come from the database."""
-+    class _FailsLate(_Slow):
-+        async def publish(self, event, *, conn=None):
-+            try:
-+                await super().publish(event, conn=conn)
-+            except asyncio.CancelledError:
-+                raise EventPublishError("synthetic detail") from None
-+
 +    pub, gone = _FailsLate(), uuid4()
 +    svc = _svc(pub)
 +    await _check(svc, gone)
 +    await _erase(svc, gone)
 +    await asyncio.sleep(0.02)
 +    assert svc.pending_notices() == 0 and pub.stored == []
++
++
++class _FailsLate(_Slow):
++    """Answers a cancellation with an error of the database."""
++
++    async def publish(self, event, *, conn=None):
++        try:
++            await super().publish(event, conn=conn)
++        except asyncio.CancelledError:
++            raise EventPublishError("synthetic detail") from None
++
++
++class _StoresLate(_Slow):
++    """The commit is on its way when the cancellation comes."""
++
++    async def publish(self, event, *, conn=None):
++        try:
++            await super().publish(event, conn=conn)
++        except asyncio.CancelledError:
++            self.stored.append(event)
++
++
++@pytest.mark.parametrize("publisher", [_Slow, _FailsLate, _StoresLate])
++async def test_an_erasure_that_ends_a_retry_writes_no_line_about_the_user(publisher):
++    """Nothing failed. An operator who read of a failed publish would look for a lost notice of an erased person."""
++    pub, gone, other = publisher(seconds=1.0), uuid4(), uuid4()
++    svc = await _with_a_running_retry(pub, gone)
++    with capture_logs() as logs:
++        await _erase(svc, gone)
++        await asyncio.sleep(0.02)
++        pub.down, pub.seconds = True, 0.0
++        await _check(svc, other)
++        await _retry(svc)
++    lines = {(entry["event"], entry["user_id"]) for entry in logs if "publish" in entry["event"] or "emitted" in entry["event"]}
++    assert lines == {("safety_assessment_publish_failed", str(other)), ("safety_assessment_publish_retry_failed", str(other))}
++    assert str(gone) not in {entry.get("user_id") for entry in logs} and svc.pending_notices() == 1
++
++
++@pytest.mark.parametrize("what", ["check", "answer"])
++async def test_an_erasure_that_ends_a_background_publish_writes_no_line_about_the_user(what):
++    pub, gone = _FailsLate(seconds=1.0), uuid4()
++    svc = _svc(pub, L.LOW)
++    if what == "check":
++        await _check(svc, gone)
++    else:
++        await svc.filter_output(gone, "A synthetic answer.", user_crisis_level="CRITICAL", include_resources=True)
++    with capture_logs() as logs:
++        await _erase(svc, gone)
++        await asyncio.sleep(0.02)
++    assert len(pub.asked) == 0 and pub.given_up == 1
++    assert [entry["event"] for entry in logs if entry.get("user_id") == str(gone)] == []
 +
 +
 +async def test_an_erasure_ends_the_event_about_a_filtered_answer():
@@ -9476,10 +9533,18 @@ index 089441c..9bc0eb5 100644
  
  
 diff --git a/src/solace_events/publish_retry.py b/src/solace_events/publish_retry.py
-index c9966dc..34f10fb 100644
+index c9966dc..5db0e14 100644
 --- a/src/solace_events/publish_retry.py
 +++ b/src/solace_events/publish_retry.py
-@@ -163,7 +163,7 @@ class EventPublishRetrier:
+@@ -144,6 +144,7 @@ class _PendingPublish:
+     next_attempt_at: float
+     backoff: float
+     attempt: asyncio.Task[bool] | None = None  # the last one of run_once
++    is_erased: bool = False  # by drop_notices: an attempt that still runs writes no line about the user any more
+ 
+ 
+ def _pages_first(entries: Iterable[_PendingPublish]) -> list[_PendingPublish]:
+@@ -163,7 +164,7 @@ class EventPublishRetrier:
      A page, an event of HIGH or CRITICAL or without a known level, never waits for a notice, one of a lower level: it is
      tried first, a slot stays free for it, and a full queue drops its oldest notice for it (``_notice_dropped``).
  
@@ -9488,20 +9553,32 @@ index c9966dc..34f10fb 100644
      """
  
      # Limits the running attempts, not the connections: an attempt that is given up leaves its slot at once, but its
-@@ -216,6 +216,13 @@ class EventPublishRetrier:
+@@ -216,6 +217,16 @@ class EventPublishRetrier:
          logger.error(f"{self._log_prefix}_publish_retry_notice_dropped", pending=len(self._pending), **event_ids(dropped))
          return True
  
 +    def drop_notices(self, user_id: UUID) -> int:
-+        """Forget the waiting notices about ``user_id``, who is being erased; return how many. A page stays."""
++        """Forget the waiting notices about ``user_id``, who is being erased; return how many. A page stays.
++
++        An attempt that runs goes on, unless the caller ends it, but its end is not logged: nothing was lost.
++        """
 +        keys = [key for key, entry in self._pending.items() if entry.event.user_id == user_id and not _is_page(entry.event)]
 +        for key in keys:
-+            del self._pending[key]
++            self._pending.pop(key).is_erased = True
 +        return len(keys)
 +
      def pending(self) -> int:
          """How many events still wait to be captured."""
          return len(self._pending)
+@@ -280,6 +291,8 @@ class EventPublishRetrier:
+         ids = event_ids(entry.event)
+         error_type = await publish_within(
+             self._publish, entry.event, timeout_seconds, service_name=self._service_name)
++        if entry.is_erased:
++            return error_type is None
+         if error_type is not None:
+             entry.next_attempt_at = monotonic() + entry.backoff
+             entry.backoff = min(entry.backoff * 2, self._max_backoff)
 diff --git a/src/solace_events/publisher.py b/src/solace_events/publisher.py
 index fcbd27e..5bdd59c 100644
 --- a/src/solace_events/publisher.py

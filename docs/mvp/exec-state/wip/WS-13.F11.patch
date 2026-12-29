@@ -1215,7 +1215,7 @@ index 237a8db..6eda966 100644
  
  class StartupDependencyError(RuntimeError):
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..bfdc94a 100644
+index 4eaa41b..55f09ae 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -20,6 +20,8 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -1247,7 +1247,7 @@ index 4eaa41b..bfdc94a 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -95,6 +103,32 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+@@ -95,6 +103,33 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
      }
  )
  
@@ -1271,6 +1271,7 @@ index 4eaa41b..bfdc94a 100644
 +HELD_ANSWERS_PER_SECOND = 250
 +# How much memory the requests that wait for that may take together: each one this much, and its headers. Without room for
 +# one more, the answer goes out at once.
++MAX_HELD_ANSWERS = 3000
 +MAX_HELD_REFUSAL_BYTES = 160 * 1024 * 1024
 +_HELD_REQUEST_BYTES = 32 * 1024
 +_HELD_HEADER_BYTES = 200  # for one header, besides its text
@@ -1280,7 +1281,7 @@ index 4eaa41b..bfdc94a 100644
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
      {
-@@ -212,6 +246,114 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+@@ -212,6 +247,114 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
      return f"ip:{client_ip(request, trusted_proxy_hops)}"
  
  
@@ -1363,7 +1364,7 @@ index 4eaa41b..bfdc94a 100644
 +    async def wait(self, request: Request) -> bool:
 +        """Wait while there is room for it. False: at once, or with a body that has not ended, so the connection should close."""
 +        size = _HELD_REQUEST_BYTES + sum(_HELD_HEADER_BYTES + 2 * (len(name) + len(value)) for name, value in request.scope["headers"])
-+        if self._bytes + size > MAX_HELD_REFUSAL_BYTES or _declared_size(request) > _MAX_HELD_BODY_BYTES:
++        if self._count >= MAX_HELD_ANSWERS or self._bytes + size > MAX_HELD_REFUSAL_BYTES or _declared_size(request) > _MAX_HELD_BODY_BYTES:
 +            return False
 +        seconds = CRISIS_ALERT_REFUSAL_SECONDS + self._count / HELD_ANSWERS_PER_SECOND
 +        self._count += 1
@@ -1395,7 +1396,7 @@ index 4eaa41b..bfdc94a 100644
  class RateLimitMiddleware(BaseHTTPMiddleware):
      """Enforce per-caller request limits and surface Retry-After on 429."""
  
-@@ -226,6 +368,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -226,6 +369,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          trusted_proxy_hops: int | None = None,
          route_resolver: Callable[[Request], str | None] | None = None,
          auth_route_predicate: Callable[[str], bool] | None = None,
@@ -1405,7 +1406,7 @@ index 4eaa41b..bfdc94a 100644
      ) -> None:
          super().__init__(app)
          self._limiter = limiter
-@@ -239,18 +384,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -239,18 +385,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          self._route_resolver = route_resolver
          self._auth_route_predicate = auth_route_predicate
          self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
@@ -1430,7 +1431,7 @@ index 4eaa41b..bfdc94a 100644
              return await call_next(request)
  
          try:
-@@ -263,13 +411,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -263,13 +412,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          # Prefer the async path so a Redis-backed limiter enforces shared, cross-instance
          # limits (atomic INCR); fall back to the sync in-memory path otherwise.
          try:
@@ -1454,7 +1455,7 @@ index 4eaa41b..bfdc94a 100644
              return await self._backend_unavailable(exc, request, call_next)
  
          if not result.allowed:
-@@ -283,7 +435,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -283,7 +436,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                  method=request.method,
                  principal=kind if kind in ("user", "ip") else "other",
              )
@@ -1467,7 +1468,7 @@ index 4eaa41b..bfdc94a 100644
  
          response = await call_next(request)
          for key, value in result.to_headers().items():
-@@ -295,7 +451,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -295,7 +452,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
          app = request.scope.get("app")
          registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
@@ -1476,7 +1477,7 @@ index 4eaa41b..bfdc94a 100644
              hook, max_body_bytes, on_failure = registered
  
              async def read_body(limit: int = max_body_bytes) -> bytes | None:
-@@ -349,10 +505,32 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -349,10 +506,32 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
  
  
  _REFUSED_HOOK_STATE = "refused_message_hook"
@@ -1509,7 +1510,7 @@ index 4eaa41b..bfdc94a 100644
  def set_refused_message_hook(
      app: FastAPI,
      hook: RefusedMessageHook,
-@@ -385,13 +563,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
+@@ -385,13 +564,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
          logger.error("rate_limit_refused_message_not_noted", error_type=type(exc).__name__)
  
  
@@ -1529,7 +1530,7 @@ index 4eaa41b..bfdc94a 100644
      chunks: list[bytes] = []
      size = 0
      reason = "too_large" if declared_size > max_body_bytes else None
-@@ -414,7 +596,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+@@ -414,7 +597,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
      return None
  
  
@@ -1539,7 +1540,7 @@ index 4eaa41b..bfdc94a 100644
      return path.rstrip("/") in _MESSAGE_PATHS
  
  
-@@ -428,7 +611,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+@@ -428,7 +612,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
      body: dict[str, Any] = {
          "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
      }
@@ -1548,7 +1549,7 @@ index 4eaa41b..bfdc94a 100644
          served = crisis_resource_set(resolve_locale(locale))
          body["crisis_resources"] = list(served.resources)
          body["resources_version"] = served.version
-@@ -449,6 +632,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+@@ -449,6 +633,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
          return name, True
      if path == _CHAT_PATH:
          return _CHAT_ROUTE, False
@@ -1559,7 +1560,7 @@ index 4eaa41b..bfdc94a 100644
      return None, path.startswith(_AUTH_PREFIX)
  
  
-@@ -469,15 +656,19 @@ def _limit_overrides() -> dict[str, int]:
+@@ -469,15 +657,19 @@ def _limit_overrides() -> dict[str, int]:
      if not isinstance(overrides, dict):
          raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
      for route, limit in overrides.items():
@@ -1581,7 +1582,7 @@ index 4eaa41b..bfdc94a 100644
  
      A route that already has a policy keeps it and only its limit changes: a second policy on the
      same route would let the stricter of the two win, whatever the override says.
-@@ -495,20 +686,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -495,20 +687,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
  
      overrides = _limit_overrides()
      limiter = create_solace_rate_limiter(redis_client=redis_client)
@@ -1606,7 +1607,7 @@ index 4eaa41b..bfdc94a 100644
              )
          )
      if overrides:
-@@ -563,14 +753,36 @@ class _LimiterRedis:
+@@ -563,14 +754,36 @@ class _LimiterRedis:
  
  
  def _ignores_bearer(path: str) -> bool:
@@ -1644,7 +1645,7 @@ index 4eaa41b..bfdc94a 100644
  def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      """``user:<sub>`` for a signature-valid access token, else ``ip:<client address>``.
  
-@@ -583,22 +795,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+@@ -583,22 +796,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      def resolve(request: Request) -> str:
          if _ignores_bearer(request.url.path):
              return _default_principal(request, trusted_proxy_hops)
@@ -1685,7 +1686,7 @@ index 4eaa41b..bfdc94a 100644
  def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
  
-@@ -607,7 +825,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+@@ -607,7 +826,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """
      if app.middleware_stack is not None:
          raise RuntimeError("install_rate_limiting must be called before the application starts")
@@ -1695,7 +1696,7 @@ index 4eaa41b..bfdc94a 100644
      app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
  
  
-@@ -629,7 +848,7 @@ def install_rate_limiting(
+@@ -629,7 +849,7 @@ def install_rate_limiting(
          ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
      """
      environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
@@ -1704,7 +1705,7 @@ index 4eaa41b..bfdc94a 100644
      if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
          return
  
-@@ -643,6 +862,11 @@ def install_rate_limiting(
+@@ -643,6 +863,11 @@ def install_rate_limiting(
          logger.warning("rate_limit_in_memory_store", service=spec.service_name)
  
      hops = _trusted_hops(os.environ, strict=strict)
@@ -1716,7 +1717,7 @@ index 4eaa41b..bfdc94a 100644
      _insert_inside_cors(
          app,
          Middleware(
-@@ -653,6 +877,9 @@ def install_rate_limiting(
+@@ -653,6 +878,9 @@ def install_rate_limiting(
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],

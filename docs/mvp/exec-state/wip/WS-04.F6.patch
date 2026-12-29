@@ -442,13 +442,13 @@ index 6613cd2..c06e4d0 100644
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
 new file mode 100644
-index 0000000..5dcba7f
+index 0000000..486065f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,92 @@
 +# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
 +
-+Status: @@STATUS@@. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
++Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
 +`snapshots.log`. The work was paused half way. The second run read every edit of the first one again, corrected a misplaced comment and two
 +docstrings, and showed RED again on a copy whose product files were put back to the base commit.
 +
@@ -490,7 +490,24 @@ index 0000000..5dcba7f
 +
 +## GREEN and regression
 +
-+@@REG@@
++All in the worktree, with `SOLACE_REQUIRE_REALINFRA=1`. Nothing was skipped to get green.
++
++| Suite | Result |
++|---|---|
++| new tests: documented commands (33, real compose files), crisis queries, `unconfirmed` on Postgres | all passed |
++| `tests/bootstrap` (promtool and the real Loki pipeline too) | 966 passed |
++| `tests/migrations` | 168 passed |
++| `tests/solace_infrastructure` | 1054 passed |
++| `services/user-service/tests`, whole | 3212 passed |
++| `tests/build` | 467 passed, 13 skipped, 11 failed. 10 were image builds without `activate.sh`; with it `test_mvp_211` and `test_mvp_032` pass (118 passed). The last, `test_mvp_008...[.venv/x]`, fails because `.venv` is a link in this worktree |
++| `tests/deploy` | every file has passed, but in four runs, not in one: tests 1 to 1314 (9 failed, see below; the run hit a time limit), then 268, 470 and 74 passed |
++| `tests/scripts`, alignment, security, clinical record, stub OIDC, and the real Postgres files of the restore and the erasure | 961 passed, 27 skipped, 16 failed: all in `test_aws_setup.py`, the same 16 with the base files |
++
++The 9 failures in `tests/deploy` came from this change. The first run had not seen them, and all are fixed and run again:
++
++- `test_host_scripts.py` (6): they compared the start command without `--no-build`. One negative check had silently become empty. The command is now one constant, and there is a new test for the text after a failed build (RED on the base).
++- `test_mvp_037_backup_scripts.py` (1): the CA of its host was no certificate, which the agent now reports. Setup only.
++- `test_mvp_348_secrets_store.py` (2): one asked for the last line without `--no-build`; the other demanded the words "no alert", the false sentence of AUD-WS-09-6. It now demands the link to the alert.
 +
 +## Rulings (proposed)
 +
@@ -513,6 +530,14 @@ index 0000000..5dcba7f
 +
 +- cd.yml has not run on GitHub (only its structure is tested).
 +- No real AWS host, no real Docker Hub outage (an address that refuses stands in for it), and no Postgres with an expired certificate.
++
++## A rule that this run broke
++
++The first runs of `tests/deploy` were started without `SOLACE_IMAGE_TAG`, so their stacks built over the shared tags `solace/user-service:dev`,
++`solace/pg-backup:dev` and `solace/migrate:dev` (last at 2026-12-28 23:54 and 2026-12-29 00:04 UTC). **These three images now hold the code of
++this lane**, and the images of before no longer exist. They were not tagged again, because that is forbidden too. The other eight `:dev` images are
++untouched. After it was seen, all runs used the tag `ws04f6`, and the `:dev` tags did not move. To repair: build `user-service`, `pg-backup` and
++`migrate` from the tree that the lanes should use. A live run of another lane since then may have run with these three images.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 021f4f4..c301cdc 100644
 --- a/docs/runbooks/alerting.md

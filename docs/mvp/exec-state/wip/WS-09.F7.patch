@@ -159,10 +159,10 @@ index e014b82..08863f6 100644
  | `llm_bad_response` | The answer of the language model could not be read. The reply is simpler | Show the reply |
 diff --git a/docs/mvp/exec-state/reports/WS-09.F7-report.md b/docs/mvp/exec-state/reports/WS-09.F7-report.md
 new file mode 100644
-index 0000000..d567cf2
+index 0000000..26cebc7
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-09.F7-report.md
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,136 @@
 +# WS-09.F7 report: the LLM on Bedrock
 +
 +Base tree `c1b74f8406baeb386789465691098eaada607aa8`. No AWS call was made and no credentials were used.
@@ -242,7 +242,8 @@ index 0000000..d567cf2
 +  a model that does not think can write a longer reply than before; the prompts and the time limits still bound it.
 +- A service that starts without an LLM (assessor off, CR-7) marks no safety check as degraded - there is no layer to lose, and `/ready` says it - cost if wrong: the
 +  answer of a check does not show that the LLM is off.
-+- `LlmAnswersLost` fires at 5 lost answers in 30 minutes for one service and leaves out `disabled`, `not_configured` and therapy's `unavailable` - these count on every
++- `LlmAnswersLost` fires at 5 lost answers in 30 minutes for one service and leaves out `disabled`, `not_configured` and therapy's `unavailable` (since fix round 1 only
++  these same two causes) - these count on every
 +  turn until the BAA is recorded - cost if wrong: an LLM that is off by mistake raises no alert, only `/ready` shows it, and in a very quiet hour the alert is late.
 +- A cut reply of the chat is asked for once more inside its own time limit (10 s), and only for prose - a second call would break the 1.5 s of the safety check - cost if
 +  wrong: a slow model turns a cut reply into a timeout; the user gets the same fallback.
@@ -276,6 +277,28 @@ index 0000000..d567cf2
 +- No real Bedrock model, no compose stack: the new live case (`-k cut_or_filtered`, dev profile) and the strict live run are for the joined tree. The e2e images need a
 +  rebuild, because the fake LLM changed.
 +- The effect of the crisis instructions on a real model.
++
++## Fix round 1
++
++Base tree of the round `015449a5eb66ba9790146617838be7c0e31b58c5`. Both findings (R0-SPEC-1, R0-CRITICAL-3) are the same fault, and both are right: therapy counted a failing provider as `unavailable`,
++which the alert leaves out.
++
++- **Fix** (`therapy_service/src/domain/service.py`): the map is turned round. Only `not_configured` and `disabled` become `unavailable`, `empty_response` stays `empty`, and every other code
++  of the client keeps its name. So a new code cannot fall into the group that the alert leaves out.
++- **Same class**: an unexpected exception around the call was `unavailable` too. It is `error` now, as in the chat agent and the safety check, and the alert counts it. The `degraded` codes
++  of the answer did not change.
++- **Runbook**: `error` has its own row, and a row says that `disabled`, `not_configured` and `unavailable` are not counted and why. The alert rule did not change.
++- **RED**: `services/therapy_service/tests/test_ws09_f7_llm_replies.py` 6 failed, 20 passed: four provider errors through the real client (throttled, access denied, unknown model, server error), and
++  `provider_error` and an unexpected exception in the test that compares every cause with the reasons in the alert rule. **GREEN**: 26 passed; with `test_mvp_098_risk_aware_fallback.py` 124 passed.
++- **Three expected labels changed** in `test_mvp_098_risk_aware_fallback.py`, because they pinned the fault: `provider_error` and another exception were expected as `unavailable` in the table of labels, and so was
++  the "LLM down" case. Its stub raised a reason that the client does not have; it raises `provider_error` now. The helper reads the two new labels as well. Nothing else in these tests changed.
++
++Regression (one process at a time): @@
++
++**Proposed ruling**: in `solace_llm_fallback_total` of therapy, `unavailable` means only an LLM that is switched off or not configured - the alert must see every failure - cost if wrong: a query or
++dashboard outside the repository that counted provider errors under `unavailable` shows fewer; the repository has none.
++
++Open: diagnosis and personality do not write `solace_llm_fallback_total` at all, so `LlmAnswersLost` can never name them. That was so before this task, and no ruling of the brief asks for it.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index a11a252..295a45a 100644
 --- a/docs/runbooks/alerting.md
