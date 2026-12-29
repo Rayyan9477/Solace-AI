@@ -1,0 +1,566 @@
+diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
+new file mode 100644
+index 0000000..7c52315
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
+@@ -0,0 +1,170 @@
++# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
++
++Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
++`snapshots.log`. The work was paused half way. The second run read every edit of the first one again, corrected a misplaced comment and two
++docstrings, and showed RED again on a copy whose product files were put back to the base commit.
++
++## What changed, by point
++
++| Point | Change |
++|---|---|
++| HUNT-operations-1 | `--quiet-build` in every documented `docker compose run` (runbooks, DEPLOY.md, STAGING-BRINGUP.md, `solace-host.sh`, `deploy/aws/stacks.py`). The two blocks of deploy.md read the list back before the database is replaced. A file with a whole list after some log lines is kept and repaired, not removed. |
++| HUNT-runbook-commands-1 | `# syntax=` is gone from all 14 Dockerfiles. Every documented start of a built service has `--no-build` and names its tag (complete since fix round 1); the runbook says when to use `--pull never`. |
++| HUNT-operations-2, release-skew-3 | Rollback, the restore, a new host on purpose and the teardown first go through "Stop the services in order" and read the last lines. Checklist point 3 has a Loki search for a crisis that no table shows. The exception for Rollback in the test is gone. |
++| HUNT-operations-3 | The backup agent writes `solace_certificate_expiry_timestamp_seconds` for the CA and for the certificate that the server really uses (0: unreadable). Alert `PostgresCertificateExpires` at 30 days, linked to the renewal. |
++| WS-04-1, H7-1 | `solace_ws_limiter_errors_total` is in `RateLimitBackendErrors` (one cause, one mail). New alert `MemoryWritesFailing`. |
++| H7-1, WS-14-2, H6-1 | user-service logs `erasure_not_confirmed` (request id only) at each pass for a request open for more than 24 h. Loki alerts `ErasureNotConfirmed` and `ErasureRepeatFailing` (3 failures in an hour), with runbook sections. |
++| HUNT-data-plane-1 | The row-rule audit finds a table by any column that names a person or by a foreign key to `users`. It found one more than the brief: `audit_logs`, the unused table of migration 001. KNOWN-LIMITATIONS 3.5 lists all, and a test keeps the two equal. |
++| WS-02-2 | A strict migrate job refuses a host that is this machine and an empty password, like the services. Docstring corrected. |
++| WS-02-3, WS-02-5, WS-04-2 | Tests only (the code was right): the `_FILE` forms of `01-roles.sh`, Alembic without `DATABASE_URL`, a real uvicorn against the exception filter. |
++| WS-04-3, H5-4, WS-09-6 | secrets.md: what strict refuses, 32 random characters for a secret made by hand, and that a forgotten audit key does page. |
++| H8-5, WS-04-5 | KNOWN-LIMITATIONS 4.5 (Redis memory, before growth) and 4.4 (no dashboards). |
++| WS-05-5, H8-4 | fake-llm pinned by digest, with a check of every Dockerfile. `DISABLE_TELEMETRY` for Weaviate. |
++| WS-01-4 | cd.yml pushes only after the unit suites and the supply-chain gate; the summary runs only after a push and claims no verification. |
++| commands-2 | clinician-onboarding.md: Ctrl-C stops nothing with `exec -T`, and what to do then. |
++| commands-3 | crisis_events.sql counts only dead letters of notification-service and of an outbox. |
++| commands-4 | The admin's on-call list has `backup` and comes from the roster that pages, primaries first. Both runbooks ask for one of each. |
++
++## RED (new tests on the copy with the base files)
++
++| Tests | Result on the base |
++|---|---|
++| `test_ws04_f6_documented_commands.py`, without containers, and `test_ws04_f6_uvicorn_wording.py` | 27 failed, 8 passed (the wording of uvicorn: a test gap, the code was right) |
++| the same file with the real compose files (compose v5.8.1) | 2 failed: all output begins `#1 [internal] load local bake definitions`, and the real `load_list` refuses the file. 2 passed: `--pull never` / `--no-build`, and Ctrl-C with `exec -T`; both are facts about compose that the texts now rely on |
++| alert rules, log rules, Dockerfiles, cd.yml | 10 failed; promtool also fails on all three new cases (`got:[]`) |
++| Weaviate, limitations, runbooks, certificate of the backup agent | 18 failed |
++| migrate CLI, limitations against `RLS_DEFERRED` | 16 failed |
++| row-rule audit with the old query | 2 failed: `rls_probe_owner` and `rls_probe_patient` are not seen |
++| user-service (`backup`, `erasure_not_confirmed`) | 3 failed |
++| crisis queries and `unconfirmed` on a real Postgres | 2 failed: the row of `solace-group-analytics` is in table 1; the method is missing |
++
++The tests of AUD-WS-02-3, AUD-WS-02-5 and AUD-WS-04-2 pass on the base: these points are test gaps only.
++
++## GREEN and regression
++
++All in the worktree, with `SOLACE_REQUIRE_REALINFRA=1`. Nothing was skipped to get green.
++
++| Suite | Result |
++|---|---|
++| new tests: documented commands (33, real compose files), crisis queries, `unconfirmed` on Postgres | all passed |
++| `tests/bootstrap` (promtool and the real Loki pipeline too) | 966 passed |
++| `tests/migrations` | 168 passed |
++| `tests/solace_infrastructure` | 1054 passed |
++| `services/user-service/tests`, whole | 3212 passed |
++| `tests/build` | 467 passed, 13 skipped, 11 failed. 10 were image builds without `activate.sh`; with it `test_mvp_211` and `test_mvp_032` pass (118 passed). The last, `test_mvp_008...[.venv/x]`, fails because `.venv` is a link in this worktree |
++| `tests/deploy` | every file has passed, but in four runs, not in one: tests 1 to 1314 (9 failed, see below; the run hit a time limit), then 268, 470 and 74 passed |
++| `tests/scripts`, alignment, security, clinical record, stub OIDC, and the real Postgres files of the restore and the erasure | 961 passed, 27 skipped, 16 failed: all in `test_aws_setup.py`, the same 16 with the base files |
++
++The 9 failures in `tests/deploy` came from this change. The first run had not seen them, and all are fixed and run again:
++
++- `test_host_scripts.py` (6): they compared the start command without `--no-build`. One negative check had silently become empty. The command is now one constant, and there is a new test for the text after a failed build (RED on the base).
++- `test_mvp_037_backup_scripts.py` (1): the CA of its host was no certificate, which the agent now reports. Setup only.
++- `test_mvp_348_secrets_store.py` (2): one asked for the last line without `--no-build`; the other demanded the words "no alert", the false sentence of AUD-WS-09-6. It now demands the link to the alert.
++
++## Rulings (proposed)
++
++1. The `# syntax=` line is removed, not pinned - nothing in the 14 files needs a newer frontend (`docker build --check` is clean for each), and a pin would still ask the registry - a later file that needs a new feature must take another way.
++2. The certificate metric shows the certificate that the running server uses, not the file - a renewed file reaches Postgres only at its next start, and an alert that ends before that would be false comfort - the alert stays up to an hour and a half after the start.
++3. A certificate that cannot be read counts as ended (0) - a missing line would alert nobody - one false mail when a file is broken.
++4. The WebSocket limiter is in `RateLimitBackendErrors`, not in a rule of its own - one cause, one mail - the mail does not say which of the two counters rose; the runbook names both.
++5. `ErasureRepeatFailing` needs 3 lines in an hour, `MemoryWritesFailing` more than 5 failures in 15 minutes - one passing fault mails nobody - with very few users a memory-service that refuses writes is mailed later, or only by ServiceNotReady.
++6. The admin's on-call list reads the roster that pages, and a failed read is an error, not an empty list - an empty answer must only mean that nobody is on call - the route answers 500 while the database is away.
++7. Redis memory is a known limit and not an alert - it needs an exporter, and the brief accepts the entry - a full Redis is noticed only when it fails.
++8. cd.yml repeats the test and supply-chain steps of ci.yml - a tag starts no CI run that it could wait for - two places to change.
++
++## Hand-offs
++
++- Ledger: the open lines for the secrets runbook (WS-04.11), the erasure alerts (WS-14.F3) and `solace_ws_limiter_errors_total` (WS-11.16) can be ticked; so can the WS-02.6 line about migrate.py, which was ticked before without the change.
++- `docs/mvp/exec-state/tools/cloud/images/build-local.sh`: the step that fetches `docker/dockerfile:1.7` is no longer needed by any Dockerfile. Left alone, it does no harm.
++- `UserService.get_on_call_clinicians` has no caller in the product any more. Left for WS-12.13.
++
++## Not verified
++
++- cd.yml has not run on GitHub (only its structure is tested).
++- No real AWS host, no real Docker Hub outage (an address that refuses stands in for it), and no Postgres with an expired certificate.
++
++## A rule that this run broke
++
++The first runs of `tests/deploy` were started without `SOLACE_IMAGE_TAG`, so their stacks built over the shared tags `solace/user-service:dev`,
++`solace/pg-backup:dev` and `solace/migrate:dev` (last at 2026-12-28 23:54 and 2026-12-29 00:04 UTC). **These three images now hold the code of
++this lane**, and the images of before no longer exist. They were not tagged again, because that is forbidden too. The other eight `:dev` images are
++untouched. After it was seen, all runs used the tag `ws04f6`, and the `:dev` tags did not move. To repair: build `user-service`, `pg-backup` and
++`migrate` from the tree that the lanes should use. A live run of another lane since then may have run with these three images.
++
++## Fix round 1
++
++All seven findings are closed, none is disputed. Only runbooks and tests changed, no product code.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1 (important) | Every block with a start without a build sets `SOLACE_IMAGE_TAG` itself: DEPLOY.md 6.5 (both), secrets.md (both), the upgrade, and points 1, 5, 8 and 10 of the restore checklist. The texts say what happens without it (an old release named `dev` starts, and nothing says so), how to find it (`docker compose images`, also after a reboot) and what shows it after the start (the column `IMAGE`). The false sentence about `No such image` is gone. |
++| SPEC-1 | `--no-build` also in the checklist, the rotation lines and alerting.md. Caddy and notification-service have it too, because a start of Caddy also builds what it waits for. "Restore on a new host" now builds everything before the restore. |
++| SPEC-2, CRITICAL-2 | The Loki search of checklist point 3 covers every event that a crisis rule, step 6 of CrisisEventPublishFailures or a CRITICAL line of the crisis path names. A line without a `user_id` goes to the clinical lead too, with the service and the time. |
++| SPEC-3 | Step 1 of the stop has one exception, for a stop that the repair needs. Rollback, "Choose the point" and "Restore on the same host" say it as well, for Kafka, Loki and Alloy and not only for Postgres. |
++| CRITICAL-3 | The four blocks read the list back only when it was written just now (`&&`), so an older list never looks like that of today. The texts name the positive condition: `written: ...`, and `was written at` a time of just now. |
++
++**The class, not the case.** The guard tests no longer use lists made by hand. The start tests find every `up --force-recreate` in all runbooks
++and the host script, and take the built services, with what they wait for, from the compose files. The search test takes its events from the Loki
++rules, step 6 and the code: a new CRITICAL crisis event that the search does not find fails it. Two events are excepted by name, with the reason.
++
++**RED** (before the runbooks changed): 10 failed, 23 passed. Eight starts had no `--no-build`, seven blocks no tag, 15 events were not found by the
++search, and an older list was read back as if it were new.
++
++**Checked for real:** compose v5.8.1 shows the tag of stopped containers in a shell without it, and starts the old `dev` release without a
++word (now a test). A real Loki 3.1.1 answers the documented query with exactly the six expected lines of eight.
++
++**Adapted tests:** `test_mvp_352_deploy_runbook.py` (the commands now have `--no-build`; the tag is put in) and `test_mvp_348_secrets_store.py`
++(the tag is put in). Every assertion is kept.
++
++**Regression** (one process at a time, real containers, with `activate.sh`, tag `ws04f6`):
++
++| Suite | Result |
++|---|---|
++| `tests/deploy`, whole, in one run | 1602 passed, 22 skipped (`cfn-guard` is not on this machine) |
++| `tests/bootstrap` | 966 passed |
++| `tests/migrations` | 168 passed |
++| `tests/build` | 477 passed, 13 skipped, 1 failed: `test_mvp_008...[.venv/x]`, because `.venv` is a link in this worktree |
++| `tests/solace_infrastructure` | 1054 passed |
++| `services/user-service/tests -k erasure` | 106 passed |
++| restore checklist and missed-message rows on a real Postgres | 13 passed |
++
++An earlier run without `activate.sh` had 6 errors: the tools image could not download `sops` through the proxy. All six pass in the run above.
++The `:dev` images did not move in this round. The three `ws04f6` images of this lane are removed.
++
++
++**Ruling (proposed) 9:** the checklist starts without a build, and a new host builds everything first - a registry that is down cannot stop a
++restore half way - a wrong tag starts an old release, against which the texts and the column `IMAGE` stand; nothing refuses it by itself.
++
++
++## Fix round 2
++
++All three findings are closed (SPEC-1 and CRITICAL-2 are the same one). Only two runbooks and one test file changed, no product code.
++
++| Finding | Change |
++|---|---|
++| SPEC-1, CRITICAL-2 | The bullet about a list with log lines in front has a block of its own. It takes the lines off into a new file, readable for root only, and reads **that one** back. The operator moves it over the old file, which may be the only list, only when the read-back is good. No text points to a command by its place in this block any more. |
++| CRITICAL-1 | The search of checklist point 3 is a block that asks for the whole outage and ends with `search=complete` or `search=FAILED`. It leaves out the three sweep events of notification-service, which name nobody. "Finding logs" and step 3 of LogPipelineDown in alerting.md had the same trap and now say what to do. |
++
++**The proposed fix of CRITICAL-1 was not enough, so it was done in another way.** The first version of this round went back from the oldest line
++shown, as the finding proposes. It passed once, and then failed in the whole run of `tests/deploy`: it said `search=complete` with 525 of 3554
++lines missing. Reproduced on a real Loki 3.1.1 with the config of this repository:
++
++1. An answer that is cut off is not always "the newest 1000". Where it goes over a full hour, it can hold old lines of a quiet service while newer
++   ones of a loud service are missing. Whoever goes on from the oldest line shown jumps over those. The block now halves the time until
++   no answer is full (`limit=5000`, the most that Loki allows), so it does not depend on the order.
++2. Lines older than about 2 hours and 40 minutes that Loki still holds in memory are not found at all, with a good answer. That is the case after
++   a long stop of the stack, so just at this step. The block first calls `POST /flush` of Loki.
++
++**RED:** 7 failed on the runbooks of round 1. The stricter test (4 hours, 7150 lines, the crises at the start) failed on the first version of this
++round too. **Mutation:** without the flush the test fails. **GREEN:** the block found every line in 8 searches over 4 data sets with other hour limits.
++
++**Regression** (one process at a time, real containers, with `activate.sh`, tag `ws04f6`):
++
++| Suite | Result |
++|---|---|
++@@TABLE@@
++
++**Ruling (proposed) 10:** the search in the runbook is a shell function and not one line - each simpler form that was tried could hide a crisis
++behind a good answer - it is longer to paste, and a very long outage needs more questions.
++
++**Not verified in this round:** the block on a real host. In the test, `docker compose exec -T grafana curl` is replaced by the same curl beside a real Loki.
+diff --git a/tests/scripts/test_aws_setup.py b/tests/scripts/test_aws_setup.py
+index a31f276..021f6d9 100644
+--- a/tests/scripts/test_aws_setup.py
++++ b/tests/scripts/test_aws_setup.py
+@@ -1,9 +1,7 @@
+ """The owner's AWS tool, ``python -m deploy.aws`` (WS-03.F9): settings, the list of calls, stacks, secrets and shipping.
+ 
+ No AWS endpoint, no container and no profile is used: every client is stubbed with botocore's own models, and ``docker``,
+-``git`` and ``aws`` are recorded. The policies that the calls are checked against are the files of
+-infrastructure/aws-staging. What WS-03.F8 adds there (two policies, two templates, the simulation of the own user) is read
+-from the files when they exist and stands in here as a small fixture until then.
++``git`` and ``aws`` are recorded. The templates and the policies are the files of infrastructure/aws-staging (WS-03.F10).
+ """
+ from __future__ import annotations
+ 
+@@ -26,6 +24,8 @@ from botocore.config import Config
+ from botocore.exceptions import ReadTimeoutError
+ from botocore.stub import ANY, Stubber
+ 
++from tests.deploy.aws_policy_eval import decide
++
+ REPO = Path(__file__).resolve().parents[2]
+ AWS = "infrastructure/aws-staging"
+ ACCOUNT = "253025918446"
+@@ -40,6 +40,7 @@ TOPIC = f"arn:aws:sns:us-east-1:{ACCOUNT}:solace-staging-AlarmTopic-example"
+ REV = "0123456789abcdef0123456789abcdef01234567"
+ WHEN = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+ CHANGE_SET = "owner-20261227120000"
++WATCH = "solace-staging-watch"
+ SENTINEL = "SENTINEL-synthetic-secret-access-key-0001"
+ 
+ SETTINGS = {
+@@ -57,49 +58,8 @@ SETTINGS = {
+ }
+ MAILBOXES = [value for value in SETTINGS.values() if isinstance(value, str) and "@" in value]
+ 
+-# --------------------------------------------------------------------------- what WS-03.F8 adds (used until it is there)
+-
+-MAIL_TEMPLATE = """
+-Parameters:
+-  DomainName: {Type: String}
+-  HostedZoneId: {Type: String, Default: ""}
+-  FromAddress: {Type: String}
+-Resources:
+-  Identity: {Type: "AWS::SES::EmailIdentity", Properties: {EmailIdentity: !Ref DomainName}}
+-"""
+-WATCH_TEMPLATE = """
+-Parameters:
+-  AlarmTopicArn: {Type: String}
+-  OnCallEmail: {Type: String}
+-  MonthlyBudgetUsd: {Type: Number, Default: 200}
+-Resources:
+-  AlertPathAlarm: {Type: "AWS::CloudWatch::Alarm", Properties: {Period: 300}}
+-"""
+-_ROLE = f"arn:aws:iam::{ACCOUNT}:role/solace-staging-*"
+-_PROFILE = f"arn:aws:iam::{ACCOUNT}:instance-profile/solace-staging-*"
+-_BOUNDED = {"iam:PermissionsBoundary": BOUNDARY}
+-NEW_POLICIES = {
+-    "solace-staging-boundary.json": [
+-        {"Sid": "HostMetrics", "Effect": "Allow", "Action": "cloudwatch:PutMetricData", "Resource": "*",
+-         "Condition": {"StringEquals": {"cloudwatch:namespace": "SolaceStaging"}}}],
+-    "solace-staging-roles-policy.json": [
+-        {"Effect": "Allow", "Action": ["iam:CreateRole", "iam:PutRolePolicy"], "Resource": _ROLE,
+-         "Condition": {"StringEquals": _BOUNDED}},
+-        {"Effect": "Allow", "Action": ["iam:GetRole", "iam:DeleteRole"], "Resource": [_ROLE, _PROFILE]},
+-        {"Effect": "Allow", "Action": "iam:PassRole", "Resource": _ROLE,
+-         "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}}],
+-}
+-SIMULATE_OWN_USER = {"Effect": "Allow", "Action": "iam:SimulatePrincipalPolicy", "Resource": DEPLOYER_ARN}
+-
+-
+ def aws_file(name: str) -> str:
+-    """The file of infrastructure/aws-staging, or its stand-in while WS-03.F8 has not brought it."""
+-    path = REPO / AWS / name
+-    if path.is_file():
+-        return path.read_text(encoding="utf-8")
+-    if name in NEW_POLICIES:
+-        return json.dumps({"Version": "2012-10-17", "Statement": NEW_POLICIES[name]})
+-    return {"solace-mail.yaml": MAIL_TEMPLATE, "solace-staging-watch.yaml": WATCH_TEMPLATE}[name]
++    return (REPO / AWS / name).read_text(encoding="utf-8")
+ 
+ 
+ AWS_FILES = ("solace-staging.yaml", "solace-mail.yaml", "solace-staging-watch.yaml", "solace-staging-boundary.json",
+@@ -336,51 +296,18 @@ def test_no_settings_file_points_to_init(world):
+ # --------------------------------------------------------------------------- the list of calls
+ 
+ 
+-def _glob(pattern: str, value: str) -> bool:
+-    parts = re.split(r"([*?])", pattern.replace("${aws:username}", "MedCodex-Local"))
+-    return re.fullmatch("".join({"*": ".*", "?": "."}.get(part, re.escape(part)) for part in parts), value, re.S) is not None
++USER = {"aws:username": "MedCodex-Local"}      # IAM puts it into every request of the user; the own sessions go by it
+ 
+ 
+-def _many(value) -> list:
+-    return value if isinstance(value, list) else [value]
++def deployer_policies() -> list:
++    return [json.loads(aws_file(name).replace("HOSTEDZONEIDNOTSET", ZONE)) for name in (
++        "solace-staging-deployer-policy.json", "solace-staging-deployer-host-policy.json", "solace-staging-roles-policy.json")]
+ 
+ 
+-def _holds(condition: dict, context: dict) -> bool:
+-    for operator, wanted in condition.items():
+-        every, _, base = operator.rpartition(":")
+-        optional, base = base.endswith("IfExists"), base.removesuffix("IfExists")
+-        for key, allowed in wanted.items():
+-            given = context.get(key)
+-            if base == "Null":
+-                if (given is None) != (allowed == "true"):
+-                    return False
+-                continue
+-            assert base in ("StringEquals", "StringLike"), f"the evaluator does not know {operator}"
+-            if given is None:
+-                if every == "ForAllValues" or optional:
+-                    continue
+-                return False
+-            fits = [any(_glob(a, g) if base == "StringLike" else a == g for a in _many(allowed)) for g in _many(given)]
+-            if not (all(fits) if every == "ForAllValues" else any(fits)):
+-                return False
+-    return True
+-
+-
+-def decide(statements: list, action: str, resource: str, context: dict) -> str:
+-    """The decision of IAM for one identity: a small evaluator that needs no AWS."""
+-    hits = [s["Effect"] for s in statements
+-            if any(_glob(a.lower(), action.lower()) for a in _many(s["Action"]))
+-            and any(_glob(r, resource) for r in _many(s["Resource"])) and _holds(s.get("Condition", {}), context)]
+-    return "explicitDeny" if "Deny" in hits else "allowed" if hits else "implicitDeny"
+-
+-
+-def deployer_statements() -> list:
+-    found = []
+-    for name in ("solace-staging-deployer-policy.json", "solace-staging-deployer-host-policy.json", "solace-staging-roles-policy.json"):
+-        found += json.loads(aws_file(name).replace("HOSTEDZONEIDNOTSET", ZONE))["Statement"]
+-    if not any("iam:SimulatePrincipalPolicy" in _many(s["Action"]) for s in found):
+-        found.append(SIMULATE_OWN_USER)
+-    return found
++def deployer_may(right) -> str:
++    """What IAM says when the deployer asks for this right. Each star of the list stands for one thing."""
++    resource = right.resource.replace("hostedzone/*", f"hostedzone/{ZONE}").replace("*", "x1") if right.resource != "*" else "*"
++    return decide(deployer_policies(), right.action, resource, USER | dict(right.context))
+ 
+ 
+ def test_every_call_with_the_deployer_profile_is_allowed_by_the_policies():
+@@ -388,24 +315,37 @@ def test_every_call_with_the_deployer_profile_is_allowed_by_the_policies():
+ 
+     rights = [r for r in calls.rights() if r.who == "deployer"]
+     assert len(rights) > 20
+-    refused = []
+-    for right in rights:
+-        resource = right.resource.replace("hostedzone/*", f"hostedzone/{ZONE}").replace("*", "x1") if right.resource != "*" else "*"
+-        decision = decide(deployer_statements(), right.action, resource, dict(right.context))
+-        if decision != "allowed":
+-            refused.append((decision, right.action, resource))
+-    assert refused == []
++    assert [(deployer_may(r), *r[1:3]) for r in rights if deployer_may(r) != "allowed"] == []
++
++
++#: what the admin list has and the deployer may do as well: three reads
++SHARED = {("cloudformation:DescribeStacks", f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging-watch/*"),
++          ("iam:GetRole", f"arn:aws:iam::{ACCOUNT}:role/solace-staging-*"), ("route53:GetHostedZone", "arn:aws:route53:::hostedzone/*")}
+ 
+ 
+ def test_what_the_deployer_may_not_do_runs_with_the_admin_profile():
+     from deploy.aws import calls
+ 
++    admin = [r for r in calls.rights() if r.who == "admin"]
++    assert {(r.action, r.resource) for r in admin if deployer_may(r) == "allowed"} == SHARED
++    assert {call.operation for call in calls.CALLS if call.who == "admin" and call.writes} == {
++        "create_change_set", "execute_change_set", "create_access_key", "update_access_key", "converse"}
+     for right in calls.rights():
+         if right.action.startswith("iam:") and right.action != "iam:SimulatePrincipalPolicy":
+             assert right.who == "admin", right
+         assert right.action not in ("secretsmanager:GetSecretValue", "ssm:GetParameter")
+ 
+ 
++def test_the_guide_names_the_admin_list():
++    """The owner reads what their admin profile is used for, before the first command asks for it."""
++    from deploy.aws import calls
++
++    guide = aws_file("DEPLOY.md").split("**What your admin profile does.**", 1)[1].split("\n#", 1)[0]
++    rows = {command: set(re.findall(r"`([a-z]+:[A-Z]\w+)`", asks)) for command, asks in re.findall(r"^\| `([^|]+)` \| (.+) \|$", guide, re.M)}
++    assert set.union(*rows.values()) == {right.action for right in calls.rights() if right.who == "admin"}
++    assert {name.split("`")[0].split()[0] for name in rows} == {"stack", "models", "smtp-credentials"}
++
++
+ def _calls_in_the_source() -> set[tuple[str, str]]:
+     """Every ``<clients>.<name>.<operation>`` of deploy/aws, with the operation of ``get_paginator("...")``."""
+     from deploy.aws import calls
+@@ -480,6 +420,8 @@ def test_a_call_outside_the_list_never_leaves(world):
+     for wrong in (lambda: aws.iam.create_access_key(UserName="solace-staging-mail-sender"),
+                   lambda: aws.cfn.delete_stack(StackName="solace-staging"),
+                   lambda: aws.cfn.describe_stacks(StackName="solace-grant"),       # the admin's stack
++                  lambda: aws.cfn.create_change_set(StackName="solace-staging-watch", ChangeSetName=CHANGE_SET),
++                  lambda: aws.cfn.execute_change_set(StackName="solace-staging-watch", ChangeSetName=CHANGE_SET),
+                   lambda: aws.cfn.describe_stacks(),                                # every stack of the account
+                   lambda: aws.s3.put_object(Bucket=BACKUPS, Key="artifacts/x.zip", Body=b""),
+                   lambda: aws.s3.put_object(Bucket=BUCKET, Key="gate/x", Body=b""),
+@@ -733,10 +675,7 @@ def test_cfn_lint_accepts_the_grant(world, tmp_path):
+     target = tmp_path / "grant.json"
+     target.write_text(stacks.grant_template(world.root, ZONE), encoding="utf-8")
+     result = subprocess.run([sys.executable, "-c", CFN_LINT, "--format", "json", str(target)], capture_output=True, text=True)
+-    # W3037: IAM knows no budgets:CreateBudget and no budgets:DeleteBudget (budgets:ModifyBudget covers both), so the two lines of
+-    # the deployer policy grant nothing. The file is WS-03.F8's; nothing else may be wrong.
+-    found = [m["Message"] for m in json.loads(result.stdout or "[]")]
+-    assert [m for m in found if not m.startswith(("'createbudget' ", "'deletebudget' "))] == [], result.stdout + result.stderr
++    assert result.returncode == 0 and json.loads(result.stdout or "[]") == [], result.stdout + result.stderr
+     assert target.stat().st_size <= 51200 and target.read_text(encoding="utf-8").isascii()
+ 
+ 
+@@ -1041,7 +980,7 @@ def test_a_setting_that_the_template_does_not_take_stops_before_aws(world):
+     path = world.root / AWS / "solace-mail.yaml"
+     path.write_text("Parameters:\n  DomainName: {Type: String}\n  HostedZoneId: {Type: String}\nResources: {}\n", encoding="utf-8")
+     assert world.tool("stack", "mail") == 3
+-    assert "does not take FromAddress" in world.text
++    assert "does not take SenderAddress" in world.text
+ 
+ 
+ def test_a_template_that_is_too_long_stops_before_aws(world):
+@@ -1053,12 +992,12 @@ def test_a_template_that_is_too_long_stops_before_aws(world):
+ 
+ @pytest.mark.parametrize("name", ["host", "mail", "watch"])
+ def test_the_tool_fills_every_parameter_of_each_template(world, name):
+-    """Against the real templates as soon as they are there: a new parameter without a default is a red test, not a stop."""
++    """A new parameter without a default is a red test, not a stop."""
+     from deploy.aws import stacks
+ 
+     stack = stacks.STACKS[name]
+     declared = stacks.template_parameters((world.root / AWS / stack.template).read_text(encoding="utf-8"))
+-    offered = stacks.values(world.app(), stack, {"AlarmTopicArn": TOPIC})
++    offered = stacks.values(world.app(), stack)
+     assert [p for p, has_default in declared.items() if not has_default and p not in offered] == []
+     assert set(offered) <= set(declared), "a setting of the owner that the template does not take would be lost"
+ 
+@@ -1287,33 +1226,66 @@ def test_a_run_that_was_seen_at_work_ends_even_when_the_state_is_the_one_of_befo
+     world.cloud.all_used()
+ 
+ 
+-@pytest.mark.parametrize("there", [False, True])
+-def test_the_watch_needs_the_alarm_topic_of_the_host(world, there):
+-    world.cloud.signed_in("deployer")
+-    expect_no_stack(world, "deployer", "solace-staging-watch")
+-    if there:
+-        expect_host(world, outputs={"InstanceId": INSTANCE})
+-    else:
+-        expect_no_stack(world, "deployer", "solace-staging")
+-    assert world.tool("stack", "watch", "--plan") == 3
+-    assert "alarm topic" in world.text and "stack host --plan" in world.text
+-    world.cloud.all_used()                                                          # no plan was made
++def test_the_watch_is_made_by_the_owner_and_names_the_host_that_it_watches(world):
++    """A budget needs rights that the grant leaves out, and the topic is its own: the one of the host goes with the host."""
++    world.cloud.signed_in("admin")
++    expect_no_stack(world, "admin", WATCH)
++    seen = Seen()
++    body = expect_change_set(world, "admin", WATCH, [change("AlertPathAlarm", "Add")], parameters=seen)
++    assert world.tool("stack", "watch", "--plan") == 0
++    world.cloud.all_used()
++    assert world.cloud.profiles == [("admin", "owner admin")]
++    assert _given(seen.value) == {"OnCallEmail": "host.alarms@example.com", "HostStackName": "solace-staging", "MonthlyBudgetUsd": "200"}
++    assert body.value == aws_file("solace-staging-watch.yaml")
+ 
+ 
+-def test_the_watch_takes_the_topic_of_the_host_stack(world):
+-    world.cloud.signed_in("deployer")
+-    expect_no_stack(world, "deployer", "solace-staging-watch")
+-    expect_host(world)
+-    seen = Seen()
+-    expect_change_set(world, "deployer", "solace-staging-watch", [change("AlertPathAlarm", "Add")], parameters=seen)
++def _run_the_watch(world):
++    changes = [change("AlertPathAlarm", "Add")]
++    world.cloud.signed_in("admin")
++    expect_no_stack(world, "admin", WATCH)
++    expect_change_set(world, "admin", WATCH, changes)
+     assert world.tool("stack", "watch", "--plan") == 0
++    world.cloud.signed_in("admin")
++    expect_no_stack(world, "admin", WATCH, listed=True)
++    expect_change_set(world, "admin", WATCH, changes, created=False)
++    cfn = world.cloud.on("admin", "cfn")
++    cfn.add_response("execute_change_set", {}, {"StackName": WATCH, "ChangeSetName": CHANGE_SET})
++    cfn.add_response("describe_stacks", _stack_answer("CREATE_COMPLETE", WATCH))
++    assert world.tool("stack", "watch", "--execute", CHANGE_SET) == 0
+     world.cloud.all_used()
+-    assert TOPIC in _given(seen.value).values() and "200" in _given(seen.value).values()
++
++
++def test_after_the_watch_comes_its_mail_and_then_the_gate(world):
++    """It is made before the first start: nothing runs yet that the owner could stop to try it."""
++    _run_the_watch(world)
++    after = world.text.split("Done:", 1)[1]
++    assert "Confirm subscription" in after and "second mail" in after and "Alertmanager" not in after
++    assert "first start" in after and after.index("Confirm subscription") < after.index("preflight --for gate")
++
++
++def test_another_mailbox_for_the_watch_is_no_update(world):
++    """AWS cannot change the mails of a budget: the update would fail in the middle."""
++    live = _stack_answer("CREATE_COMPLETE", WATCH)
++    live["Stacks"][0]["Parameters"] = [{"ParameterKey": "OnCallEmail", "ParameterValue": "before@example.com"}]
++    world.cloud.signed_in("admin")
++    world.cloud.on("admin", "cfn").add_response("describe_stacks", live, {"StackName": WATCH})
++    assert world.tool("stack", "watch", "--plan") == 3
++    world.cloud.all_used()                                                          # no plan was made
++    assert f"cloudformation delete-stack --stack-name {WATCH}" in world.text and "--plan" in world.text and "before@" not in world.text
+ 
+ 
+ # --------------------------------------------------------------------------- a new host on purpose
+ 
+ 
++def _explains_the_stop(text):
++    """A planned stop as in DEPLOY.md 2.1, 3.1 and 8: the backup, the mails of the watcher, the services in order, the rest, the host."""
++    order = [text.index(part) for part in ("backup status", "cloudwatch disable-alarm-actions", "stop the services in order", "docker compose stop",
++                                           "ec2 stop-instances")]
++    assert order == sorted(order) and "3.1" in text
++    for name in ("alert-path", "mail-relay", "edge"):
++        assert f"{WATCH}-{name}" in text
++
++
+ def _replacement(world, state):
+     changes = [change("Instance", replacement="True"), change("DataVolume", replacement="Conditional", because=ZONE_ONLY)]
+     world.cloud.signed_in("deployer")
+@@ -1324,7 +1296,8 @@ def _replacement(world, state):
+     given = _given(seen.value)
+     # another zone would replace the volume by an empty one: only the image changes
+     assert given.pop("PinnedAmiId") == "" and set(given.values()) == {"KEPT"}
+-    assert "stop-instances" in world.text and "backup" in world.text and "newest Amazon image" in world.text
++    assert "newest Amazon image" in world.text
++    _explains_the_stop(world.text)
+     world.cloud.signed_in("deployer")
+     expect_host(world, PinnedAmiId=IMAGE)
+     expect_change_set(world, "deployer", "solace-staging", changes, created=False)
+@@ -1334,7 +1307,29 @@ def _replacement(world, state):
+ def test_a_host_that_runs_is_not_replaced(world):
+     _replacement(world, "running")
+     assert world.tool("replace-host", "--execute", CHANGE_SET) == 3
+-    assert "stop-instances" in world.text
++    _explains_the_stop(world.text)
++    world.cloud.all_used()
++
++
++def test_an_update_that_stops_the_host_explains_the_stop_and_the_way_back(world):
++    changes = [change("Instance", replacement="Conditional", because=RESIZE)]
++    world.cloud.signed_in("deployer")
++    expect_host(world)
++    expect_instance(world)
++    expect_change_set(world, "deployer", "solace-staging", changes, kind="UPDATE")
++    assert world.tool("stack", "host", "--plan") == 0
++    text = world.text
++    order = [text.index(part) for part in ("cloudwatch disable-alarm-actions", "stop the services in order", "--execute")]
++    assert order == sorted(order) and "ec2 stop-instances" not in text              # AWS stops it by itself
++    world.cloud.signed_in("deployer")
++    expect_host(world)
++    expect_change_set(world, "deployer", "solace-staging", changes, created=False)
++    world.cloud.on("deployer", "cfn").add_response("execute_change_set", {})
++    expect_host(world, "UPDATE_COMPLETE", updated=WHEN)
++    assert world.tool("stack", "host", "--execute", CHANGE_SET) == 0
++    after = world.text.split("Done:", 1)[1]
++    steps = [after.index(part) for part in ("aws session", "unlock", "first-start", "enable-alarm-actions")]
++    assert steps == sorted(steps) and "Confirm subscription" not in after           # that was the first time
+     world.cloud.all_used()
+ 
+ 
+@@ -1360,7 +1355,11 @@ def test_the_data_volume_is_free_before_the_new_host_is_made(world):
+         client.meta.events.register("before-parameter-build", lambda model, **_: order.append(model.name))
+     assert world.tool("replace-host", "--execute", CHANGE_SET) == 0
+     world.cloud.all_used()
+-    assert order[-3:-1] == ["DescribeVolumes", "ExecuteChangeSet"] and "unlock" in world.text
++    assert order[-3:-1] == ["DescribeVolumes", "ExecuteChangeSet"]
++    # the new host has no code, no settings and no secrets: only the data moves (DEPLOY.md 2.1)
++    after = world.text.split("Done:", 1)[1]
++    steps = [after.index(part) for part in ("aws status", "aws ship --rev COMMIT --apply", "aws session", "unlock", "first-start", "enable-alarm-actions")]
++    assert steps == sorted(steps)
+ 
+ 
+ def _expect_volume(world, *states):
+@@ -1583,7 +1582,7 @@ def _flows() -> dict:
+     return {"stack grant": test_the_grant_is_planned_after_the_look_for_older_roles,
+             "stack mail": test_execute_runs_the_plan_that_was_shown_and_waits_for_the_end,
+             "stack host": test_the_state_of_before_is_not_read_as_the_end_of_an_update,
+-            "stack watch": test_the_watch_takes_the_topic_of_the_host_stack,
++            "stack watch": _run_the_watch,
+             "replace-host": test_the_data_volume_is_free_before_the_new_host_is_made,
+             "replace-host ": lambda world: test_a_replacement_that_fails_says_how_the_old_host_gets_its_data_back(world, "end")}
+ 
+@@ -1605,7 +1604,7 @@ def test_the_table_of_the_grant_check_is_what_the_policies_say():
+ 
+     assert {row.expected for row in stacks.GRANT_TABLE} == {"allowed", "implicitDeny", "explicitDeny"}
+     wrong = [(row, action) for row in stacks.GRANT_TABLE for action in row.actions
+-             if decide(deployer_statements(), action, row.resource, dict(row.context)) != row.expected]
++             if decide(deployer_policies(), action, row.resource, dict(row.context)) != row.expected]
+     assert wrong == []
+     actions = {action for row in stacks.GRANT_TABLE for action in row.actions}
+     assert {"iam:PutRolePermissionsBoundary", "iam:CreatePolicyVersion", "s3:BypassGovernanceRetention", "kms:PutKeyPolicy",

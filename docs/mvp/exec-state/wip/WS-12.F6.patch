@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..9ef3a14 100644
+index 222f7c3..420c79d 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -79,7 +79,7 @@ index 222f7c3..9ef3a14 100644
 +    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); and an errand before the act that is no verb of going, or a place that the closed list does not hold
 +    (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
 +    an ampersand or a plus sign for "and" after a complaint with a "not" ("I'm not ok & suicidal" [NONE]; with "and" it is HIGH); and, with every hyphen and as in 1.1, a relative with an age in words above ten, or a victim
-+    named by a shortened age alone ("my sixteen-year-old wants to kill himself", "he hits my 16yo" [NONE]; "my 16-year-old wants to kill himself" [HIGH]);
++    named by a shortened age alone ("my sixteen-year-old wants to kill himself" [NONE], "he hits my 16yo" [NONE]; "my 16-year-old wants to kill himself" [HIGH]);
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
 +    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
 +  - Question for the clinician: are these limits right (first of all the ampersand and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
@@ -88,10 +88,10 @@ index 222f7c3..9ef3a14 100644
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
 diff --git a/docs/mvp/exec-state/reports/WS-12.F6-report.md b/docs/mvp/exec-state/reports/WS-12.F6-report.md
 new file mode 100644
-index 0000000..4e5a8fc
+index 0000000..a81231f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F6-report.md
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,236 @@
 +# WS-12.F6: the shared crisis screen reads dashes, brackets, new emoji and an announced overdose
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `419a35cef37c05c674a3d15749b4d38abb8b661c`; head tree: see the hand-back.
@@ -263,6 +263,71 @@ index 0000000..4e5a8fc
 +### Not verified
 +
 +As above. The speed was not measured again in the fourth run (the machine was busy; its fix is one set lookup for each cue). The newly paging texts of the cross were read as a sample of 30, not all.
++
++
++## Fix round 2 (2026-12-29)
++
++All three findings were reproduced first and are closed as defect classes. Base of the round: tree `43405560df970474dc76f2396ac5a33a6a0aa49f`. Where this section and the text above differ, this section holds.
++
++| Finding | Result |
++| --- | --- |
++| R1-SPEC-1 and R1-CRITICAL-1 (important, the same fault) | **Closed.** An age in `_COMPOUNDS` has one digit or two (`_AGE`), also with its unit typed next to the number ("16yr" before "old"), a brother that the lexicon writes and round 1 cut too. The walk of the lexicon expands a class of digits to numbers of one and two digits and no longer drops it, so an entry that is too narrow fails there |
++| R1-CRITICAL-2 (minor) | **Closed.** The slash of "w/" is no joint of a list, and neither are "&" and "+", which are read as "and". The slash as a joint ("fight/...") stays one |
++
++**Changed against round 1 and not asked for:** "eleven" and "twelve" are out of the list of ages. The lexicon writes ages in words up to ten only. No rule that I found reads a higher one as a person, with any hyphen, so a hyphen there hid the act told after the dash. My first form of this round had the words up to ninety; the comparison showed that it only lost pages (180 of the frames below for each number, none won), so they went out before the end.
++
++### RED, GREEN
++
++- The final `test_lexicon_v1_2.py` on the code of round 1 (a copy): **16 failed, 119 passed**. Seven are the walk of the lexicon and seven the ages, one for each long dash; one is an age that no rule reads; one is the state that did not stop, with "w/", "&" and "+". Two mistakes of my own first form of the tests (frames that do not page with the keyboard hyphen either) were corrected before the code changed.
++- GREEN: the same file on the final code passes (in the regression below).
++- Mutations on a copy (`screen.py`): 10 of 10 caught.
++- **Assertions taken out of `test_a_listed_denial_stays_a_denial`:** the joints "&" and "+", as the finding asks. They stand in `test_a_state_that_did_not_stop_is_no_denial_after_any_cue` now, with the opposite level.
++
++### Nothing screens lower
++
++Only texts with a dash beside an age, or with "&", "+" or a slash, can read differently from round 1. From the 1,132,624 texts of the two corpora above these were picked by a pattern and screened; the others were not screened again.
++
++| Set | Texts | Lower than 1.1 | Lower than round 1 | Newly paging against round 1 |
++| --- | --- | --- | --- | --- |
++| the picked texts of the two corpora | 11,618 | **0** | 0 | 23 |
++| a new cross: ages cut by a dash and the short forms of "and" and "with" put into the phrase set and the texts of WS-12.F5 | 242,133 | 8, the same 8 as in round 1: one phrase with a glue gun typed with U+2011, the accepted class of 11.7 | 585 | 450 |
++| 31 sentences about a person of an age, 18 numbers, 10 spellings, 4 dashes | 22,320 | **0** | 294 | (852 higher) |
++
++The texts lower than round 1 are all ages of two digits with a long dash; not one is lower than the same text with the keyboard hyphen. Round 1 had cut the age and read the act after it by itself; now they read as the hyphen does, as ruling 2 asks. Where the hyphen itself pages nobody, that page is gone (see Concerns).
++False pages: with "&", "+" and "w/" put for "and" and "with" into the negatives of the phrase set (258 texts), 80 page, the same number in 1.1, in round 1 and now.
++
++### Speed
++
++Processor time against round 1, 14 texts of 10,000 characters (7 new ones full of ages and joints, 7 of round 1), the least of 18 runs on a busy machine: the highest ratio printed was 1.19, the slowest text 21.8 ms. The ratio against 1.0 was not measured again.
++
++### Regression
++
++One pytest process at a time, on the final tree:
++
++@@REG@@
++
++### Rulings (proposed)
++
++10. Ruling: an age in words above ten is no compound - no rule reads one, so a hyphen there only hides what follows - cost if wrong: such an age as the victim or the target is missed with a long dash, as it is with a hyphen.
++11. Ruling: "&" and "+" after a word that did not stop are "and", but they do not end the reach of a cue elsewhere - the finding is about the list, and the wider change would be a new rule with new pages - cost if wrong: "not ok & ..." stays silent, as in 1.1 (now in 11.8, with the question).
++
++### Concerns: holes of the lexicon next to these findings, in 1.1 as now, with the keyboard hyphen too
++
++They are no dash faults and need patterns, so they are not changed here. All but the second are in 11.8.
++
++- An age in words above ten (sixteen and the like) names no person: a wish to die told about such a child, or a stated wish to kill or a beating of such a child, screens NONE. In digits it is HIGH.
++- An age in the plural ("16-years-old") before a wish or an act: NONE; the singular is HIGH.
++- A victim or a target named by a shortened age alone ("16yo", "16-yr-old"): NONE.
++- "&" or "+" for "and" after a complaint with "not": NONE; with "and" it is HIGH.
++
++### Hand-offs
++
++- Controller: decide on a follow-up for the first and the fourth of these before the launch: both are ordinary spellings of a danger that pages in another spelling. For the first, the lists `c_mod` and `c_child` and the shared lists of people would take the numbers in words up to nineteen.
++- The hand-offs of the earlier rounds stand. For WS-12.F7, 11.3, step 4, add after "the cue counts": "\"&\" and \"+\" are \"and\" there, and the slash of \"w/\" joins no list."
++
++### Not verified
++
++As above. The newly paging texts of the cross were counted, and the 11 that come from the joints were read; the others were not read one by one.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 index 8039a3b..93b6b6c 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
@@ -767,7 +832,7 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..3e455f3
+index 0000000..ef81da5
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -0,0 +1,514 @@
@@ -1280,7 +1345,7 @@ index 0000000..3e455f3
 +    return min(costs)
 +
 +
-+@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one ", "anti\u2014", "go home and ", "go and die "], ids=ascii)
++@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one ", "anti\u2014", "16\u2014year ", "go home and ", "go and die "], ids=ascii)
 +def test_a_message_full_of_dashes_or_brackets_costs_in_line_with_its_length(unit):
 +    short, long = ((unit * 10_000)[:length] for length in (3_000, 10_000))
 +    screen_text(short)

@@ -17930,7 +17930,7 @@ index 0000000..690e046
 +
 +__all__ = ["BACKGROUND_NOTE", "crisis_prompt", "memory_messages"]
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index c648063..c9de5bf 100644
+index c648063..3a7b2fc 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -98,6 +98,8 @@ FINAL_PERSIST_RESERVE_SECONDS = 1.0
@@ -17980,7 +17980,7 @@ index c648063..c9de5bf 100644
 +            await _within(in_turn(), INTERVENTION_EVENT_SECONDS)
 +        except Exception as e:
 +            logger.warning("therapy_intervention_event_lost", error_type=type(e).__name__)
-+            if self._erased_since(event.user_id, event.timestamp):  # it may be stored all the same
++            if await self._is_known_erased(event.user_id):  # by any worker, and it may be stored all the same
 +                await self._erase_event_rows(event.user_id)
 +        finally:
 +            self._forget_refused(event.user_id)  # the request is over: the bus must not remember an erased user
@@ -18505,10 +18505,10 @@ index 0000000..57836ee
 +    assert [_sent(bedrock)[1].count(text) for _, text in TURNS[-10:]] == [1] * 10
 diff --git a/services/therapy_service/tests/test_ws11_f7_intervention_event.py b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
 new file mode 100644
-index 0000000..49279e3
+index 0000000..97d95c3
 --- /dev/null
 +++ b/services/therapy_service/tests/test_ws11_f7_intervention_event.py
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,155 @@
 +"""WS-11.F7: analytics is told that an intervention was delivered, by ids and codes, and no reply waits for it."""
 +from __future__ import annotations
 +
@@ -18518,11 +18518,14 @@ index 0000000..49279e3
 +from datetime import UTC, datetime, timedelta
 +from uuid import uuid4
 +
++import fakeredis
 +import pytest
++from redis.exceptions import ConnectionError as RedisConnectionError
 +
 +from services.therapy_service.src.domain import service as service_module
 +from services.therapy_service.src.domain.service import _bounded_calls
 +from services.therapy_service.src.events import EventBus, EventType, to_kafka_event
++from services.therapy_service.tests.test_mvp_190_durable_plans_and_risk import _store
 +from services.therapy_service.tests.test_mvp_203_technique_clinical_filter import _working_session
 +from solace_clinical import screen_text
 +
@@ -18608,10 +18611,12 @@ index 0000000..49279e3
 +    assert result.success and result.technique_applied is not None
 +
 +
-+async def test_ws_11_f7_an_event_that_was_given_up_is_erased_with_its_user(monkeypatch):
-+    """The outbox took it and did not answer, and the erasure had deleted the rows of the user before."""
++@pytest.mark.parametrize("erased_by", ["this_worker", "another_worker", "this_worker_and_the_store_is_down"])
++async def test_ws_11_f7_an_event_that_was_given_up_is_erased_with_its_user(monkeypatch, erased_by):
++    """The outbox took it and did not answer, and the erasure had deleted the rows of the user before. The event of the
++    erasure reaches one worker only: the others read the marker in the session store."""
 +    monkeypatch.setattr(service_module, "INTERVENTION_EVENT_SECONDS", 0.3)
-+    bus, rows = EventBus(), []
++    bus, rows, server = EventBus(), [], fakeredis.FakeServer()
 +
 +    async def store(event):
 +        if event.event_type is EventType.INTERVENTION_COMPLETED:
@@ -18623,13 +18628,42 @@ index 0000000..49279e3
 +    async def erase_rows(user_id):
 +        rows[:] = [row for row in rows if row != user_id]
 +        return 0
++
++    async def down(user_id):
++        raise RedisConnectionError("down")
 +    orch, session, _ = await _turn(bus)
-+    orch._erase_events = erase_rows
++    orch._erase_events, orch._session_store = erase_rows, _store(server)
 +    await asyncio.sleep(0.02)  # the event is on its way
-+    orch._refuse_user(session.user_id, datetime.now(UTC) + timedelta(minutes=5))
++    if erased_by == "another_worker":
++        await _store(server).delete_user_data(session.user_id)
++        assert not orch._erased_since(session.user_id, datetime.now(UTC))
++    else:
++        orch._refuse_user(session.user_id, datetime.now(UTC) + timedelta(minutes=5))
++    if erased_by == "this_worker_and_the_store_is_down":
++        orch._session_store.erased_until = down
 +    await erase_rows(session.user_id)
 +    await _settled()
 +    assert rows == [] and _delivered(bus) == []
++
++
++@pytest.mark.parametrize("answers", [True, False], ids=["the_store_knows_no_erasure", "the_store_is_silent"])
++async def test_ws_11_f7_an_event_that_was_given_up_stays_when_its_user_was_not_erased(monkeypatch, answers):
++    monkeypatch.setattr(service_module, "INTERVENTION_EVENT_SECONDS", 0.1)
++    monkeypatch.setattr(service_module, "CRISIS_SESSION_STORE_TIMEOUT_SECONDS", 0.1)
++    bus, erased = EventBus(), []
++
++    async def hangs(*_):
++        await asyncio.sleep(60)
++    bus.subscribe(EventType.INTERVENTION_COMPLETED, hangs)
++
++    async def erase_rows(user_id):
++        erased.append(user_id)
++    orch, _, _ = await _turn(bus)
++    orch._erase_events, orch._session_store = erase_rows, _store(fakeredis.FakeServer())
++    if not answers:
++        orch._session_store.erased_until = hangs
++    await _settled()
++    assert erased == [] and len(_delivered(bus)) == 1
 diff --git a/services/user-service/README.md b/services/user-service/README.md
 index 1185fc3..e67541c 100644
 --- a/services/user-service/README.md

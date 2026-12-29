@@ -11,6 +11,13 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-29 (15:00 UTC): 13 of 21 fix lanes joined in `w4fix`; five lanes running; three waiting
+- HEAD `152d63d`. Joined in `w4fix`, not landed: 13 of 21 fix lanes. New since 12:36: WS-15.F7 (controller commit `82ed5b0`; merge tests green: therapy 3478, diagnosis 9106, orchestrator 9219, safety 2364, personality 869, contracts 179, integration 480, bootstrap 775, infra 1054) and WS-13.F11 (controller commit `c83431c`; five open minors closed by the controller, test first; its merge tests are running).
+- Running (5): WS-12.F6 (`ws12f6`, `wf_b2c8f0e0-7d4`); WS-04.F6 (`ws04f6`, `wf_65ce0da8-2c1`); WS-11.F7 (`ws11f7`, `wf_6b20c730-b16`); WS-01.F6 (`ws01f6`, `wf_9019d535-9ff`); WS-13.F12 (`ws13f12`, `wf_a5d82b1e-959`, started 15:00 UTC on base `c83431c`).
+- Waiting (3): WS-03.F10 (with KEEP=1) and WS-03.F11, both after WS-04.F6 is joined; WS-12.F7 (documents, last).
+- Added to the plan before the landing: run `tests/clinical/test_screen_text_properties.py` once on a quiet machine; the live round includes `tests/e2e/test_ws13_f11_browser_access.py`; notification-service needs `CORS_ALLOWED_ORIGINS` in strict and goes out together with `docker-compose.prod.yml` and the Caddyfile.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-29 (12:36 UTC): final round: 11 of 21 fix lanes joined in `w4fix`, not landed; six lanes running; four not started
 - HEAD `042933a`. The landed branch holds W0 to W5 (`05d9c47`). The fixes of the final round are saved as patches, not landed.
 - Joined and tested in `w4fix` (merge tests green), not landed: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6, WS-09.F7, WS-06.F10, WS-09.F6. That is 11 of 21 fix lanes. The controller's time limit cut one `tests/deploy` run; rerun it in full.

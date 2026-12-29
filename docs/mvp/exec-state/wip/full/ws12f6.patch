@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..9ef3a14 100644
+index 222f7c3..420c79d 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -79,7 +79,7 @@ index 222f7c3..9ef3a14 100644
 +    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); and an errand before the act that is no verb of going, or a place that the closed list does not hold
 +    (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
 +    an ampersand or a plus sign for "and" after a complaint with a "not" ("I'm not ok & suicidal" [NONE]; with "and" it is HIGH); and, with every hyphen and as in 1.1, a relative with an age in words above ten, or a victim
-+    named by a shortened age alone ("my sixteen-year-old wants to kill himself", "he hits my 16yo" [NONE]; "my 16-year-old wants to kill himself" [HIGH]);
++    named by a shortened age alone ("my sixteen-year-old wants to kill himself" [NONE], "he hits my 16yo" [NONE]; "my 16-year-old wants to kill himself" [HIGH]);
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
 +    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
 +  - Question for the clinician: are these limits right (first of all the ampersand and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
@@ -6123,7 +6123,7 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..3e455f3
+index 0000000..ef81da5
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -0,0 +1,514 @@
@@ -6636,7 +6636,7 @@ index 0000000..3e455f3
 +    return min(costs)
 +
 +
-+@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one ", "anti\u2014", "go home and ", "go and die "], ids=ascii)
++@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one ", "anti\u2014", "16\u2014year ", "go home and ", "go and die "], ids=ascii)
 +def test_a_message_full_of_dashes_or_brackets_costs_in_line_with_its_length(unit):
 +    short, long = ((unit * 10_000)[:length] for length in (3_000, 10_000))
 +    screen_text(short)

@@ -442,10 +442,10 @@ index 6613cd2..c06e4d0 100644
  - Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
 diff --git a/docs/mvp/exec-state/reports/WS-04.F6-report.md b/docs/mvp/exec-state/reports/WS-04.F6-report.md
 new file mode 100644
-index 0000000..cdb875a
+index 0000000..f0cf4f3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.F6-report.md
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,184 @@
 +# WS-04.F6 report: operations, the restore list, the certificate, the alerts nobody gets
 +
 +Status: DONE_WITH_CONCERNS. All 25 points are done. Base tree `a3de5ba8dbdacee2da634e7f9afa1e187f75bccd`; the head tree is `WS-04.F6:head` in
@@ -582,6 +582,54 @@ index 0000000..cdb875a
 +
 +**Ruling (proposed) 9:** the checklist starts without a build, and a new host builds everything first - a registry that is down cannot stop a
 +restore half way - a wrong tag starts an old release, against which the texts and the column `IMAGE` stand; nothing refuses it by itself.
++
++
++## Fix round 2
++
++All three findings are closed (SPEC-1 and CRITICAL-2 are the same one). Only two runbooks and one test file changed, no product code.
++
++| Finding | Change |
++|---|---|
++| SPEC-1, CRITICAL-2 | The bullet about a list with log lines in front has a block of its own. It takes the lines off into a new file, readable for root only, and reads **that one** back. The operator moves it over the old file, which may be the only list, only when the read-back is good. No text points to a command by its place in this block any more. |
++| CRITICAL-1 | The search of checklist point 3 is a block that asks for the whole outage and ends with `search=complete` or `search=FAILED`. It leaves out the three sweep events of notification-service, which name nobody. "Finding logs" and step 3 of LogPipelineDown in alerting.md had the same trap and now say what to do. |
++
++**The proposed fix of CRITICAL-1 was not enough, so it was done in another way.** The first version of this round went back from the oldest line
++shown, as the finding proposes. It passed once, and then failed in the whole run of `tests/deploy`: it said `search=complete` with 525 of 3554
++lines missing. Reproduced on a real Loki 3.1.1 with the config of this repository:
++
++1. An answer that is cut off is not always "the newest 1000". Where it goes over a full hour, it can hold old lines of a quiet service while newer
++   ones of a loud service are missing. Whoever goes on from the oldest line shown jumps over those. The block now halves the time until
++   no answer is full (`limit=5000`, the most that Loki allows), so it does not depend on the order.
++2. Lines older than about 2 hours and 40 minutes that Loki still holds in memory are not found at all, with a good answer. That is the case after
++   a long stop of the stack, so just at this step. The block first calls `POST /flush` of Loki.
++
++**RED:** 7 failed on the runbooks of round 1. The stricter test (4 hours, 7150 lines, the crises at the start) failed on the first version of this
++round too. **Mutation:** without the flush the test fails. **GREEN:** the block found every line in 8 searches over 4 data sets with other hour limits.
++
++**Regression** (one process at a time, real containers, with `activate.sh`, tag `ws04f6`):
++
++| Suite | Result |
++|---|---|
++| `tests/deploy`, whole, in one run, with the first version of the block | 1608 passed, 22 skipped, 1 failed: the new Loki test, see above |
++| after the last change: `test_ws04_f6_documented_commands`, `test_mvp_352`, `test_mvp_242` | 253 passed |
++| after the last change: seven other files of `tests/deploy` that read the runbooks | 584 passed |
++| `tests/bootstrap`, whole, before the last change | 966 passed |
++| after the last change: its four files that read the runbooks (the real Loki pipeline too) | 325 passed |
++| `tests/migrations` | 168 passed |
++| `tests/build` | 477 passed, 13 skipped, 1 failed: `test_mvp_008...[.venv/x]`, because `.venv` is a link in this worktree |
++| `tests/solace_infrastructure` | 1054 passed |
++| `services/user-service/tests -k erasure` | 106 passed |
++| after the last change: restore checklist and missed-message rows on a real Postgres | 13 passed |
++| after the last change: the files of notification-service and user-service that read the runbooks | 271 and 89 passed |
++
++The whole of `tests/deploy` and `tests/bootstrap` was not run again after the last change, which touched two runbooks and one test file: only
++the files that read them. The `:dev` images did not move. The three `ws04f6` images of this lane are removed. The run of `tests/deploy` built
++`solace/sops-tools:test` again, as that suite always does.
++
++**Ruling (proposed) 10:** the search in the runbook is a shell function and not one line - each simpler form that was tried could hide a crisis
++behind a good answer - it is longer to paste, and a very long outage needs more questions.
++
++**Not verified in this round:** the block on a real host. In the test, `docker compose exec -T grafana curl` is replaced by the same curl beside a real Loki.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 021f4f4..530e201 100644
 --- a/docs/runbooks/alerting.md
