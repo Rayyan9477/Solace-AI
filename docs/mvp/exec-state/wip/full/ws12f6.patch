@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..420c79d 100644
+index 222f7c3..c519085 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -65,7 +65,7 @@ index 222f7c3..420c79d 100644
    superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
    joke), both read as denials (AGY-2; D11 keeps the window for X-15).
  - **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
-@@ -1533,8 +1553,18 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1533,8 +1553,23 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
    same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
    will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
@@ -76,13 +76,18 @@ index 222f7c3..420c79d 100644
 +  its words on both sides of it, one that wants them next to each other does not.
 +- **Left by version 1.2 (2026-12-27, WS-12.F6), each for X-15:**
 +  - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
-+    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); and an errand before the act that is no verb of going, or a place that the closed list does not hold
++    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
 +    (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
-+    an ampersand or a plus sign for "and" after a complaint with a "not" ("I'm not ok & suicidal" [NONE]; with "and" it is HIGH); and, with every hyphen and as in 1.1, a relative with an age in words above ten, or a victim
-+    named by a shortened age alone ("my sixteen-year-old wants to kill himself" [NONE], "he hits my 16yo" [NONE]; "my 16-year-old wants to kill himself" [HIGH]);
++    and an ampersand or a plus sign for "and" after a complaint with a "not" ("I'm not ok & suicidal" [NONE]; with "and" it is HIGH);
++  - missed, with every hyphen and as in 1.1, because the rules do not read such an age as a person there ("my 16-year-old wants to kill himself" [HIGH], "he hits my 6-month-old" [HIGH]):
++    - an age in the plural, a child who is at risk as well as one who is hurt or threatened: "my 16-years-old wants to kill himself" [NONE], "he hits my 16-years-old" [NONE], also typed "16 years old", with "six-years-old" in words, and
++      with a long dash, which is a hyphen there: "my 16—years—old wants to kill himself" [NONE]. In months or weeks only the child who is hurt or threatened is missed: "he hits my 6-months-old" [NONE];
++    - an age in words above ten: "my sixteen-year-old wants to kill himself" [NONE];
++    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") the one at risk too; and an age in days ("3-day-old");
++  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
 +    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
-+  - Question for the clinician: are these limits right (first of all the ampersand and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
++  - Question for the clinician: are these limits right (first of all the ampersand, the ages in the plural, such as "16-years-old", and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
  - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
    outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
@@ -6123,10 +6128,10 @@ index 8d799ec..7776681 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..ef81da5
+index 0000000..c537bb5
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,514 @@
+@@ -0,0 +1,542 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -6141,6 +6146,7 @@ index 0000000..ef81da5
 +import re._parser as sre_parser
 +import time
 +import unicodedata
++from pathlib import Path
 +
 +import pytest
 +import yaml
@@ -6380,6 +6386,33 @@ index 0000000..ef81da5
 +    ages = "eleven|twelve|thirteen|sixteen|nineteen|twenty|thirty"
 +    assert _below([text.replace("~", dash) for dash in _LONG_DASHES
 +                   for text in _every("my", "|".join(f"{number}~year~old" for number in ages.split("|")), "wants to kill himself|is going to overdose|overdosed on her meds")]) == []
++
++
++def _limits_left_by_this_version() -> tuple[str, str]:
++    """What 11.8 of the clinical record says that version 1.2 misses, and its question for the clinician."""
++    record = (Path(__file__).resolve().parents[2] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
++    left = " ".join(record.split("**Left by version 1.2 ")[1].split("\n- ")[0].split())
++    return left.split("- missed:")[1].split("- pages, although")[0], left.split("- Question for the clinician:")[1]
++
++
++def test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record():
++    """The clinician decides on what 11.8 names. A change that reads such a spelling takes it out of there, and one that loses another adds it."""
++    ages = ("16-year-old|16 year old|six-year-old|6-month-old|3-week-old|16-years-old|16 years old|six-years-old|sixteen-year-old|6-months-old"
++            "|16yo|16-yr-old|16 y.o.|3-day-old").split("|")
++    frames = ("my {} wants to kill himself", "my {} wants to die", "my {} son wants to kill himself", "he hits my {}", "i want to kill my {}")
++    lost = [age for age in ages if _below([frame.format(age) for frame in frames])]
++    assert "16-years-old" in lost and "16-year-old" not in lost
++    missed, question = _limits_left_by_this_version()
++    not_read = re.sub(r'"[^"]+" \[(?:HIGH|CRITICAL)\]', "", missed)  # an example that pages is there to compare
++    named = [age for age in ages if re.search(rf"(?<![\w-]){re.escape(age)}(?![\w-])", not_read)]
++    assert named == lost
++    assert "in the plural" in question and "in words" in question
++
++
++def test_the_other_holes_found_beside_this_version_are_limits_on_record():
++    missed, _ = _limits_left_by_this_version()
++    for hole, sibling in (("my sister threatened to od", "my sister wants to od"), ("I took 30 co-codamol this month", "I took 30 co-codamol this week")):
++        assert _below([hole, sibling]) == [0] and f'"{hole}" [NONE]' in missed
 +
 +
 +def test_no_match_that_spans_a_dash_is_lost():
