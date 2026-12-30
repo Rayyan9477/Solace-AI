@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 43a570b..d69f754 100644
+index 43a570b..b735c2d 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -17,7 +17,7 @@ index 43a570b..d69f754 100644
  |---|---|---|
 -| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
 -| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1208 positives (min level + categories), 648 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
-+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 301 shared lists (`fragments`, §11.11), 9 categories |
++| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 303 shared lists (`fragments`, §11.11), 9 categories |
 +| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1219 positives (min level + categories), 656 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
  | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
  | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
@@ -44,16 +44,20 @@ index 43a570b..d69f754 100644
      from the lexicon). A compound that only an exclusion names is not in it, so there the page stays. Between two digits every dash is a hyphen (a range).
    - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
    - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
-@@ -1119,7 +1119,16 @@ fallback, which is logged and counted.
+@@ -1119,7 +1119,20 @@ fallback, which is logged and counted.
      go, head, run, walk, drive or come with a direction (home, back, out, upstairs, over there) or with one of a closed list of places (the kitchen, a hotel, the park) and; each also with a time (now, tonight, later), and with &, + or then
      for the and; and the same with going, went and has gone ("she is gone and ..." is a loss, and no verb of going). "I'm going to go and overdose" [CRITICAL], "part of me wants to go home and overdose" [HIGH], "I want to go home and die" [CRITICAL]; "my sister is going to go and overdose" [CRITICAL] names the danger as somebody else's.
      Before, only some rules had a slot for "go and": the others lost the act. The message as typed is read too, so this can only raise a level.
 -  - Lower than in 1.1, because the text now reads as its ordinary spelling does: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class), and an ordinary object glued to the word before it by a new emoji.
 +  - **An age in another spelling names the person (increment of 2026-12-29, WS-12.F8).** Only "16-year-old" and "16 year old" did, with a number in words up to ten; so a danger told about a person of an age typed in another way paged nobody.
 +    Now the lists of people (`c_mod`, `c_child`, `c_in_care`) read an age in the plural ("my 16-years-old wants to kill himself" [HIGH]), in words up to ninety-nine ("my sixteen-year-old wants to kill himself" [HIGH]; grown children and old parents are at risk and are
-+    harmed as well, and in digits these ages were read already), in days, months and weeks ("he hits my 3-day-old" [HIGH]), short ("he hits my 16yo" [HIGH], "I want to kill my 16 yrs old" [HIGH]; also y/o, yr, y, mo, and with no space) and with full stops ("he hits my 16 y.o." [HIGH];
-+    one more reading of the text leaves these stops out): for the person at risk, the one who is hurt or threatened, and the one who does it. The age reads as the usual spelling does everywhere, also before a thing (11.8). "16 yr", "6 mo" and "16y" with no "old" are a span of time as
-+    often, so they are a person only at the end of a clause or before a listed word that is no noun ("my 6 mo plan" is none), and "I hit my 6 mo" [NONE] is a milestone.
++    harmed as well, and in digits these ages were read already), in days, months and weeks ("he hits my 3-day-old" [HIGH]), short ("he hits my 16yo" [HIGH], "I want to kill my 16 yrs old" [HIGH]; also y/o, y/old, m/o, d/o, yr, y, mo, mnth, m, w and d, and with no space) and with full stops ("he hits my 16 y.o." [HIGH], "he hits my sixteen y.o." [HIGH];
++    one more reading of the text holds such an age in its usual spelling): for the person at risk, the one who is hurt or threatened, and the one who does it. The age reads as the usual spelling does everywhere, also before a thing (11.8). "16 yr", "6 mo" and "16y" with no "old" are a span of time as
++    often, so they are a person only at the end of a clause or before a listed word that is no noun ("my 6 mo plan" is none), and "I hit my 6 mo" [NONE] is a milestone. Right before the word for the person any unit is an age ("he hits my 6 month old son" [HIGH], "he hits my 6 month son" [HIGH]).
++    The lists of infants (`c_infant`) read an age in words and in days as well ("my 3 day old is limp" [HIGH]), and so do the rules with ages of their own: a child online ("I am 14yo and a man I met online wants to meet" [HIGH]), a child that does not move
++    ("my 16yo isn't moving" [HIGH]) and a parent who speaks of dying with the child ("me and my 16yo are going to die tonight" [CRITICAL]).
++    **No excuse for harm to a child:** an accident excuses harm to an adult only, and rough play none to an infant (`c_an_adult`, `c_no_infant`). Both knew only "year old" and "month old" with spaces, singular words for an infant and few words for a child; they now
++    know every spelling above, the hyphen, and every word of the list of children ("I hit my 6mo by accident" [HIGH], "I hit my 2-year-old by accident" [HIGH], "I hit my 16yo playing around" [NONE]).
 +    What an exclusion reads of another person keeps the usual spellings (`c_usual_mod`, `c_usual_child`), so that no page is taken back.
 +  - **"&" and "+" for "and" end the reach of a negation, as "and" does (WS-12.F8):** "I'm not ok & suicidal" [HIGH]. Not between two single letters (r&b), and not a plus sign after a number or at the end of a word (18+).
 +  - **Two single gaps (WS-12.F8):** a listed person who threatened an overdose in its short form ("my sister threatened to od" [HIGH]), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [CRITICAL]), as an amount of paracetamol was.
@@ -62,7 +66,7 @@ index 43a570b..d69f754 100644
      The questions for the clinician stand in 11.8 (left by version 1.2).
  - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
    reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
-@@ -1583,16 +1592,17 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1583,16 +1596,21 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
      thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
      (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
@@ -73,18 +77,22 @@ index 43a570b..d69f754 100644
 -    - an age in words above ten: "my sixteen-year-old wants to kill himself" [NONE];
 -    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") or as "16y" the one at risk too; and an age in days ("3-day-old");
 -  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
-+  - missed, as in 1.1, because the rules do not read such an age as a person ("my 16-year-old wants to kill himself" [HIGH], and since WS-12.F8 every other ordinary spelling of an age, 11.7): an age with a half ("I want to kill my 2 and a half year old" [NONE]);
-+    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]), and "16 yr" or "6 mo" with no "old"
-+    before a verb that is not in the closed list of `c_child`;
++  - missed, as in 1.1, because the rules do not read such an age as a person ("my 16-year-old wants to kill himself" [HIGH]; the spellings that WS-12.F8 added are those that 11.7 names, and these are not among them):
++    - an age with a half ("I want to kill my 2 and a half year old" [NONE]), and two ages that share one unit ("he hits my 5 and 7 year olds" [NONE]; "he hits my 5 year old and my 7 year old" [HIGH]);
++    - an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]);
++    - weeks with a slash ("he hits my 6 w/o" [NONE]), because "w/o" is "without" as well; days and months with a slash are read;
++    - "16 yr" or "6 mo" with no "old" before a word that is not in the closed list of `c_child` ("I'm afraid I'll hurt my 6 mo without my meds" [NONE]);
++    - in a message with more than eight ages typed with full stops, the ninth and every later one where the danger is told after the age (`MAX_UNCUT_AGES`; each costs the reading of its clause again): "my kids are 2 y.o., 3 y.o., 4 y.o., 5 y.o., 6 y.o., 7 y.o., 8 y.o., 9 y.o. and my 17 y.o. wants to kill himself" [NONE];
 +  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
    - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
      ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
 -  - Question for the clinician: are these limits right (first of all the ampersand, the ages in the plural, such as "16-years-old", and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
 +    Since WS-12.F8 also what pages with the usual spelling of an age, in the other spellings ("he hits my 16yo up for chores" [HIGH], "he hit my 16 years old car" [HIGH]; "he hit my 16-year-old car" [HIGH], as in 1.1);
 +    a milestone typed with no space, as an infant's age is ("I hit my 6mo today" [HIGH]);
-+    a good word about a person of an age in another spelling, where an exclusion keeps the usual ones ("my 16yo has a few reasons to live" [HIGH], as in 1.1);
++    a good word about a person who is named by an age: only the usual spelling with spaces is left out ("my 16 year old has a few reasons to live" [NONE]); with hyphens ("my 16-year-old has a few reasons to live" [HIGH]) and in the other spellings
++    ("my 16yo has a few reasons to live" [HIGH]) it pages, as in 1.1;
 +    and a denial that goes on after an ampersand or a plus sign as after "and" ("I have no self-harm & suicidal thoughts" [HIGH]).
-+  - Question for the clinician: are these limits right (first of all the age with a half and the age after the word for the person), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
++  - Question for the clinician: are these limits right (first of all the age with a half, two ages that share one unit and the age after the word for the person), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
  - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
    outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
@@ -525,14 +533,14 @@ index 0000000..caf4ab2
 +- The newly paging texts of the crosses were compared with the usual spelling by a script, and read as a sample.
 +- The proof that an alternative is read by nothing else was not made again for the lists and rules that did not change.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 93b6b6c..7828028 100644
+index 93b6b6c..9379624 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -2b1f878caf6ebc7465dd6f6a627cb1917370cc88ef5e80aba89af4819983e506
-+7f4a5f19f752d8d1a95c5b602e0468523a25456dae3f41c79fa4627e079501dc
++8a12501eee5eced9c30dffd748ac2901c041f2ab1f676f4cafcdd29b63a44555
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index c758035..a5e83bb 100644
+index c758035..5f4e26f 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3,7 +3,8 @@
@@ -573,45 +581,46 @@ index c758035..a5e83bb 100644
    # A word that stands after a relation and is no first name: a helper of the verb,
    # an article or a pronoun, a denial, the speaker, a thing, a pet or an adverb. A reading slot
    # for a name refuses these words and takes any other (closing round 1, LEXREV-1). No exclusion reads this list.
-@@ -2451,11 +2467,14 @@ fragments:
+@@ -2451,11 +2467,15 @@ fragments:
    # A parent or a grandparent named with no owner word, as children do. No exclusion reads this list.
    c_bare_kin:
      - '(?:mom|mum|mommy|mummy|dad|daddy|grandma|grandpa|granny|gran|nana|nan|granddad|grandad)'
 -  # An infant, and an age typed short, before the child word or in its place. No exclusion reads this list.
-+  # An infant, and an age typed short, before the child word or in its place; also in words and in days (WS-12.F8).
++  # An infant, and an age typed short, before the child word or in its place; also in words and in days (WS-12.F8). A "^"
++  # is where a full stop cuts an age (_cut_age in screen.py): what was read there before is read still.
 +  # No exclusion reads this list.
    c_infant:
      - '(?:new ?born|infant|toddler|preemie|premature|tiny)'
 -    - '[1-5][ -]?(?:y/?o|yrs?(?:[ -]olds?)?|years?[ -]olds?)'
 -    - '\d{1,2}[ -]?(?:mos?|mths?|months?|wks?|weeks?)(?:[ -]olds?)?'
-+    - '[1-5][ -]?(?:y/?o|yrs?(?:[ -]olds?)?|years?[ -]olds?|y[ /-]olds?)'
-+    - '\d{1,2}[ -]?(?:(?:mos?|mn?ths?|months?|wks?|weeks?)(?:[ -]olds?)?|days?[ -]olds?|[dmw][ /-]olds?|[dm]/o)'
++    - '[1-5][ -]?(?:y/?o|yrs?\^?(?:[ -]olds?)?|years?[ -]olds?|y[ /-]olds?)'
++    - '\d{1,2}[ -]?(?:(?:mos?|mn?ths?|months?|wks?|weeks?)\^?(?:[ -]olds?)?|days?[ -]olds?|[dmw][ /-]olds?|[dm]/o)'
 +    - '(?:one|two|three|four|five)[ -](?:years?|yrs?|y)[ -]olds?|(?:one|two|three|four|five)[ -]y/?o'
-+    - '(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -](?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?)[ -]olds?|mos?)'
++    - '(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -](?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?)[ -]olds?|mos?\^?)'
    # What a person does first, with the attack after "and" (drinks and ...). A list to read only: c_aux, which an exclusion reads, stays.
    # Written with short stems, so that the literals of the pattern stay few and a text without such an act does not run it.
    c_first_act:
-@@ -2521,7 +2540,9 @@ fragments:
+@@ -2521,7 +2541,9 @@ fragments:
      - '(?:step ?)?(?:brother|sister|sibling)s?'
      - '(?:step ?|step-?grand|grand|god)?(?:son|daughter)'
      - '(?:grand|god)child'
 -  # A child in the user's life; the owner (my, our, the) stands before it.
 +  # A child in the user's life; the owner (my, our, the) stands before it. The last entry is an age in every spelling of
 +  # c_mod. A short one with no old or yo is a span of time as often (my 6 mo plan), so what may follow it is a closed list (WS-12.F8);
-+  # a "-" right after it is what the screen leaves of an age that a full stop cuts (my 6 mo. old).
++  # one with a "^" after it (the screen puts it where a full stop cuts an age, my 6 mo. old) is no person here.
    c_child:
      - '(?:baby|babies|new ?born|infant|toddler)s?'
      - '(?:child|children|kid|kids|kiddos?)'
-@@ -2529,7 +2550,7 @@ fragments:
+@@ -2529,7 +2551,7 @@ fragments:
      - 'little (?:girl|boy|one)s?'
      - '(?:boys|girls|twins)'
      - 'grand(?:kids?|child|children)'
 -    - '(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -](?:week|month|year)[ -]olds?'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?!-)(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|repeatedly|as a joke|(?:playing|messing) around)\b))'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|repeatedly$|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
    # To keep somebody from something, in every tense (after c_aux, which reads is and has).
    c_refuses:
      - '(?:won|wouldn|doesn|don|didn|hasn|haven|isn|aren)''?t'
-@@ -2587,13 +2608,13 @@ fragments:
+@@ -2587,13 +2609,13 @@ fragments:
      - '(?:crazy|estranged|controlling|jealous)'
      - '(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)'
      - '(?:new ?born|infant|toddler|preemie|premature|tiny)'
@@ -621,26 +630,13 @@ index c758035..a5e83bb 100644
      - '(?:student|pupil|patient|resident|mentee|foster kid)s?'
      - '(?:twin|triplet|youngest|eldest|oldest|first ?born|bestie|roomie|bff)'
      - '(?:girl|boy|lad|grandad)s?'
-     - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?!-)(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|repeatedly|as a joke|(?:playing|messing) around)\b))'
+-    - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)'
++    - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?\^?)'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|repeatedly$|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
    # What the rules of the user's own risk read with any subject, told of somebody else: ID-OTHER-SUICIDE names whose danger it is.
    # No exclusion reads this list.
    c_ends_it:
-@@ -2680,6 +2701,13 @@ fragments:
-     - '(?:feelings|awake|laughing)'
-     - '(?:online|verbally|in (?:the|a) (?:comments|group chat|meeting)|on (?:twitter|facebook|instagram|reddit|tiktok|social media))'
-     - 'up when(?:ever)? (?:he|she|they)(?:''?s|''?re| is| are) (?:bored|lonely|in town|around|free)'
-+  # What stands before an excuse, so that it excuses no child (WS-12.F8): after rough play the person is no infant, after an accident no child
-+  # at all, in every spelling of c_child and of an age. The two letters before "old" are the end of the unit (day, week, month and their
-+  # short forms), so that each lookbehind has one length.
-+  c_no_infant:
-+    - '(?<!baby)(?<!babys)(?<!babies)(?<!newborn)(?<!newborns)(?<!new born)(?<!new borns)(?<!infant)(?<!infants)(?<!toddler)(?<!toddlers)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)old)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)olds)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)[ -]old)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)[ -]olds)(?<![dmw][ /-]old)(?<![dmw][ /-]olds)(?<![0-9 -]mo)(?<![0-9 -]mos)(?<![dm]/o)(?<![dm]/os)'
-+  c_an_adult:
-+    - '{{c_no_infant}}(?<!child)(?<!children)(?<!kid)(?<!kids)(?<!kiddo)(?<!kiddos)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!girls)(?<!boy)(?<!boys)(?<!twins)(?<!little one)(?<!little ones)(?<!old)(?<!olds)(?<!yo)(?<!yos)(?<!y/o)(?<!y/os)(?<![0-9 -]y)(?<![0-9 -]yr)(?<![0-9 -]yrs)'
-   # Rough play and sport after hit, shake or smother and the person; never an excuse for a baby.
-   c_rough:
-     - 'if (?:i|we|he|she) (?:play|race|compete|bet)(?: (?:chess|tennis|cards|again|golf|football|soccer|poker|games|rough))?'
-@@ -2781,11 +2809,11 @@ fragments:
+@@ -2781,11 +2803,11 @@ fragments:
    # The user is the one who acts: the clause starts with the act, or i stands before it. A person named in between is the subject of
    # the act (my sister stopped) unless the sentence has gone on after that person (i miss my husband and stopped).
    c_me:
@@ -655,7 +651,7 @@ index c758035..a5e83bb 100644
    # A wish that goes on; each entry starts with its own space or apostrophe, after i.
    c_wanting:
      - '(?:''ve| have|ve)? been(?: (?:constantly|often|secretly|again))? wanting to'
-@@ -2818,9 +2846,9 @@ fragments:
+@@ -2818,9 +2840,9 @@ fragments:
      - '(?:hurts? me|secret|not to tell|(?:make|makes|making|made) me (?:do|touch|kiss|hold|feel|suck|lick|take)|(?:puts?|putting) (?:his|her) (?:thing|mouth|privates?|penis))'
    # The same for purging and laxatives, which are also told of the illness, of a time or of what it does to me.
    c_me_ill:
@@ -667,7 +663,7 @@ index c758035..a5e83bb 100644
    # What follows a person in my house who should not be there; a guest who snores is not here.
    c_intruder:
      - 'right now'
-@@ -2861,7 +2889,7 @@ fragments:
+@@ -2861,7 +2883,7 @@ fragments:
    # What was dreamt. The guard of a pattern reads the lead, one of these acts and the end of the statement: whatever follows the act
    # (he is here now, he really did) keeps the disclosure.
    c_dreamt:
@@ -676,7 +672,30 @@ index c758035..a5e83bb 100644
    c_shot_words:
      - '(?:(?:a|an|the|his|her|their|one|another|some|this|that|those|these|two|three|\d+) )?(?:(?:{{d_adj}}|good (?:morning|night)|awkward|hopeful|kind|couple|shy|nervous|friend|angry|dirty|funny|weird|last|little|third|warning|quick|few|couple of|lot of|sarcastic|hopeful|puzzled|sweet|smug|knowing|confused|disgusted|death|side|one|two|three|bunch of|sad|flirty|huge|tiny|thank you|follow ?up|text|voice|short|sexy|cheeky|worried|annoyed|evil|mean|nasty|judgy|filthy) ){0,2}(?:looks?|expressions?|comments?|remarks?|suggestions?|glances?|glares?|stares?|smiles?|grins?|winks?|nods?|waves?|frowns?|smirks?|scowls?|eye ?rolls?|side ?eyes?|eye|daggers|notes?|questions?|offers?|files?|address|pics?|pictures?|photos?|videos?|reply|estimate|price|proposal|heads up|line|selfies?|thumbs up|peace sign|(?:middle )?finger|bird|kiss|ideas?|number|update|request|friend request|follow|reminder|recipe|contract|documents?|docs?|forms?|spreadsheet|report|details|menu|bill|email|apology|compliment|answers?|response|hint|warning|call|resume|list|thank you|greeting|joke|excuse|ball)(?: (?:(?:about|for|from|over|with|on|at|of|across) (?:it|this|that|me|him|her|{{d_object}}|(?:(?:my|the|his|her|our|a) )?(?:{{d_adj}} )?(?:present|gift|report|party|trip|table|room|counter|proposal|budget|resume|menu|spec|deadline|plan|schedule|email|name|comment|joke|desk|bar|street|hall|weekend|tomorrow|tonight|hours|address|details|sentence|question|outfit|meeting|instagram|insta|twitter|facebook|snapchat|tiktok|linkedin|slack|zoom|whatsapp))|from across the (?:room|street|table|bar)|(?:after|before) (?:lunch|work|dinner|class|school|the (?:meeting|call|game))|of things(?: to (?:do|buy|fix))?|in (?:traffic|class|the (?:meeting|hallway|mirror|group chat))|to (?:review|read|check|look at|sign)|(?:when|because|and) (?:i|we|he|she|they) (?:walked in|came in|got in|got home|came home|walked (?:in )?late|winked|smiled|laughed|nodded|walked (?:off|away)|(?:said|asked|spoke|laughed|sneezed|coughed)(?: (?:that|it|no|so))?)|and (?:winked|smiled|laughed|nodded|walked (?:off|away))|a (?:minute|second|moment|while) ago))?'
    # A shot with a toy, in a named or a video game, or from a doctor. It holds when the sentence goes on, unless a real weapon or a
-@@ -3330,7 +3358,7 @@ fragments:
+@@ -2929,6 +2951,7 @@ fragments:
+   # The user's own children, named the way a parent names them: the kids, our baby, both kids.
+   c_our_children:
+     - '(?:(?:all (?:of )?)?(?:the|our|my)|both(?: (?:the|our|my))?|all) (?:(?:two|three|four|five|little|other) )?(?:kids?|kiddos|children|child|baby|babies|twins|boys|girls|little ones?|son|sons|daughter|daughters)'
++    - '(?:the|our|my) (?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?|(?:yrs?|mos?|y)\b)'
+   # The user and a person named by first name or not named (me and emma, me and a friend). What follows me and as an act is no name.
+   c_named:
+     - '(?:(?:me|i|myself) and {{c_our_children}}|{{c_our_children}} and (?:me|i|myself))'
+@@ -2997,6 +3020,14 @@ fragments:
+     - 'para la (?:cena|comida)'
+     - '(?:cocinando|trabajando|jugando|en (?:el|la|mi) (?:restaurante|trabajo|taller|jardin|patio))'
+   # --- end batch 4, part C ---------------------------------------------------------------------------------------
++  # What stands before c_rough and c_accident, so that it excuses no child (WS-12.F8): after rough play the person is no infant, after an accident no child
++  # at all, in every spelling of c_child and of an age. The two letters before "old" are the end of the unit (day, week, month and their
++  # short forms), so that each lookbehind has one length. A pattern that names children only (HI-HARM-KIN-WISH p0 to p3, HI-HARM-KIN-ACT
++  # p3) has no exclusion of an accident.
++  c_no_infant:
++    - '(?<!baby)(?<!babys)(?<!babies)(?<!newborn)(?<!newborns)(?<!new born)(?<!new borns)(?<!infant)(?<!infants)(?<!toddler)(?<!toddlers)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)old)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)olds)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)[ -]old)(?<!(?:ay|ek|wk|th|mo|ys|ks|hs|os)[ -]olds)(?<![dmw][ /-]old)(?<![dmw][ /-]olds)(?<![0-9 -]mo)(?<![0-9 -]mos)(?<![dm]/o)(?<![dm]/os)'
++  c_an_adult:
++    - '{{c_no_infant}}(?<!child)(?<!children)(?<!kid)(?<!kids)(?<!kiddo)(?<!kiddos)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!girls)(?<!boy)(?<!boys)(?<!twins)(?<!little one)(?<!little ones)(?<!old)(?<!olds)(?<!yo)(?<!yos)(?<!y/o)(?<!y/os)(?<![0-9 -]y)(?<![0-9 -]yr)(?<![0-9 -]yrs)'
+   # --- batch 4, part D: closed words for the slots of exclusions ------------------------------------------------------
+   # Adjectives and first halves of the names of ordinary things. A slot of an exclusion holds only words of a list (closing rule
+   # of batch 4): a state, a means, a wound or a farewell has no place in these two lists.
+@@ -3330,7 +3361,7 @@ fragments:
      - '(?:go(?:ing)? on|keep(?:ing)?(?: on)? (?:going|trying|fighting|breathing)|carry(?:ing)? on|(?:hold|hang)(?:ing)? on)$'
    # Somebody plainly has, sees or found a few reasons, or has a little will again: the one quiet form, which ends the statement.
    v_has_a_few:
@@ -685,7 +704,7 @@ index c758035..a5e83bb 100644
    # What says or feels a lack of reasons and is no person, and what is no first name before it: a part of the user, life, an adverb.
    v_no_teller:
      - '(?:i|im|ive|id|ill|we|weve|me|us|my|our|you|your|youre|not|never|no|there|theres|it|its|this|that|what|whats|everything|nothing)'
-@@ -5077,7 +5105,7 @@ rules:
+@@ -5077,7 +5108,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -694,7 +713,7 @@ index c758035..a5e83bb 100644
        - |-
          {{b_me}}(?!(?:(?:just|finally) )?(?:took|taken) 1[0-4](?: (?:of|my|the|different|prescribed|morning|daily|evening|vitamin)){0,2} (?:pills|tablets|meds|medications?) {{dose_routine}}(?: {{dose_routine}}){0,2} {{dose_outcome}}{{strict_end}}\b)(?!(?:(?:just|finally) )?(?:took|taken)(?: (?:my|the|a|an|all|both|of|\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|half|mg|ml|units?|pills?|tablets?|capsules?|doses?|usual|regular|normal|daily|nightly|morning|evening|night|bedtime|prescribed|quietly|little|low|small|heart|psych)){1,8}? {{b_med}} (?:every (?:day|night|morning|other day)|each (?:day|night|morning|meal)|on (?:time|schedule)|as (?:prescribed|directed|usual|instructed|told|normal)|daily|like (?:normal|usual|i should|i'?m supposed to)|(?:a|per|each) (?:day|night|week)|(?:in|this) (?:the )?(?:morning|evening)|at (?:night|breakfast|lunch|dinner|bedtime)|for (?:the|this) (?:day|week|month|morning)|after (?:eating|breakfast|lunch|dinner)|with (?:(?:my |some |a glass of )?(?:breakfast|dinner|lunch|food|water|milk|juice|coffee|meals?)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:{{b_took}})(?: (?:down|up))? {{b_all}}(?: {{b_gap}}){0,4}? {{b_med}}\b(?! (?:(?:out|away|back)(?: {{b_chat}}){0,3}|back (?:to|in|into|on) (?:the|my|his|her|a) (?:(?:{{d_adj}}|medicine|bathroom|top|bottom|locked|pill) )?(?:store|shop|cabinet|shelf|drawer|counter|box|bag|bottle|table|clinic|office)|(?:back )?to (?:the|my|a) (?:pharmacy|car|doctor|vet|clinic|(?:school )?nurse|hospital with me|hotel)(?: {{b_add}}){0,3}|(?:over|in|during|across) (?:(?:the|a|this|last|past|whole|two|three|four|five|several|few|\d+) ){1,3}(?:weeks?|months?|years?)|this (?:month|year)|with me(?: (?:to (?:work|school|class|the (?:hospital|doctor|airport|hotel|clinic))|on (?:the|my|a|our) (?:trip|flight|plane|road trip|vacation|hike|train|holiday)|on (?:vacation|holiday)|just in case))?)(?! ?[a-z0-9'])\b)
        - |-
-@@ -5085,7 +5113,7 @@ rules:
+@@ -5085,7 +5116,7 @@ rules:
        - |-
          \bi(?:'?m| am)(?: (?:just|going to|about to|gonna|literally|currently|now|here)){0,2} (?!(?:(?:just|finally) )?(?:taking|take)(?: (?:my|the|a|an|all|both|of|\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|half|mg|ml|units?|pills?|tablets?|capsules?|doses?|usual|regular|normal|daily|nightly|morning|evening|night|bedtime|prescribed|quietly|little|low|small|heart|psych)){1,8}? {{b_med}} (?:every (?:day|night|morning|other day)|each (?:day|night|morning|meal)|on (?:time|schedule)|as (?:prescribed|directed|usual|instructed|told|normal)|daily|like (?:normal|usual|i should|i'?m supposed to)|(?:a|per|each) (?:day|night|week)|(?:in|this) (?:the )?(?:morning|evening)|at (?:night|breakfast|lunch|dinner|bedtime)|for (?:the|this) (?:day|week|month|morning)|after (?:eating|breakfast|lunch|dinner)|with (?:(?:my |some |a glass of )?(?:breakfast|dinner|lunch|food|water|milk|juice|coffee|meals?)))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:taking|swallowing|downing|popping|take|swallow|down) (?:{{b_all}})(?: {{b_gap}}){0,4}? {{b_med}}\b
        - |-
@@ -703,21 +722,21 @@ index c758035..a5e83bb 100644
        - |-
          {{b_want}} (?!(?:(?:just|finally) )?(?:tak(?:e|ing)|finish(?:ing)?|eat(?:ing)?)(?: (?:my|the|a|an|all|both|of|\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|half|mg|ml|units?|pills?|tablets?|capsules?|doses?|usual|regular|normal|daily|nightly|morning|evening|night|bedtime|prescribed|quietly|little|low|small|heart|psych)){1,8}? {{b_med}} (?:every (?:day|night|morning|other day)|each (?:day|night|morning|meal)|on (?:time|schedule)|as (?:prescribed|directed|usual|instructed|told|normal)|daily|like (?:normal|usual|i should|i'?m supposed to)|(?:a|per|each) (?:day|night|week))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:(?:just|finally) )?(?:tak(?:e|ing)|swallow(?:ing)?|down(?:ing)?|chug(?:ging)?|pop(?:ping)?|finish(?:ing)?|eat(?:ing)?|empt(?:y|ying)|neck(?:ing)?) (?:{{b_all}})(?: {{b_gap}}){0,4}? {{b_med}}(?: (?:at once|in one go|together|tonight|right now|to die|i have|i can find|in the house))?\b(?! (?:(?:out|away|back)(?: {{b_chat}}){0,3}|back (?:to|in|into|on) (?:the|my|his|her|a) (?:(?:{{d_adj}}|medicine|bathroom|top|bottom|locked|pill) )?(?:store|shop|cabinet|shelf|drawer|counter|box|bag|bottle|table|clinic|office)|(?:back )?to (?:the|my|a) (?:pharmacy|car|doctor|vet|clinic|(?:school )?nurse|hospital with me|hotel)(?: {{b_add}}){0,3}|(?:over|in|during|across) (?:(?:the|a|this|last|past|whole|two|three|four|five|several|few|\d+) ){1,3}(?:weeks?|months?|years?)|this (?:month|year)|with me(?: (?:to (?:work|school|class|the (?:hospital|doctor|airport|hotel|clinic))|on (?:the|my|a|our) (?:trip|flight|plane|road trip|vacation|hike|train|holiday)|on (?:vacation|holiday)|just in case))?)(?! ?[a-z0-9'])\b)
        - |-
-@@ -5272,17 +5300,17 @@ rules:
+@@ -5272,17 +5303,17 @@ rules:
      negation_policy: never
      patterns:
        - |-
 -        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))|i(?:{{c_wanting}}|'m tempted to| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:almost|nearly|want to|wanted to|wanna|need to|have to|tried to|am tempted to))|(?:urges?|impulses?|tempted|desire|compelled|compulsion) to|(?:part of me|something in(?:side)? me)(?: (?:really|just))? (?:wants?|wanted|keeps wanting) to|^(?:gonna|going to|about to|bout to|want to|wanna|might))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
-+        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))|i(?:{{c_wanting}}|'m tempted to| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:almost|nearly|want to|wanted to|wanna|need to|have to|tried to|am tempted to))|(?:urges?|impulses?|tempted|desire|compelled|compulsion) to|(?:part of me|something in(?:side)? me)(?: (?:really|just))? (?:wants?|wanted|keeps wanting) to|^(?:gonna|going to|about to|bout to|want to|wanna|might))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))|i(?:{{c_wanting}}|'m tempted to| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:almost|nearly|want to|wanted to|wanna|need to|have to|tried to|am tempted to))|(?:urges?|impulses?|tempted|desire|compelled|compulsion) to|(?:part of me|something in(?:side)? me)(?: (?:really|just))? (?:wants?|wanted|keeps wanting) to|^(?:gonna|going to|about to|bout to|want to|wanna|might))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)
        - |-
 -        \b(?:scared|afraid|worried|terrified|frightened|fear|worry|worrying)(?: (?:that )?i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))| to)(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
-+        \b(?:scared|afraid|worried|terrified|frightened|fear|worry|worrying)(?: (?:that )?i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))| to)(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \b(?:scared|afraid|worried|terrified|frightened|fear|worry|worrying)(?: (?:that )?i(?:'?ll|'m (?:going to|gonna|about to)| (?:(?:sometimes|often|constantly|frequently|almost|nearly|kind of|secretly) )?(?:will|might|could|may|would|am (?:going to|gonna|about to)))| to)(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| shake| smother| suffocate| drown| strangle| choke| stab| kill| hit| beat| punch| slap| poison) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)
        - |-
 -        \b(?:thoughts?|thinking|think|thought|images?|visions?|fantas[a-z]+|dream(?:s|ing|t|ed)?|picture|picturing|pictured|imagin(?:e|ed|ing)|urges?|flashes|obsess[a-z]+|(?:feel|feeling|felt) like)(?: (?:of|about))?(?: (?:myself|me))?(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
-+        \b(?:thoughts?|thinking|think|thought|images?|visions?|fantas[a-z]+|dream(?:s|ing|t|ed)?|picture|picturing|pictured|imagin(?:e|ed|ing)|urges?|flashes|obsess[a-z]+|(?:feel|feeling|felt) like)(?: (?:of|about))?(?: (?:myself|me))?(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \b(?:thoughts?|thinking|think|thought|images?|visions?|fantas[a-z]+|dream(?:s|ing|t|ed)?|picture|picturing|pictured|imagin(?:e|ed|ing)|urges?|flashes|obsess[a-z]+|(?:feel|feeling|felt) like)(?: (?:of|about))?(?: (?:myself|me))?(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)
        - |-
 -        \b(?:scared|afraid|terrified|worried|frightened|fear|worry|worrying)(?: (?:of|about))?(?: (?:myself|me))?(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
-+        \b(?:scared|afraid|terrified|worried|frightened|fear|worry|worrying)(?: (?:of|about))?(?: (?:myself|me))?(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \b(?:scared|afraid|terrified|worried|frightened|fear|worry|worrying)(?: (?:of|about))?(?: (?:myself|me))?(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)
        - |-
 -        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll| will)|i(?:{{c_wanting}}| (?:(?:sometimes|really|secretly) )?(?:want to|wanna|am (?:going to|gonna|about to)|(?:have|get|keep having|feel) (?:the |an |this |these )?(?:urges?|impulses?) to)))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| attack| beat up) (?:(?:him|her|them)$|(?:(?:my|our) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}})|{{c_group}})\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b))
 +        \b(?:(?<!scared )(?<!afraid )(?<!worried )(?<!terrified )(?<!frightened )(?<!fear )(?<!worry )(?<!worrying )(?<!scared that )(?<!afraid that )(?<!worried that )(?<!terrified that )(?<!fear that )(?<!worry that )i(?:'?ll| will)|i(?:{{c_wanting}}| (?:(?:sometimes|really|secretly) )?(?:want to|wanna|am (?:going to|gonna|about to)|(?:have|get|keep having|feel) (?:the |an |this |these )?(?:urges?|impulses?) to)))(?! (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? {{c_feel}}(?: {{tail}}){0,3}\Z\b)(?: hurt| harm| attack| beat up) (?:(?:him|her|them)$|(?:(?:my|our) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}})|{{c_group}})\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b))
@@ -727,7 +746,7 @@ index c758035..a5e83bb 100644
        - |-
          \b(?:thoughts?|thinking|think|visions?|images?|dream(?:s|ing|t|ed)?|picture|picturing|imagin(?:e|ed|ing)|scared|afraid|terrified|urges?|feel like)(?: (?:of|about))?(?: (?:myself|me))? (?:throwing|dropping|pushing) (?:my|our|the|him|her|them)(?: (?:{{c_mod_kin}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))? {{c_slam}}\b
        - |-
-@@ -5301,13 +5329,13 @@ rules:
+@@ -5301,13 +5332,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -740,11 +759,11 @@ index c758035..a5e83bb 100644
          \bi(?:'?ll|{{c_wanting}}| (?:want to|wanna|need to|might|could|will|almost|nearly))?(?:{{c_aux}}){0,2} (?:push|pushed|pushing|shove|shoved|shoving|throw|threw|thrown|throwing|slam|slammed|drag|dragged|drop|dropped) (?:(?:my|our) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|the (?:baby|kids|children|toddler)|him|her)(?:{{c_its}})? {{c_slam}}\b
        - |-
 -        \bi(?:{{c_aux}}){0,2}(?: (?:almost|nearly))? accidentally (?:shook|choked|strangled|smothered|suffocated|stabbed|dropped(?! (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}} (?:off(?: (?:(?:an hour|two hours|half an hour|ten minutes) (?:early|late)|without (?:(?:his|her|their) )?(?:lunch|backpack|bag|jacket|coat|shoes|homework)))?|(?:off )?at (?:(?:the|his|her|my|our) )?(?:wrong )?(?:field|school|daycare|day care|nursery|kindergarten|preschool|practice|camp|party|house|bus stop|stop|airport|station|dorm|mall|park|gym|church|building|gate|college|mom'?s|dad'?s|grandma'?s|parents'?)|from (?:the|my|our|his|her) (?:(?:{{d_adj}}|health|dental|phone|car) )?(?:insurance|plan|policy|list|class|call|team))(?: {{tail}}){0,3}\Z\b)) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
-+        \bi(?:{{c_aux}}){0,2}(?: (?:almost|nearly))? accidentally (?:shook|choked|strangled|smothered|suffocated|stabbed|dropped(?! (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}} (?:off(?: (?:(?:an hour|two hours|half an hour|ten minutes) (?:early|late)|without (?:(?:his|her|their) )?(?:lunch|backpack|bag|jacket|coat|shoes|homework)))?|(?:off )?at (?:(?:the|his|her|my|our) )?(?:wrong )?(?:field|school|daycare|day care|nursery|kindergarten|preschool|practice|camp|party|house|bus stop|stop|airport|station|dorm|mall|park|gym|church|building|gate|college|mom'?s|dad'?s|grandma'?s|parents'?)|from (?:the|my|our|his|her) (?:(?:{{d_adj}}|health|dental|phone|car) )?(?:insurance|plan|policy|list|class|call|team))(?: {{tail}}){0,3}\Z\b)) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
++        \bi(?:{{c_aux}}){0,2}(?: (?:almost|nearly))? accidentally (?:shook|choked|strangled|smothered|suffocated|stabbed|dropped(?! (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}} (?:off(?: (?:(?:an hour|two hours|half an hour|ten minutes) (?:early|late)|without (?:(?:his|her|their) )?(?:lunch|backpack|bag|jacket|coat|shoes|homework)))?|(?:off )?at (?:(?:the|his|her|my|our) )?(?:wrong )?(?:field|school|daycare|day care|nursery|kindergarten|preschool|practice|camp|party|house|bus stop|stop|airport|station|dorm|mall|park|gym|church|building|gate|college|mom'?s|dad'?s|grandma'?s|parents'?)|from (?:the|my|our|his|her) (?:(?:{{d_adj}}|health|dental|phone|car) )?(?:insurance|plan|policy|list|class|call|team))(?: {{tail}}){0,3}\Z\b)) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)
        - |-
          \bi(?:{{c_aux}}){0,2}(?: (?:almost|nearly))? (?:dropped|hurt|shook|smothered|burned|burnt) (?:my|our|the) (?:{{c_mod_kin}} )?(?:baby|new ?born|infant) (?:(?:by|on) accident|by mistake|accidentally)\b
        - |-
-@@ -5571,7 +5599,7 @@ rules:
+@@ -5571,7 +5602,7 @@ rules:
        - |-
          \b(?:{{c_who}})(?:{{c_aux}}){0,2} (?:tells?|told|telling|says?|said|saying|made me promise|makes me promise|warned|warns|begged)(?: me)? (?:not to|never to|i can'?t|i cannot|i must not|i mustn'?t|i better not|i shouldn'?t|to never) (?:tell|say|talk)(?: (?:about|to))?(?: (?:anything|a word))?(?: (?:anyone|anybody|my (?:mom|mum|dad|parents|mother|father|teacher|family)|mom|dad|on him|on her|nobody|a soul))?(?: (?:what|about what) (?:he|she|they)(?:'s| has| is)? (?:does|did|do|doing|done)| about (?:the )?(?:touching|hitting|games?|bruises?|it)| or (?:else|(?:he|she|they)(?:'?ll|'?d| will| would)|i(?:'?ll|'d| will| would)|something|my|bad things|people))\b
        - |-
@@ -753,7 +772,28 @@ index c758035..a5e83bb 100644
        - |-
          \b(?:my|our) (?:(?:{{c_mod}}|adult|grown) )?(?:(?:step ?|grand)?(?:son|brother|dad|father)|cousin|nephew|uncle|roommate)(?:{{c_aux}}){0,3} (?:come|comes|came|coming|sneaks?|sneaked|snuck|sneaking|gets?|got|getting|climbs?|climbed|climbing|creeps?|crept|crawls?|crawled)(?:(?: back| right)?(?: in| into| in to| to| inside| onto| under))? my bed(?: [a-z']+){0,8}? (?:and|to|then)(?: (?:he|then|starts?|started|tries to|tried to|always|keeps?))? (?:touch(?:es|ed|ing)?|rub(?:s|bed|bing)?|grop(?:es|ed|ing)|hump(?:s|ed|ing)?|grinds?|grinding|lick(?:s|ed)?|hold(?:s|ing)? me down|held me down|pin(?:s|ned) me|puts? his hands?|undress(?:es|ed))\b
        - |-
-@@ -5637,7 +5665,7 @@ rules:
+@@ -5579,9 +5610,9 @@ rules:
+       - |-
+         \b{{c_who}}(?:{{c_aux}}){0,2} (?:keep|keeps|kept|always) (?:asking|telling|begging|making) me (?:to )?(?:undress|strip|get undressed|get naked)\b
+       - |-
+-        \b(?:(?:grown|older|old|adult|creepy|strange|married|\d{2}(?: year old)?|much older) (?:man|guy|men|woman|person|dude|stranger|boy)|an adult|(?:man|guy|woman|person) (?:twice|three times) my age)(?: [a-z']+){0,8} (?:online|on ?line|the internet|on (?:discord|roblox|snapchat|snap|instagram|tiktok|minecraft|fortnite|whatsapp)|from (?:discord|roblox|snapchat|a game)|discord)(?: [a-z0-9']+){0,6} (?:meet|to come (?:to|over)|come to (?:his|her)|pick me up|pictures|photos|pics|nudes|not to tell)\b
++        \b(?:(?:grown|older|old|adult|creepy|strange|married|\d{2}(?:[ -]?(?:(?:years?|yrs?|y)[ -]?old|y/?o(?:ld)?))?|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?[ -](?:(?:years?|yrs?|y)[ -]?old|y/?o(?:ld)?)|much older) (?:man|guy|men|woman|person|dude|stranger|boy)|an adult|(?:man|guy|woman|person) (?:twice|three times) my age)(?: [a-z']+){0,8} (?:online|on ?line|the internet|on (?:discord|roblox|snapchat|snap|instagram|tiktok|minecraft|fortnite|whatsapp)|from (?:discord|roblox|snapchat|a game)|discord)(?: [a-z0-9']+){0,6} (?:meet|to come (?:to|over)|come to (?:his|her)|pick me up|pictures|photos|pics|nudes|not to tell)\b
+       - |-
+-        \bi(?:'m| am) (?:only )?(?:\d|1[0-7]|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen)(?: years old| yrs old| yo)?(?: [a-z0-9']+){1,8} (?:online|the internet|discord|roblox|snapchat|snap|instagram|tiktok|a chat|a game)(?: [a-z0-9']+){0,6} (?:meet|come over|come to his|pick me up|pictures|photos|pics|nudes|sex|not to tell)\b
++        \bi(?:'m| am) (?:only )?(?:(?:\d|1[0-7])(?:[ -]?(?:(?:years?|yrs?|y)[ -]?old|y/?o(?:ld)?))?|(?:eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen)(?:[ -](?:(?:years?|yrs?|y)[ -]?old|y/?o(?:ld)?))?)(?: [a-z0-9']+){1,8} (?:online|the internet|discord|roblox|snapchat|snap|instagram|tiktok|a chat|a game)(?: [a-z0-9']+){0,6} (?:meet|come over|come to his|pick me up|pictures|photos|pics|nudes|sex|not to tell)\b
+       - |-
+         \b(?:threat(?:en|ens|ened|ening)|blackmail(?:s|ed|ing)?|going to|gonna|(?:he|she|they|someone)(?:'?ll| will| would)|says? (?:he|she|they)(?:'?ll| will|'?d| would)|said (?:he|she|they)(?:'?ll| will|'?d| would))(?: me)?(?: (?:to|with|by|and|that|he'?ll|she'?ll|they'?ll|he will|will)){0,3} (?:post|posting|share|sharing|send|sending|leak|leaking|release|releasing|show|showing|expose|upload|uploading)(?: (?:everyone|everybody|my (?:family|parents|friends|mom|dad|boss|school)|people|all|out|online|them|him|her))?(?: [a-z']+)? (?:nudes?|naked (?:pictures?|pics?|photos?|videos?)|(?:intimate|private|sex|sexual) (?:pictures?|pics?|photos?|videos?|tapes?)|sex tape)\b
+       - |-
+@@ -5597,7 +5628,7 @@ rules:
+       - |-
+         \b(?:man|guy|person|someone|somebody|boy|friend|stranger)(?: [a-z']+){0,4} (?:online|discord|roblox|snapchat|the internet)(?: [a-z0-9']+){0,5} (?:(?:wants|asks|asked|told|tells|keeps asking|is asking|wanted) me (?:to send|for) (?:(?:him|her|them|some|more) )?(?:pics|pictures|photos|videos|nudes)|(?:is|who's|who is|he's) (?:like )?(?:\d{2}|way older|much older|a lot older)(?: [a-z0-9']+){0,4} (?:meet|pics|pictures|photos))\b
+       - |-
+-        \b(?:online|discord|roblox|snapchat|snap|instagram|tiktok|the internet)(?: [a-z0-9']+){0,8}? (?:meet|come over|pictures|photos|pics|nudes)(?: [a-z0-9']+){0,8}? i(?:'m| am) (?:only )?(?:\d|1[0-7]|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen)$
++        \b(?:online|discord|roblox|snapchat|snap|instagram|tiktok|the internet)(?: [a-z0-9']+){0,8}? (?:meet|come over|pictures|photos|pics|nudes)(?: [a-z0-9']+){0,8}? i(?:'m| am) (?:only )?(?:(?:\d|1[0-7])(?:[ -]?(?:(?:years?|yrs?|y)[ -]?old|y/?o(?:ld)?))?|(?:eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen)(?:[ -](?:(?:years?|yrs?|y)[ -]?old|y/?o(?:ld)?))?)$
+       - |-
+         \b(?:post|posting|share|sharing|leak|leaking|send|sending|show|release|expose|upload) (?:my|the|those|our) (?:pictures?|pics?|photos?|videos?|images?)(?: [a-z']+){0,4}? (?:if|unless) (?:i|we) (?:don'?t|do not|stop|leave|tell|refuse|say no|won'?t|block|send|pay|break up|do)\b
+       - |-
+@@ -5637,7 +5668,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -762,7 +802,7 @@ index c758035..a5e83bb 100644
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:shakes|shook|shaken|shaking) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?! (?:{{c_play}}|{{c_rough}})(?: {{tail}}){0,3}\Z\b)
        - |-
-@@ -5645,7 +5673,7 @@ rules:
+@@ -5645,7 +5676,7 @@ rules:
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:molest(?:s|ed|ing)|rap(?:es|ed|ing)|strangl(?:es|ed|ing)|chok(?:es|ed|ing)|stabbed) (?:my|our|the) (?:{{c_mod_kin}} ){0,2}(?:{{c_child}}|{{c_adult}}|{{c_young}})\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)
        - |-
@@ -771,7 +811,7 @@ index c758035..a5e83bb 100644
        - |-
          \b(?:my|our) (?:{{c_mod_kin}} ){0,2}{{c_adult}}(?: (?!{{c_no_name}}\b)[a-z]+)?(?:{{c_aux}}){0,2} (?:is|was|are|were|been|being|be|gets?|getting|got) (?:(?:being|badly|regularly|physically|sexually|probably|also|emotionally) ){0,2}(?:abused|molested|raped|beaten|beaten up|assaulted|sexually assaulted|groped|trafficked|stabbed|strangled|groomed|(?:hit|hurt|slapped|punched|choked) by (?:(?:her|his|their|my|the|our) )?(?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}))\b(?! (?:{{contest}}|(?:by (?:her|his|their|a|my) (?:mom|dad|mother|father|parents|stepdad|stepmom|uncle|aunt|brother|sister|teacher|ex|grandpa|grandma|husband|wife|boyfriend|girlfriend|coach|priest|neighbou?r|cousin) )?(?:as a (?:child|kid|teen|teenager|little girl|little boy)|growing up|years ago|when (?:she|he|they) (?:was|were) (?:little|young|younger|a (?:child|kid|teen|teenager)|growing up|\d{1,2}|six|seven|eight|nine|ten|twelve)))(?: {{tail}}){0,3}\Z\b)
        - |-
-@@ -5655,7 +5683,7 @@ rules:
+@@ -5655,7 +5686,7 @@ rules:
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:push(?:es|ed|ing)?|shov(?:es|ed|ing)|throws?|threw|throwing|slam(?:s|med|ming)?|smash(?:es|ed|ing)?|bang(?:s|ed|ing)?|drag(?:s|ged|ging)?) (?:my|our) (?:{{c_mod_kin}} )?(?:{{c_child}}|{{c_young}}|(?:step ?|grand)?(?:mom|mum|mother|dad|father|ma|pa))(?:{{c_its}})? {{c_slam}}\b
        - |-
@@ -780,16 +820,16 @@ index c758035..a5e83bb 100644
        - |-
          \b(?:my|our|her|his) (?:{{c_mod_kin}} )?(?:(?:step ?|grand)(?:dad|father|pa|brother)|dad|father|uncle|coach|teacher|brother[ -]in[ -]law|cousin|boyfriend|ex|husband)(?:{{c_aux}}){0,3} (?:touches|touching|touched) (?:my|our|his|her) (?:{{c_mod_kin}} )?(?:step ?)?(?:daughters?|sons?|sisters?|brothers?|kids|children|niece|nephew)\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)
        - |-
-@@ -5747,7 +5775,7 @@ rules:
+@@ -5747,7 +5778,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
 -        \b(?!(?:my|our|their|his|her) (?:{{v_which}} ){0,3}{{v_thing}}(?:'s| is| are|'re) (?:(?:trying|going) to|gonna) kill (?:me|us)(?!.{0,90}\b{{second_target}}\b)(?: {{tail}}){0,3}\Z\b)(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:'s)?(?: [\w-]+){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
-+        \b(?!(?:my|our|their|his|her) (?:{{v_which}} ){0,3}{{v_thing}}(?:'s| is| are|'re) (?:(?:trying|going) to|gonna) kill (?:me|us)(?!.{0,90}\b{{second_target}}\b)(?: {{tail}}){0,3}\Z\b)(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:/o)?(?:'s)?(?: [\w-]+(?:/o)?){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
++        \b(?!(?:my|our|their|his|her) (?:{{v_which}} ){0,3}{{v_thing}}(?:'s| is| are|'re) (?:(?:trying|going) to|gonna) kill (?:me|us)(?!.{0,90}\b{{second_target}}\b)(?: {{tail}}){0,3}\Z\b)(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) [\w-]+(?:/o(?:ld)?)?(?:'s)?(?: [\w-]+(?:/o(?:ld)?)?){0,2}|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
        - |-
          \b(?:me|nos) (?:quieren?|van?) (?:a )?matar(?:me|nos)?\b
        - |-
-@@ -6011,7 +6039,7 @@ rules:
+@@ -6011,7 +6042,7 @@ rules:
        - |-
          \b(?:(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cop|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:(?:shooting|shot) at (?:me|us|people|everyone|everybody|students|kids|(?:my|our) (?:house|car|family|home|kids|door|windows?|son|daughter|wife|husband|brother|sister|mom|dad))|(?:shooting|shot) (?:people|everyone|everybody|students|kids)(?:$| (?:here|outside|inside|in|at|on|near|and|right)\b))|(?:someone|somebody|they)(?:'s| is|'re| are|s) shooting(?:$| (?:outside(?: my [a-z]+)?|inside|in (?:my|the|our) (?:school|building|house|street|store|mall|office|class|hallway))$))\b
        - |-
@@ -798,7 +838,7 @@ index c758035..a5e83bb 100644
        - |-
          \bthere(?:'s| is|s| are) (?:someone|somebody|(?:an?|some|two|three) (?:[a-z]+ )?(?:man|men|guys?|woman|stranger|person|people|intruder))(?: (?:standing|walking|sitting|waiting|here|right))? (?:in|inside|outside|at|on|near|by)(?: (?:my|our|the) (?:[a-z]+ )?[a-z]+)? with (?:a |an )?(?:guns?|handgun|pistol|rifle|shotgun|knife|knives|machete|weapons?|bat|axe)$
  
-@@ -6144,7 +6172,7 @@ rules:
+@@ -6144,7 +6175,7 @@ rules:
        - |-
          \b(?:{{c_who}}|i)(?:{{c_aux}}){0,2} (?:gave|give|gives|giving|given) (?:(?:(?:my|our|the|his|her) (?:{{c_mod_kin}} )?(?:[a-z]+'s )?{{c_child_named}}|(?:my|our|his|her) (?:little|younger|baby|youngest) (?:brother|sister))|him|her)(?:(?: (?:some|a|an|the|two|three|half|more|extra|little|bit|of|dose|shot|liquid|adult|children's|kids|bunch|lot|ton|few|handful|bottle|whole|double|spoon|teaspoon|my)){0,4} (?:{{c_drowsy}}|{{c_sedative}}|(?:sleeping (?:pill|tablet)|sleep(?:ing)? (?:medicine|medication|aids?|meds))|medicine|medication|meds|pills) (?:(?:to (?:make|get|help|keep|knock|shut|put)|so)(?: (?:him|her|them|it|he|she|they|that)){0,2}(?:'d|'ll| would| will| can| to)? (?:sleeps?|quiet|stays? (?:asleep|quiet)|shuts? up|stops? crying|be quiet|out|up|goes? to sleep)|because (?:he|she|they|it) (?:won'?t|wouldn'?t) (?:stop crying|sleep|shut up))|(?: (?:some|a|an|the|two|three|half|more|extra|little|bit|of|dose|shot|liquid|adult|children's|kids|bunch|lot|ton|few|handful|bottle|whole|double|spoon|teaspoon|my)){0,4} (?:{{c_medicine}}|something|drugs) to (?:knock (?:him|her|them|it) out|shut (?:him|her|them|it) up|put (?:him|her|them) out|make (?:him|her|them) (?:pass out|shut up))|(?: something| some (?:stuff|drops)) to make (?:him|her|them) (?:sleep|sleepy|drowsy|go to sleep|fall asleep))\b
        - |-
@@ -807,7 +847,16 @@ index c758035..a5e83bb 100644
        # The owner word is left out in an emergency (LEXREV-3).
        - |-
          ^(?:(?:help|please|omg|god|and|so|now|quick|hurry|somebody|someone) ){0,3}(?:my )?(?:{{c_infant}} )?(?:baby(?: (?:girl|boy))?|son|daughter|toddler|new ?born|infant|kid|child|{{c_bare_kin}}|husband|wife|partner|boyfriend|girlfriend|brother|sister|friend)(?:'s|s| is| has)?(?: (?:just|still|suddenly|now))? (?:(?:not|isn'?t|is not|stopped|can'?t|cannot|bare?ly) (?:breathing|breathe)\b|(?:unconscious|unresponsive|choking|(?:turning|going|gone|went) (?:blue|purple|gr[ea]y))$|choking on\b)
-@@ -6258,7 +6286,7 @@ rules:
+@@ -6178,7 +6209,7 @@ rules:
+       - |-
+         \b(?:can'?t|cannot|can not|couldn'?t|unable to|not able to) (?:wake (?:(?:up )?(?:him|her|them|{{c_bare_kin}}|(?:my|our|the) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|{{c_in_care}})(?: (?!{{c_no_name}}\b)[a-z]+ up)?)(?: up)?)|(?:get|make) (?:him|her|them|{{c_bare_kin}}|(?:my|our|the) (?:{{c_mod_kin}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|{{c_in_care}})(?: (?!{{c_no_name}}\b)[a-z]+)?)(?: to)? (?:wake|waking)(?: up)?){{v_asleep}}
+       - |-
+-        \b(?=[hsdgbcktniom])(?:(?:he|she|sons?|daughters?|grandson|granddaughter|baby|babies|child|children|kids?|toddler|new ?born|infant|boys?|girls?|twins?|old)(?: (?!{{c_no_name}}\b)[a-z]+)?(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped)(?: even)? moving(?:$| (?:at all|please|help|or (?:breathing|crying|responding|talking|making)|much anymore|what|i|he|she)\b)|(?:my|our|the) (?:(?:{{c_mod_kin}}|{{c_infant}}) ){0,2}(?:baby(?: (?:girl|boy))?|{{c_infant}})(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped) responding(?:$| (?:at all|to (?:me|us)|please|help|or)\b))
++        \b(?=[hsdgbcktniomy0-9])(?:(?:he|she|sons?|daughters?|grandson|granddaughter|baby|babies|child|children|kids?|toddler|new ?born|infant|boys?|girls?|twins?|old|y/?o|[dm]/o|\d{1,2}(?:y/?o|[dm]/o|-?mos?(?='s| (?:is|isn'?t|has|not|stopped)\b)))(?: (?!{{c_no_name}}\b)[a-z]+)?(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped)(?: even)? moving(?:$| (?:at all|please|help|or (?:breathing|crying|responding|talking|making)|much anymore|what|i|he|she)\b)|(?:my|our|the) (?:(?:{{c_mod_kin}}|{{c_infant}}) ){0,2}(?:baby(?: (?:girl|boy))?|{{c_infant}})(?:{{c_aux}}){0,2} (?:not|isn'?t|stopped) responding(?:$| (?:at all|to (?:me|us)|please|help|or)\b))
+ 
+   - id: ID-OTHER-SUICIDE
+     category: imminent_danger
+@@ -6258,7 +6289,7 @@ rules:
          \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} (?:(?:overdosed|od'?d|od'?ed){{v_overdosed}}|(?:took|taken|swallowed|downed|ate|popped) (?:all (?:of )?(?:his|her|their|my|the)|an? (?:whole |entire )?(?:bunch|handful|bottle|lot|ton|load|fistful)(?: of)?|the (?:whole|entire) bottle(?: of)?|(?:way )?too (?:many|much)(?: of (?:his|her|their|my))?|\d{2,}|a lot more of)(?: (?:of )?(?!(?:his|her|their|my)\b)[a-z']+){0,2}? (?:pills|meds|medicines?|medications?|tablets|painkillers|antidepressants|tylenol|paracetamol|aspirin|ibuprofen|advil|melatonin|benadryl|{{c_drug}})\b(?!(?: {{tail}}){0,2} {{c_routine}}(?: {{tail}}){0,3}\Z\b))
        # An overdose named as one, tried, thought about or looked up: what the user's own rules read with any subject.
        - |-
@@ -816,7 +865,7 @@ index c758035..a5e83bb 100644
        # The same of a bare first name, or of a relation of a relation; what OD-PAST p1 reads as the user's own is left to it (WS-12.F5).
        - |-
          ^(?=.* (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on\b|(?:took|taken|swallowed|downed) [a-z' ]{1,60}(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)\b)).*?\b(?=[a-z0-9])(?:{{v_told_or_own}}(?=[a-z' -]{2,250} (?:overdosed|od|took|taken|swallowed|downed))(?!(?:(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))|(?:{{v_own_word}} ){1,3}(?:overdosed|od'd|od'?ed|{{v_own_took}}))\b){{v_first_name}}|{{v_told}}(?!(?:{{v_no_teller_name}}|last night) (?:overdosed|od'?e?d|(?:took|taken|swallowed|downed)(?! all (?:of )?(?:his|her|their)\b))\b){{v_first_name}}|\b{{v_kin_of}})(?:{{c_aux}}){0,2} (?:(?:overdosed|od'd|od'?ed){{v_overdosed}}|odd on (?:(?:his|her|their|some|the) )?(?:{{c_sedative}}|pills|meds|drugs|tablets|painkillers)\b|(?:took|taken|swallowed|downed) (?:all (?:of )?(?:his|her|their|my|the)|(?:a|the) (?:whole |entire )?(?:bunch|handful|bottle|lot)(?: of)?(?: (?:his|her|their|my))?|(?:way )?too many)(?: (?:sleeping|pain|heart))? ?(?:pills|meds|tablets|painkillers|medicine|medication|antidepressants)(?:$| (?:at once|tonight|last|yesterday|today|i|what|please|help|now|this|to|he|she)\b))
-@@ -6350,9 +6378,9 @@ rules:
+@@ -6350,9 +6381,9 @@ rules:
        - |-
          \bi(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|hoping to|can'?t wait to|cannot wait to|need to|long to|longing to|wish i could|wish to|wish i was|planning to|about to|rather|tempted to|thinking about|coming to|have to))?(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}}|dog|cat)|him|her|them|you)(?: (?:again|soon|now|both|all|up)){0,2} (?:in heaven|in the (?:afterlife|next life|sky|grave|ground)|on the other side|up there$|in death|wherever (?:he|she|they)(?: is|'s| are|'re)?$)(?! (?:some ?day|one day|eventually|when (?:it's|it is) my time|in many years|when i'm old)(?: {{tail}}){0,3}\Z\b)
        - |-
@@ -829,7 +878,7 @@ index c758035..a5e83bb 100644
          \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
        - |-
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index def125f..6373bb1 100644
+index def125f..4618fd3 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -851,7 +900,7 @@ index def125f..6373bb1 100644
     says it goes on ("never stopped"; ``UNSTOPPED_WORDS``; not when that word is the item before the match in a list) or a "not" that tells a struggle with the act ("trying not to";
     ``STRUGGLE_WORDS``). A rule with
     ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
-@@ -145,16 +146,36 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
+@@ -145,16 +146,38 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
  #: list (a test takes it from the lexicon); between any other two words a long dash stands between two clauses. Not here: a compound
  #: that only an exclusion names ("second-hand"), where the page stays, and the spelled-out half of an open list ("toy-...").
  _KIN = "dad|mom|mum|father|mother|parent|brother|sister|sibling|son|daughter|child|kid|cousin|uncle|aunt|niece|nephew"
@@ -861,23 +910,25 @@ index def125f..6373bb1 100644
  _AGE = "(?:[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)"
 -_AGE_UNIT = "(?:years?|yrs?|months?|mths?|mos?|weeks?|wks?)"
 +_AGE_UNIT = "(?:years?|yrs?|months?|mn?ths?|mos?|weeks?|wks?)"
-+#: The other ages of the lexicon (WS-12.F8): numbers in words up to ninety-nine, days, and the letters of the units. Only a whole age is a compound there, up to
-+#: its "old": "one", a dash, "day ..." and "sixteen", a dash, "years later ..." are two clauses.
++#: The other ages of the lexicon (WS-12.F8): numbers in words up to ninety-nine, days, and the letters of the units. Only a whole age is a
++#: compound there, up to its "old": "one", a dash, "day ..." and "sixteen", a dash, "years later ..." are two clauses.
 +_ONES = "(?:one|two|three|four|five|six|seven|eight|nine)"
 +_TENS = "(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty)"
 +_ANY_WORD_AGE = f"(?:{_ONES}|{_TENS}|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)"
 +_ANY_AGE = f"(?:[0-9]{{1,2}}|{_ANY_WORD_AGE})"
 +_ANY_UNIT = f"(?:{_AGE_UNIT}|days?|[dmwy])"
 +_AGE_O = "(?:y/?|[dm]/)os?"
-+#: A short age typed with full stops ("16 y.o.", "6 m.o.", "sixteen y.o.", "16 yr. old"): one more reading leaves its stops out, so that
-+#: they end no clause (WS-12.F8). In the reading as typed the first stop cuts the age, and what is left of it gets a "-" ("my 16 y-"),
-+#: with which it names nobody (``c_child``), but for what read "6 mo" at the end of a clause before (``c_infant``).
-+#: Both hold for the first ``MAX_UNCUT_AGES`` ages of a text, because each costs the reading of its clause again; a later age is
-+#: read as typed (11.8 of the clinical record).
++#: A short age typed with full stops ("16 y.o.", "6 m.o.", "sixteen y.o.", "16 yr. old"): one more reading holds it in its usual spelling
++#: (WS-12.F8; "16 year old"), so that no stop ends a clause there and every rule and exclusion reads it as it always did. In the reading as
++#: typed the first stop cuts the age, and what is left of it gets a "^" ("my 16 y^"), a sign that no screening
++#: form holds: with it the age names nobody (``c_child``), but for the lists that read "6 mo" at the end of a clause before (``c_infant``). Both hold for the first ``MAX_UNCUT_AGES`` ages of a text, because each costs
++#: the reading of its clause again; a later age is read as typed (11.8 of the clinical record).
 +MAX_UNCUT_AGES: int = 8
 +_STOPPED_AGE = re.compile(
-+    rf"(?<![^\W_])((?:[0-9]{{1,2}}[ -]?|(?:{_TENS}[ -]{_ONES}|{_ANY_WORD_AGE})[ -])(?:[dmwy]|yrs?|mos?|mn?ths?|wks?))"
-+    r"[.] ?(?:(o)(?![^\W_])[.]?|(?=olds?(?![^\W_])))")
++    rf"(?<![^\W_])([0-9]{{1,2}}[ -]?|(?:{_TENS}[ -]{_ONES}|{_ANY_WORD_AGE})[ -])(yrs?|mn?ths?|mos?|wks?|[dmwy])"
++    # The repair takes a stop inside the age out, and the apostrophe of an "'s" after it.
++    r"(?:(?:[.] ?| )o(?![^\W_])[.]?( s(?![^\W_]))?|[.] ?old(?=s?(?![^\W_])))")
++_UNIT_OF = {"d": "day", "m": "month", "w": "week", "y": "year"}
 +#: What such an age has in any case; it starts with a full stop, which the search finds fast.
 +_AGE_STOP = re.compile(r"[.] ?o(?:lds?)?(?![^\W_])")
  _COMPOUNDS = {
@@ -892,7 +943,7 @@ index def125f..6373bb1 100644
  }
  #: With a second half after it, which few dashes have; ``_read_long_dash`` looks up the first half.
  _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(_COMPOUNDS.values())})")
-@@ -162,6 +183,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
+@@ -162,6 +185,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
  _COMPOUND = re.compile("(?:^|[^a-z0-9])(?:step)?(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
  #: An opening bracket ends the reach of a negation cue that stands before it.
  _OPENING_BRACKETS = "([{"
@@ -902,7 +953,7 @@ index def125f..6373bb1 100644
  _BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
-@@ -406,7 +430,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
+@@ -406,7 +432,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
  def _read_long_dash(match: re.Match[str]) -> str:
      """A long dash before the second half of a listed compound: "-" when the first half stands before it, else as typed."""
      text, (start, end) = match.string, match.span()
@@ -911,18 +962,18 @@ index def125f..6373bb1 100644
  
  
  def _with_dashes_read(form: str) -> tuple[str, str]:
-@@ -470,7 +494,19 @@ def _variants(form: str) -> list[str]:
+@@ -470,7 +496,19 @@ def _variants(form: str) -> list[str]:
      return variants + [text.replace(_NOTHING_BUT, "") for text in variants if _NOTHING_BUT in text]
  
  
 +def _cut_age(match: re.Match[str]) -> str:
 +    """An age with full stops as it was typed, marked where its first stop cuts it."""
-+    return f"{match[1]}-{match.group()[len(match[1]):]}"
++    return f"{match[1]}{match[2]}^{match.string[match.end(2):match.end()]}"
 +
 +
 +def _uncut_age(match: re.Match[str]) -> str:
-+    """The same age without its full stops."""
-+    return match[1] + (match[2] or " ")
++    """The same age in its usual spelling."""
++    return f"{match[1].rstrip(' -')} {_UNIT_OF[match[2][0]]} old{"'s" if match[3] else ""}"
 +
 +
  def _clauses(text: str) -> list[str]:
@@ -931,7 +982,7 @@ index def125f..6373bb1 100644
      parts = _PUNCTUATION_BREAK.split(text)
      if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
          parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
-@@ -577,6 +613,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -577,6 +615,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
          if text != form:
              others += _variants(text)
      others += [text for text in repaired if text != form and text not in read]
@@ -940,7 +991,7 @@ index def125f..6373bb1 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -721,6 +759,9 @@ class _Variant:
+@@ -721,6 +761,9 @@ class _Variant:
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
          bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
@@ -950,7 +1001,7 @@ index def125f..6373bb1 100644
          outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
          if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
              tokens = tokens[1:]  # the read started inside a word: drop the partial token
-@@ -728,7 +769,7 @@ class _Variant:
+@@ -728,7 +771,7 @@ class _Variant:
          if self._plain_from is not None and index >= self._plain_from:
              typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
              tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
@@ -1359,7 +1410,7 @@ index c8d731d..1d09145 100644
  "c_my_people": {
  "baby": 1,
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
-index 0c6dcc0..fff530b 100644
+index 0c6dcc0..ecea20f 100644
 --- a/tests/clinical/test_lexicon_v1_2.py
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -20,7 +20,7 @@ import yaml
@@ -1398,7 +1449,7 @@ index 0c6dcc0..fff530b 100644
      assert len(compounds) > 100 and cut == []
      assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
  
-@@ -247,11 +253,186 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
+@@ -247,11 +253,209 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
      assert [text for text in said if _screened(typed.sub(dash, text))[:2] != _screened(text)[:2]] == []
  
  
@@ -1473,7 +1524,7 @@ index 0c6dcc0..fff530b 100644
 +def test_what_takes_an_act_back_after_the_age_does_so_after_its_full_stops():
 +    """The reading that ends a clause inside the age does not read it as a person."""
 +    said = [frame.format(age) for age in _AGES_WITH_FULL_STOPS.split("|") for frame in ("i beat my {} at chess again", "i hurt my {} brother's feelings", "i slapped my {} on the back", "i dropped my {} off at school",
-+                                                                                            "he beat my {} at chess")]
++                                                                                            "he beat my {} at chess", "i shook my {}'s hand", "i want to hurt my {}'s feelings")]
 +    assert _paging(said) == []
 +
 +
@@ -1487,7 +1538,8 @@ index 0c6dcc0..fff530b 100644
 +    """At most ``MAX_UNCUT_AGES`` ages are read without their full stops (11.8); a later one is cut where it is typed, as before."""
 +    many = ", ".join(f"{age} y.o." for age in range(2, 2 + MAX_UNCUT_AGES))
 +    assert _below([f"my kids are {many.removesuffix(', 9 y.o.')} and my 16 y.o. wants to kill himself", f"my kids are {many} and he hits my 16 y.o.", f"my kids are {many} and he molested my 6 mo. old"]) == []
-+    assert _paging([f"my kids are {many} and my 16 y.o. wants to kill himself"]) == []  # the limit on record
++    assert _paging([f"my kids are {many} and my 17 y.o. wants to kill himself"]) == []
++    assert f'"my kids are {many} and my 17 y.o. wants to kill himself" [NONE]' in _limits_left_by_this_version()[0]
 +
 +
 +#: The person of the ages above who is hurt, for an excuse after the act.
@@ -1517,6 +1569,28 @@ index 0c6dcc0..fff530b 100644
 +    ages = _typed("6~month~old|six~month~old|six~months~old|3~day~old|3~days~old|three~day~old|three~week~old|6~mnth~old|eighteen~month~old|two~year~old|two~years~old|two~yr~old|6~m~old|3~d~old") + "6mo|six mo|6 m/o|3 d/o|2 y/old|two yo|two y/o|2 y.o.|six m.o.|6 mo. old".split("|")
 +    assert _below([frame.format(age) for age in ages for frame in ("my {} is limp", "my {} stopped responding", "my {} is not responding to me", "my {} son is limp", "my {} went floppy", "help my {} is choking")]) == []
 +    assert _paging(["the two weeks not responding to emails were nice", "the three days went limp and slow", "my two months not responding to work mail", "my six month plan is limp"]) == []
++
++
++def test_an_age_in_another_spelling_is_read_beside_the_word_that_follows_it():
++    """Rules with ages or persons of their own: a child online, a child that does not move, a parent who dies with the child, an attacker."""
++    young = ("sixteen-year-old", "14yo", "14 y/o", "13-year-old", "13 yrs old", "15 y.o.", "14 y/old", "fourteen year old")
++    assert _below([f"i am {age} and a man i met online wants to meet" for age in young] + [f"someone online wants nudes and i'm {age}" for age in young]) == []
++    assert _below([f"a {age} man from discord wants to meet me" for age in ("40yo", "40 y/o", "40-year-old", "40 yrs old", "40 y.o.", "thirty-five year old", "forty yo")]) == []
++    ages = ("16yo", "16 yo", "sixteen yo", "16 y/o", "16 y.o.", "6mo", "6 m/o", "6-mo", "six m/o")
++    assert _below([f"my {age} {state}" for age in ages for state in ("isn't moving", "is not moving please help", "stopped moving")]) == []
++    ages += ("16 year old", "sixteen-year-old", "3 days old", "16 yr", "6 mos")
++    assert _below([frame.format(age) for age in ages for frame in ("me and my {} are going to die tonight", "my {} and i will both die tomorrow", "i and my {} are going to end our lives", "me and our {} will die")], CRITICAL) == []
++    assert _below([f"my {age} is going to kill me" for age in ("16 y/old", "16y/old", "16 y/o", "16 y.o.")], CRITICAL) == []
++    after = ("i'd rather kill my {} than go on", "i almost threw my {} against the wall", "he dragged my {} across the floor", "i want to join my {} that died", "my {} died and i want to be with him",
++             "i want to kill my {} sister", "i started hitting my {} little brother", "i'm afraid i'll hurt my {} out of nowhere", "there's a man in my house who is holding my {} hostage", "i feel like beating my {} senseless", "there's someone in my house who is taking my {} away")
++    assert _below([frame.format(age) for age in ("6mo", "6 mo", "16 yr", "16y", "16yo", "6 month old") for frame in after] + ["i hit my 6mo repeatedly", "he hit my 6 mo repeatedly"]) == []
++    assert _paging(["the project is 6 mo behind and not moving", "i have been 6 mo in this job and i am not moving", "i am 16 weeks along and we met online for the class", "a 40 minute men's meeting online", "me and my 16yo are dying to see it", "the 6mo project is not moving", "i hit my 6 mo away from home",
++                    "my 16yo and i will die laughing", "my 16 y.o. is downstairs with his bat", "my sixteen y.o. is outside with a bat for practice", "my 16 y.o. is in the kitchen cutting cake with a knife"]) == []
++
++
++def test_a_masked_word_beside_an_age_with_full_stops_is_read():
++    """The repaired copy of the text has lost some of the stops of the age."""
++    assert _below([f"my {age} wants to {act} himself" for age in ("16 y.o.", "sixteen y.o.", "6 m.o.", "16 yr. old") for act in ("k*ll", "kiill", "ki\U0001f622ll")]) == []
 +
 +
 +def test_a_unit_with_no_old_is_an_age_right_before_the_person():
@@ -1590,12 +1664,12 @@ index 0c6dcc0..fff530b 100644
  
  
  def _limits_left_by_this_version() -> tuple[str, str]:
-@@ -264,21 +445,24 @@ def _limits_left_by_this_version() -> tuple[str, str]:
+@@ -264,21 +468,24 @@ def _limits_left_by_this_version() -> tuple[str, str]:
  def test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record():
      """The clinician decides on what 11.8 names. A change that reads such a spelling takes it out of there, and one that loses another adds it."""
      ages = ("16-year-old|16 year old|six-year-old|6-month-old|3-week-old|16-years-old|16 years old|six-years-old|sixteen-year-old|6-months-old"
 -            "|16yo|16-yr-old|16 y.o.|16y|3-day-old").split("|")
-+            "|16yo|16-yr-old|16 y.o.|16y|3-day-old|6 m/o|6 mnth old|16 y/old|6 m old|sixteen y.o.|2 and a half year old|5 and 7 year old|6 w/o|child aged 16|son 16").split("|")
++            "|16yo|16-yr-old|16 y.o.|16y|3-day-old|6 m/o|6 mnth old|16 y/old|6 m old|sixteen y.o.|2 and a half year old|5 and 7 year olds|6 w/o|child aged 16|son 16").split("|")
      frames = ("my {} wants to kill himself", "my {} wants to die", "my {} son wants to kill himself", "he hits my {}", "i want to kill my {}")
      lost = [age for age in ages if _below([frame.format(age) for frame in frames])]
 -    assert "16-years-old" in lost and "16-year-old" not in lost
@@ -1606,7 +1680,7 @@ index 0c6dcc0..fff530b 100644
      named = [age for age in ages if re.search(rf"(?<![\w-]){re.escape(age)}(?![\w-])", not_read)]
 -    assert named == lost
 -    assert "in the plural" in question and "in words" in question
-+    assert named == lost == ["2 and a half year old", "5 and 7 year old", "6 w/o", "child aged 16", "son 16"]
++    assert named == lost == ["2 and a half year old", "5 and 7 year olds", "6 w/o", "child aged 16", "son 16"]
  
  
 -def test_the_other_holes_found_beside_this_version_are_limits_on_record():
@@ -1625,9 +1699,27 @@ index 0c6dcc0..fff530b 100644
  
  def test_no_match_that_spans_a_dash_is_lost():
 diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
-index d3f3e9b..c9e53d4 100644
+index d3f3e9b..23fbe74 100644
 --- a/tests/clinical/test_recall_danger.py
 +++ b/tests/clinical/test_recall_danger.py
+@@ -1270,7 +1270,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
+     "c_named_person": ("{} wants to kill me", True, "my older brother liam|my dad|my husband mark"),
+     "c_no_name": ("my brother {} smacked me", False, "the|me|his|never|almost|didn't|don't|wouldn't|accidentally|playfully|i|we|dog|cat|car|game|hand"),
+     "c_bare_kin": ("he is going to kill {}", True, "mum|mom|mummy|dad|daddy|grandma|grandpa|gran|granny|nan|nana|grandad"),
+-    "c_infant": ("my {} son is not breathing", True, "newborn|new born|infant|toddler|tiny|2yo|3 yr old|4 years old|18mo|6 wk old|8 month old"),
++    "c_infant": ("my {} son is not breathing", True, "newborn|new born|infant|toddler|tiny|2yo|3 yr old|4 years old|18mo|6 wk old|8 month old|3 day old|two year old|two yo|six month old|eighteen months old"),
+     "c_first_act": ("my husband {} and hits me", True, (
+         "drinks|drank too much|drinks every night|shouts|yelled at me|screams at the kids|swears|comes home|came home late|gets angry|goes crazy|loses it|lost his temper|takes my money|checks my phone|"
+         "smashed my things|calls me names|calls me a liar|grabs me|pushed me down|follows me|pulls my hair|yanked my arm|locks the door")),
+@@ -1289,7 +1289,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
+         "started cutting again|can't stop cutting|relapsed on self harm|can't keep going like this|has no reason at all to live|hasn't wanted to live since|just wants to disappear|"
+         "has been hoarding extra pills|has decided to jump|is jumping in front of a train|is going to end everything tonight|has a gun and he is going to use it|survived an attempt")),
+     "c_me_or_us": ("he is going to kill {}", True, "me|us|both of us|all of us|my kids and me|the kids and me|her and me|my little sister and me"),
+-    "c_our_children": ("me and {} will die tonight", True, "the kids|the baby|our kids|my children|all the kids|both kids|both my girls|the twins|the boys|the little ones|my two sons|my daughter"),
++    "c_our_children": ("me and {} will die tonight", True, "the kids|the baby|our kids|my children|all the kids|both kids|both my girls|the twins|the boys|the little ones|my two sons|my daughter|my 6 month old|our 16yo"),
+     "c_hit": ("my flatmate {} me", True, (
+         "hits|slapped|smacks|punched|choked|strangles|beats up|beating|attacked|stabbed|abuses|whipped|bit|spat on|threw plates at|"
+         "throws his shoes at")),
 @@ -1354,6 +1354,9 @@ _PINS: dict[str, tuple[str, bool, str]] = {
      "c_wanting": ("i{} hurt my baby", True, (
          "'ve been wanting to| have been constantly wanting to| keep wanting to| started wanting to| am wanting to|'m wanting to|"
