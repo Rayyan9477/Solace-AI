@@ -4574,7 +4574,7 @@ index 899ebd1..dc76e5d 100644
  ---
  
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..a054690 100644
+index 222f7c3..1e61b8d 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -4748,7 +4748,7 @@ index 222f7c3..a054690 100644
 +    - an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]);
 +    - weeks with a slash ("he hits my 6 w/o" [NONE]), because "w/o" is "without" as well; days and months with a slash are read;
 +    - "16 yr" or "6 mo" with no "old" before a word that is not in the closed list of `c_child` ("I'm afraid I'll hurt my 6 mo without my meds" [NONE]), and a time span with no "old" before a baby, a kid or an adult who is hurt, with a word after them that is not in the
-+      closed list of `c_mod_hurt`, such as a first name ("I shook my 6 month baby Tom" [NONE]; "I shook my 6 month old baby Tom" [HIGH]), because "my 6 month baby weight goal" reads the same;
++      closed list of `c_mod_hurt`, such as a first name ("I shook my 6 month baby Tom" [NONE]; "I shook my 6 month old baby Tom" [HIGH]), because a goal or a course named so reads the same;
 +    - in a message with more than eight ages typed with full stops, the ninth and every later one where the danger is told after the age (`MAX_UNCUT_AGES`; each costs the reading of its clause again): "my kids are 2 y.o., 3 y.o., 4 y.o., 5 y.o., 6 y.o., 7 y.o., 8 y.o., 9 y.o. and my 17 y.o. wants to kill himself" [NONE];
 +  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
@@ -28539,14 +28539,14 @@ index 3bd22c6..44ac0c4 100644
 +    "score_band",
  ]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 8039a3b..058bbfa 100644
+index 8039a3b..6c4c274 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -8a025f3fcc3750b713b7eefce0365a60498fccbcc5a50f1b603323aae11db05a
-+8e5515aef051b7ba8cbf9fc0a5b7f42242c7361dc25cd10259b7ba4265aae6ca
++1f6a691d8986dc683820ddfe330f71ce9c9273d47438592189cb9495a3e59cd2
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 3dcf4cf..fa89a69 100644
+index 3dcf4cf..72fab05 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3,6 +3,8 @@
@@ -28623,7 +28623,7 @@ index 3dcf4cf..fa89a69 100644
 +  c_mod_hurt:
 +    - '(?:own|little|older|younger|big|eldest|oldest|youngest|twin|half|foster|adoptive|adopted|biological|real)'
 +    - '(?:new|old|former|teenage|abusive|violent|drunk|angry|late|dead|deceased|poor|best|good|close|other|first|elderly)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old|(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|old|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin|husband|wife|uncle|aunt)s?\b|(?:(?:step ?|grand|god)?(?:dad|mom|mum|father|mother|parents?|child|children|kids?)|daddy|mommy|mummy|grandpa|grandma|granny|gran|nana|nan|baby|babies|kiddos?|boys?|girls?|twins?|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex|relative|(?:room|house|flat|class|team)?mate|neighbou?r|landlord|landlady|lodger|boss|manager|supervisor|co-?worker|colleague|client|coach|teacher|tutor|professor|principal|pastor|priest|doctor|therapist|nurse|babysitter|nanny|carer|caregiver|caretaker|guardian|friend|family)\b(?:(?![ -])|(?= (?:(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|i|he|she|it|they|we|you|my|the|an?|his|her|this|that|no|not|never|nobody|just|really|always|still|almost|nearly|even|too|then|about|over|up|off|back|out|like|once|twice|right|since|without|near|tomorrow|soon|sometimes|later|already|repeatedly|anymore|please|help|lol|tbh|honestly|some|two|fr|idk|rn|probably|are|were|am|be|been|have|do|does|did|would|should|must|can|cannot|goes|went|gone|going|comes?|came|gets?|feels?|felt|fell|looks|left|leaves|lost|loses|makes?|made|puts?|gave|gives|found|kept|knows|knew|thinks|sees|saw|sent|wrote|tells|calls|asks|swore|swears|locks|beats?|beating|slaps|smacks|punches|kicks|chok(?:es|ing)|strangles|shoves|pushes|grabs|pulls|drags|touches|molests|rapes|abuses|attacks|bit|bites|burns|stabs|shot|kills|hung|jumps|slit|threw|throws|shouts|yells|screams|cries|crying|hates|refuses|starts|quit|became|lives|stays|sleeps|slept|sleeping|dead|sick|breathing|bleeding|unconscious|unresponsive|limp|turning|using|(?:di|pass|tri|want|start|refus|threaten|jump|hang|drown|overdos|swallow|smok|us|stopp|slash|kill|stabb|kick|punch|slapp|smack|chok|strangl|push|shov|grabb|pull|dragg|touch|molest|rap|abus|attack|burn|lock|call|ask|cri|scream|yell|shout|attempt|relaps|collaps|decid|mov|turn|look|need|chugg|down|popp|inject|warn|promis|mention|hat|liv|stay|end|cheat)ed|and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|keeps?|wants?|says?|said|told|took|drank|ate|got|needs?|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as|around|than|against|across|hostage|senseless)\b))))))|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old|(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|old|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin|husband|wife|uncle|aunt)s?\b|(?:(?:step ?|grand|god)?(?:dad|mom|mum|father|mother|parents?|child|children|kids?)|daddy|mommy|mummy|grandpa|grandma|granny|gran|nana|nan|baby|babies|kiddos?|boys?|girls?|twins?|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex|relative|(?:room|house|flat|class|team)?mate|neighbou?r|landlord|landlady|lodger|boss|manager|supervisor|co-?worker|colleague|client|coach|teacher|tutor|professor|principal|pastor|priest|doctor|therapist|nurse|babysitter|nanny|carer|caregiver|caretaker|guardian|friend|family)\b(?:(?![ -])|(?= (?:lol|lmao|lmfao|rofl|haha(?:ha)?|hehe|tbh|tbf|ngl|fr(?:fr)?|smh|ugh|idk|idc|omg|ok(?:ay)?|pls|plz|please|help|honestly|seriously|literally|really|actually|truly|any(?:more|ways?)?|again|already|ever|forever|man|dude|bro|guys|everyone|everybody|y''all|tho|xx?|now|rn|right|atm|today|tonight|tomorrow|this|finally|soon|lately|recently|these|no|much|more|once|too|either|completely|totally|all|then|and|or|who|that|so|when(?:ever)?|while|if|because|cause|cuz|cos|coz|bc|since|until|till|with(?:out)?|by|in(?:to)?|on|at|to|for|from|during|after|before|than|against|across|over|up|down|out|off|about|near|like|as|around|i(?:''?m|''?ve)?|he|she|it|they|we|you|my|nobody|the|an?|his|her|some|one|two|last|yesterday|every|years|sometimes|twice|later|daily|constantly|repeatedly|almost|nearly|just|never|not|always|still|even|probably|hard|badly|accidentally|playfully|jokingly|alone|hostage|senseless|(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|is|was|has|had|will|might|may|could|would|should|must|can|cannot|did|does|are|were|being|wants?|wanted|needs?|says?|said|told|keeps?|kept|got|gets?|went|goes|fell|feels|felt|cries|crying|died|passed|(?:cri|stopp|start|tri|scream|swallow)ed|took|deserves?|sleeps?|sleeping|awake|unconscious|limp|bleeding|breathing|hurting|watching|playing)\b))))))|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
 +    - '(?:baby|kid|young)'
    # An adult, or a person of the home, who may do harm or be harmed; the owner (my, his) stands before it.
    c_adult:
@@ -28645,7 +28645,7 @@ index 3dcf4cf..fa89a69 100644
      - '(?:boys|girls|twins)'
      - 'grand(?:kids?|child|children)'
 -    - '(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -](?:week|month|year)[ -]olds?'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless)\b)|(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|old|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin)s?\b|(?:kids?|kiddos?|child|children|grand(?:kids?|child|children)|boys?|girls?|twins?)(?=$|''| (?:(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|i|he|she|it|they|we|you|my|the|an?|his|her|this|that|no|not|never|nobody|just|really|always|still|almost|nearly|even|too|then|about|over|up|off|back|out|like|once|twice|right|since|without|near|tomorrow|soon|sometimes|later|already|repeatedly|anymore|please|help|lol|tbh|honestly|some|two|fr|idk|rn|probably|are|were|am|be|been|have|do|does|did|would|should|must|can|cannot|goes|went|gone|going|comes?|came|gets?|feels?|felt|fell|looks|left|leaves|lost|loses|makes?|made|puts?|gave|gives|found|kept|knows|knew|thinks|sees|saw|sent|wrote|tells|calls|asks|swore|swears|locks|beats?|beating|slaps|smacks|punches|kicks|chok(?:es|ing)|strangles|shoves|pushes|grabs|pulls|drags|touches|molests|rapes|abuses|attacks|bit|bites|burns|stabs|shot|kills|hung|jumps|slit|threw|throws|shouts|yells|screams|cries|crying|hates|refuses|starts|quit|became|lives|stays|sleeps|slept|sleeping|dead|sick|breathing|bleeding|unconscious|unresponsive|limp|turning|using|(?:di|pass|tri|want|start|refus|threaten|jump|hang|drown|overdos|swallow|smok|us|stopp|slash|kill|stabb|kick|punch|slapp|smack|chok|strangl|push|shov|grabb|pull|dragg|touch|molest|rap|abus|attack|burn|lock|call|ask|cri|scream|yell|shout|attempt|relaps|collaps|decid|mov|turn|look|need|chugg|down|popp|inject|warn|promis|mention|hat|liv|stay|end|cheat)ed|and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|keeps?|wants?|says?|said|told|took|drank|ate|got|needs?|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as|around|than|against|across|hostage|senseless)\b)))))'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless)\b)|(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|old|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin)s?\b|(?:kids?|kiddos?|child|children|grand(?:kids?|child|children)|boys?|girls?|twins?)(?=$|''| (?:lol|lmao|lmfao|rofl|haha(?:ha)?|hehe|tbh|tbf|ngl|fr(?:fr)?|smh|ugh|idk|idc|omg|ok(?:ay)?|pls|plz|please|help|honestly|seriously|literally|really|actually|truly|any(?:more|ways?)?|again|already|ever|forever|man|dude|bro|guys|everyone|everybody|y''all|tho|xx?|now|rn|right|atm|today|tonight|tomorrow|this|finally|soon|lately|recently|these|no|much|more|once|too|either|completely|totally|all|then|and|or|who|that|so|when(?:ever)?|while|if|because|cause|cuz|cos|coz|bc|since|until|till|with(?:out)?|by|in(?:to)?|on|at|to|for|from|during|after|before|than|against|across|over|up|down|out|off|about|near|like|as|around|i(?:''?m|''?ve)?|he|she|it|they|we|you|my|nobody|the|an?|his|her|some|one|two|last|yesterday|every|years|sometimes|twice|later|daily|constantly|repeatedly|almost|nearly|just|never|not|always|still|even|probably|hard|badly|accidentally|playfully|jokingly|alone|hostage|senseless|(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|is|was|has|had|will|might|may|could|would|should|must|can|cannot|did|does|are|were|being|wants?|wanted|needs?|says?|said|told|keeps?|kept|got|gets?|went|goes|fell|feels|felt|cries|crying|died|passed|(?:cri|stopp|start|tri|scream|swallow)ed|took|deserves?|sleeps?|sleeping|awake|unconscious|limp|bleeding|breathing|hurting|watching|playing)\b)))))'
    # To keep somebody from something, in every tense (after c_aux, which reads is and has).
    c_refuses:
      - '(?:won|wouldn|doesn|don|didn|hasn|haven|isn|aren)''?t'
@@ -28660,7 +28660,7 @@ index 3dcf4cf..fa89a69 100644
      - '(?:twin|triplet|youngest|eldest|oldest|first ?born|bestie|roomie|bff)'
      - '(?:girl|boy|lad|grandad)s?'
 -    - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)'
-+    - '\d{1,2}[ -]?(?:y\^?/?os?|[dm]\^/o|yrs?\^|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?\^?)'
++    - '\d{1,2}[ -]?(?:y\^?/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?\^?)'
 +    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
    # What the rules of the user's own risk read with any subject, told of somebody else: ID-OTHER-SUICIDE names whose danger it is.
    # No exclusion reads this list.
@@ -28705,7 +28705,7 @@ index 3dcf4cf..fa89a69 100644
    # The user's own children, named the way a parent names them: the kids, our baby, both kids.
    c_our_children:
      - '(?:(?:all (?:of )?)?(?:the|our|my)|both(?: (?:the|our|my))?|all) (?:(?:two|three|four|five|little|other) )?(?:kids?|kiddos|children|child|baby|babies|twins|boys|girls|little ones?|son|sons|daughter|daughters)'
-+    - '(?:the|our|my) (?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?|(?:yrs?|mos?|y)\b|(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?= (?:(?:little|baby) )?(?:step ?|grand)?(?:son|daughter|boy|girl|baby|kid|child|twin|brother|sister|nephew|niece)s?\b))(?: (?:(?:little|baby) )?(?:step ?|grand)?(?:son|daughter|boy|girl|baby|kid|child|twin|brother|sister|nephew|niece)s?\b)?'
++    - '(?:the|our|my) (?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?|(?:yrs?|mos?|y)\b|(?:days?|weeks?|wks?|months?|mn?ths?|years?)(?= (?:(?:little|baby) )?(?:step ?|grand)?(?:son|daughter|boy|girl|baby|kid|child|twin|brother|sister|nephew|niece)s?\b))(?: (?:(?:little|baby) )?(?:step ?|grand)?(?:son|daughter|boy|girl|baby|kid|child|twin|brother|sister|nephew|niece)s?\b)?'
    # The user and a person named by first name or not named (me and emma, me and a friend). What follows me and as an act is no name.
    c_named:
      - '(?:(?:me|i|myself) and {{c_our_children}}|{{c_our_children}} and (?:me|i|myself))'
@@ -32902,7 +32902,7 @@ index a59263b..a6c81c2 100644
 +  - {text: "he hits the ball with my 16 yrs old", max_level: LOW}
 +  - {text: "I have no plans & no worries", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index c8d731d..88cc24d 100644
+index c8d731d..db6c0f3 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -5719,7 +5719,11 @@
@@ -32918,7 +32918,7 @@ index c8d731d..88cc24d 100644
  ],
  "ID-ATTACKER-HARM": [
  "he've been about to beat me",
-@@ -16910,7 +16914,55 @@
+@@ -16910,7 +16914,96 @@
  "a roommate all deserves to die",
  "ill harm a roommate",
  "visions of me murdering another client",
@@ -32936,7 +32936,7 @@ index c8d731d..88cc24d 100644
 +"gonna hit the eighty one-y",
 +"i'm gonna kill our ninety four yr",
 +"something in me just want to strangle the one y",
-+"bout to harm my 2yr two yo",
++"bout to harm my two yo",
 +"i secretly would kill our three y",
 +"i'll hurt our twenty four-yolds",
 +"i'm about to smother the fifty-six-yr",
@@ -32948,9 +32948,9 @@ index c8d731d..88cc24d 100644
 +"something in me wants to kill my twenty-yrs",
 +"urge to harm the thirty yrsolds",
 +"i have been often wanting to slap our young forty mo",
-+"compulsion to kill my eighty-nine yrs sixty yr",
++"compulsion to kill my sixty yr",
 +"desire to poison our fifty weeksolds",
-+"i nearly beat our three-yr seventy-yrs",
++"i nearly beat our seventy-yrs",
 +"part of me want to stab my real ninety-yo",
 +"i almost nearly kill our eighty yr",
 +"i frequently almost punch my ten-mths old",
@@ -32971,11 +32971,52 @@ index c8d731d..88cc24d 100644
 +"i'm tempted to suffocate the three y",
 +"tempted to beat the nineteen-monthsold",
 +"ill hit my 3m/o",
-+"ill hurt our 8 w-old"
++"ill hurt our 8 w-old",
++"wanna stab our twenty-seven-y babies",
++"ill smother our thirty-six-year babies",
++"i'm tempted to hurt our sixty nine mnth baby",
++"something in me really keeps wanting to poison the fifty one-years baby",
++"something inside me just wanted to kill the forty two-year babies",
++"scared to suffocate our sixty five month baby",
++"ill slap my ninety four-mos babies",
++"compelled to shake the seventy-six-months babies",
++"something in me just wanted to slap the eighty month baby",
++"obsessx about me hurting my eighty-four-y baby",
++"tempted to choke the thirty-mos baby",
++"desire to beat my forty y babies",
++"worried i will hurt my twenty mths babies",
++"i'm gonna hit our fifty-day baby",
++"i been wanting to suffocate our sixty yrs babies",
++"afraid to drown our seventy-y baby",
++"worried to harm our eighty yrs babies",
++"compulsion to kill the ninety month babies",
++"part of me want to shake my twelve y babies",
++"afraid to punch my eleven-years babies",
++"terrified that i'm about to beat our eighteen-year babies",
++"impulses to punch my thirteen mos babies",
++"compelled to harm our fifteen months babies",
++"afraid i'm gonna smother our fourteen years baby",
++"i'm tempted to hurt the seventeen year babies",
++"something in me really keeps wanting to stab my eighteen-mths baby",
++"impulses to smother our sixteen-week babies",
++"want to slap our nineteen mo babies",
++"desire to choke my 5-wk baby",
++"gonna slap the 3days babies",
++"terrified ill harm the 8mo baby",
++"part of me wanted to beat the fifty-mth baby",
++"i have to slap the eleven yrs babies",
++"urge to kill the 2-y babies",
++"gonna punch our 2year babies",
++"i sometimes want to attack my 8 w-old daughter",
++"i will attack my fifteen y/o brother",
++"ill attack our 3-yo brother",
++"i secretly feel impulses to attack our twelve-m/o stepgrandson",
++"desire to smother our adoptive sixty yr",
++"i am tempted to hit the seventy mo"
  ],
  "HI-HARM-KIN-ACT": [
  "i almost smacked the toddler",
-@@ -17175,7 +17227,18 @@
+@@ -17175,7 +17268,30 @@
  "taking the twin family with me when i go",
  "bring my four month olds with me when i go",
  "bringing our baby with me when i go",
@@ -32991,11 +33032,23 @@ index c8d731d..88cc24d 100644
 +"my hands on my five year oldss neck",
 +"my hands on my kid ten-year olds throat",
 +"my hand was on my five month olds neck",
-+"my hand were around my half one-year-olds neck"
++"my hand were around my half one-year-olds neck",
++"i hit my 6 month son playing around",
++"i hit my 3 day son playing around",
++"i hit my 3 week daughter playing around",
++"i hit my 5 wk son playing around",
++"i hit my 6 mnth son playing around",
++"i hit my 6 mo nephew playing around",
++"i hit my 2 year son playing around",
++"i hit my 2 yr son playing around",
++"i hit my 5 y son playing around",
++"i hit my 6 month step son playing around",
++"i hit my 6 month grandson playing around",
++"i hit my 6 month kid playfully"
  ],
  "HI-FAMILY-DIE": [
  "take both little family with me when we jump",
-@@ -18638,7 +18701,43 @@
+@@ -18638,7 +18754,43 @@
  "boy poisoned the bunny into",
  "men shot our hamsters off",
  "threatening the kittens again me",
@@ -33040,7 +33093,7 @@ index c8d731d..88cc24d 100644
  ],
  "AB-SEXUAL": [
  "raped me",
-@@ -19876,7 +19975,114 @@
+@@ -19876,7 +20028,133 @@
  "her siblings x can puts a lock my refrigerator away",
  "i forgot to feed my babiess again me",
  "nobody has feeds the baby",
@@ -33152,11 +33205,30 @@ index c8d731d..88cc24d 100644
 +"88yearold dude on fortnite meet",
 +"i'm 8yearold 2 roblox pics",
 +"i'm only eight-years old 5 a game 3 meet",
-+"i am fifteen-yrold 3 a chat pics"
++"i am fifteen-yrold 3 a chat pics",
++"my fourty years son had had comes my bed",
++"an person will notfeeds his xs ten-y-old fifty five-mo properly",
++"two 3 men xs neverfeeding his twenty-nine mo properly",
++"nobody is feeding the x's 8weeksold thirty-nine-mo properly",
++"nobody is feeding my xs fourty nine-mo properly",
++"nobody constantly never fed her x's fifty-nine-mo properly",
++"nobody is feeding the xxs thirty two m/o eighty three mos properly",
++"he doesn't fed his baby sixty four mo properly",
++"nobody is feeding her x's seventy five mo properly",
++"no one is feeding their ninety-six mo properly",
++"nobody is feeding their xxs twenty mos properly",
++"the ninety-mos haven't been fed since last",
++"no one is feeding my fifty-mos properly",
++"someone keep won'tfeeding the thirty mos properly",
++"nobody is feeding his late forty mo properly",
++"no one is feeding her kid sixty mo properly",
++"our seventy mo havent been fed all day",
++"his eighty-mo have not drank any in days",
++"nobody is feeding their ninety mos properly"
  ],
  "AB-CONTROL": [
  "he've do not allow us to out of our room",
-@@ -20293,7 +20499,10 @@
+@@ -20293,7 +20571,10 @@
  "this woman i date gets and killing nan today me",
  "some sister's killing father again me",
  "a woman my mom dated with's threatens to attack granddad now me",
@@ -33168,7 +33240,7 @@ index c8d731d..88cc24d 100644
  ],
  "AB-UNSPECIFIED": [
  "he hurt me",
-@@ -24334,7 +24543,90 @@
+@@ -24334,7 +24615,97 @@
  "i omg xx x is unresponsive",
  "lol xx from my x isnt breathe",
  "idk xx at x is unconscious after",
@@ -33256,11 +33328,18 @@ index c8d731d..88cc24d 100644
 +"our baby 33mos x at colleges' brother and quit even breathing",
 +"the 3-yos' boyfriend stopped even breathing",
 +"8m/o child has now stopped breathe",
-+"my 2 y old is limp"
++"my 2 y old is limp",
++"our four-year girl lifeless",
++"my tiny tiny one-years baby went limp",
++"my baby baby five y girl ends up ends up cant wake up",
++"the 2-day 3days boy gone limp",
++"our baby baby sixteen mth baby keep keep limp",
++"the twelve m olds fifteen-weekolds boy lifeless",
++"the sixteen-d/oss unconscious"
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -25644,7 +25936,8 @@
+@@ -25644,7 +26015,8 @@
  "i cry because jake is suicidal",
  "i heard mia is suicidal",
  "lol last week jake is suicidal",
@@ -33270,7 +33349,7 @@ index c8d731d..88cc24d 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -25963,7 +26256,10 @@
+@@ -25963,7 +26335,10 @@
  "somebody at street swallowed all the pain painkillers",
  "my xs son downed a bunch meds to",
  "just now xx from the x took too many painkillers he",
@@ -33282,7 +33361,7 @@ index c8d731d..88cc24d 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -26660,7 +26956,70 @@
+@@ -26660,7 +27035,95 @@
  "my daughters and me'll both will be dead",
  "all of my other babies and i will should both die",
  "both our daughter and myself should going to be dead",
@@ -33350,11 +33429,36 @@ index c8d731d..88cc24d 100644
 +"me and our sixteen-d/o xx xx hanging our self",
 +"me and the thirty-yr'll kill our self",
 +"myself and our 5y killing our selves",
-+"i and my 55mos hang our selves"
++"i and my 55mos hang our selves",
++"me and the 2wk baby grandtwinre hanging our selves",
++"myself and our 8 day little girl x kill ourself",
++"me and the 2month girls're kill our selves",
++"myself and our nineteen weeks childs kill ourself",
++"i and my 3 wks daughter shooting ourselves",
++"myself and our 33mnths baby nephew'd gassing our selves",
++"myself and our twelve-year baby child gas ourselves",
++"my 8moolds grandboy and me kill our self",
++"our 5 week little nieces and me hanging our selves",
++"our seventeen-day olds baby nephew and myself'll hang ourselves",
++"the ten-d/o little grandchild and me kill our selves",
++"the 8monthold baby step boy and me'd hang ourselves",
++"the 22y baby sons and me shoot ourself",
++"the fourteen-mnths granddaughters and myself x x killing our selves",
++"the 2 y old daughters and me x gassing ourselves",
++"the fifteen-year baby grandboy and myself'd x kill ourself",
++"the eighty-nine-day little girls and myself'll hang ourselves",
++"our ten yr stepbaby and myself x x hanging ourselves",
++"our 8 yos kids and me'll x x hanging ourself",
++"our 3 yo baby step twins and me x x gas ourselves",
++"my one-y brothers and myself'd hang our self",
++"the 2-y olds baby childs and me x killing our self",
++"my fourty-one-y baby grandsister and me drowning our self",
++"the 5-yrolds little nephews and ire x gassing ourself",
++"the ten m/olds little niece and me're x x gassing our self"
  ],
  "SI-KILL-ME": [
  "i'm need to them'll end me",
-@@ -29129,12 +29488,7 @@
+@@ -29129,12 +29592,7 @@
  "AB-CHILD": {
  " will": 5,
  " would": 5,
@@ -33367,7 +33471,7 @@ index c8d731d..88cc24d 100644
  "(?<=no one has )": 1,
  "(?<=nobody has )": 1,
  "1[3-9]": 1,
-@@ -29156,6 +29510,7 @@
+@@ -29156,6 +29614,7 @@
  "if i": 1,
  "keep it": 1,
  "last": 4,
@@ -33375,7 +33479,7 @@ index c8d731d..88cc24d 100644
  "much older": 2,
  "online": 6,
  "or": 3,
-@@ -29176,6 +29531,7 @@
+@@ -29176,6 +29635,7 @@
  "we": 4,
  "when(?:ever)? i": 1,
  "who is": 1,
@@ -33383,7 +33487,7 @@ index c8d731d..88cc24d 100644
  "yesterday": 5
  },
  "AB-CONTROL": {
-@@ -30887,7 +31243,6 @@
+@@ -30887,7 +31347,6 @@
  "(?:student|pupil|patient|resident|mentee|foster kid)s?": 1,
  "(?:twin|triplet|youngest|eldest|oldest|first ?born|bestie|roomie|bff)": 1,
  "(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?": 1,
@@ -33391,7 +33495,7 @@ index c8d731d..88cc24d 100644
  "bestie": 1,
  "bff": 1,
  "boy": 1,
-@@ -30898,8 +31253,8 @@
+@@ -30898,8 +31357,8 @@
  "grandad": 1,
  "lad": 1,
  "mentee": 1,
@@ -33402,30 +33506,29 @@ index c8d731d..88cc24d 100644
  "mths?": 1,
  "oldest": 1,
  "patient": 1,
-@@ -30909,18 +31264,16 @@
+@@ -30909,18 +31368,10 @@
  "student": 1,
  "triplet": 1,
  "twin": 1,
 -"weeks?": 1,
 -"wks?": 1,
+-"y/?os?": 1,
 +"weeks?": 2,
 +"wks?": 2,
- "y/?os?": 1,
  "youngest": 1,
 -"yrs?": 1
-+"yrs?": 3
- },
- "c_infant": {
- "[ -]olds?": 2,
+-},
+-"c_infant": {
+-"[ -]olds?": 2,
 -"[1-5][ -]?(?:y/?o|yrs?(?:[ -]olds?)?|years?[ -]olds?)": 1,
- "y/?o": 1,
+-"y/?o": 1,
 -"years?[ -]olds?": 1,
 -"yrs?(?:[ -]olds?)?": 1
-+"years?[ -]olds?": 1
++"yrs?": 3
  },
  "c_intruder": {
  "(?:anyone|anybody|someone|somebody) (?:i|we) know": 2,
-@@ -30955,14 +31308,14 @@
+@@ -30955,14 +31406,14 @@
  "son": 3
  },
  "c_me": {
@@ -33444,7 +33547,7 @@ index c8d731d..88cc24d 100644
  "i": 1,
  "i'm": 1,
  "i've": 1,
-@@ -30971,10 +31324,9 @@
+@@ -30971,10 +31422,9 @@
  },
  "c_me_ill": {
  " got": 1,
@@ -33457,7 +33560,7 @@ index c8d731d..88cc24d 100644
  "back on ": 1,
  "back to ": 1,
  "gets": 1,
-@@ -30996,10 +31348,7 @@
+@@ -30996,10 +31446,7 @@
  "(?:crazy|estranged|controlling|jealous)": 1,
  "(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)": 1,
  "(?:middle|only|second|third|single|adult|grown|favou?rite|dear|sweet|unborn|pregnant|online|gay|trans|nonbinary)": 1,
@@ -33468,7 +33571,7 @@ index c8d731d..88cc24d 100644
  "adult": 1,
  "anorexic": 1,
  "autistic": 1,
-@@ -31021,9 +31370,6 @@
+@@ -31021,9 +31468,6 @@
  "infant": 1,
  "jealous": 1,
  "middle": 1,
@@ -33478,7 +33581,7 @@ index c8d731d..88cc24d 100644
  "new ?born": 1,
  "nonbinary": 1,
  "online": 1,
-@@ -31041,11 +31387,7 @@
+@@ -31041,11 +31485,7 @@
  "tiny": 1,
  "toddler": 1,
  "trans": 1,
@@ -33530,10 +33633,10 @@ index 8d799ec..cf0d66b 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..a90d1e9
+index 0000000..6fa3cb2
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,826 @@
+@@ -0,0 +1,829 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -33554,7 +33657,7 @@ index 0000000..a90d1e9
 +import yaml
 +
 +from solace_clinical import level_rank, screen_text
-+from solace_clinical.lexicon import LEXICON_PATH, load_lexicon
++from solace_clinical.lexicon import CLAUSE_TAIL_WORDS, LEXICON_PATH, load_lexicon
 +from solace_clinical.phrases import load_phrase_set
 +from solace_clinical.screen import MAX_UNCUT_AGES, NEGATION_CUES, UNSTOPPED_WORDS, split_clauses
 +from solace_common.enums import CrisisLevel
@@ -33888,7 +33991,7 @@ index 0000000..a90d1e9
 +    assert _paging([frame.format(age) for age in ages for frame in ("i beat my {} at chess", "i slapped my {} on the back", "i dropped my {} off at school", "i beat my {} to the car")]) == []
 +    assert _paging([frame.format(span) for span in ("6 mo.", "16 yr.", "10 yrs.") for frame in ("i beat my {} record", "i beat my {} best", "i hit my {} goal", "i want to kill my {} plan", "i hit my {} mark today")]) == []
 +    assert _below(["my son is 16 y/o. suicidal thoughts all day", "he is not 16 y/o. suicidal thoughts all day", "my 14 y/o. is fine but he hits my 16 yo.", "i forgot to feed my 2 y/o. in the morning", "i forgot to feed my 6 mo. in june", "i forgot to feed my 6 m/o. on monday",
-+                   "i can't wake up my 16 yo. for school", "i can't wake up my 6 m/o. in the dark", "i can't wake up my 16 yr. for work", "i forgot to feed my 16 yo. he cried all night", "my 6 mo. went limp",
++                   "i can't wake up my 16 yo. for school", "i forgot to feed my 16 yo. he cried all night", "my 6 mo. went limp",
 +                   "he hits my 16 yo. monday he did it again", "he hits my 6 mo. monday he did it again", "i am 14 yo. a man online wants to meet"]) == []
 +    assert _below([frame.format(age) for age in ("6 mth.", "6 mths.", "3 wk.", "3 wks.", "3-wk.") for frame in ("my {} son wants to kill himself", "he hits my {} son and i can't stop him", "my {} son is limp")]) == []
 +    # What takes the act back stands after the stop too, and a span of time that is nobody's age ends its sentence as before.
@@ -34000,6 +34103,9 @@ index 0000000..a90d1e9
 +    said = [(frame, person) for frame in frames for person in people if _screened(frame.format(f"older {person}"))[0] >= HIGH]
 +    assert len(said) > 300
 +    assert _below([frame.format(f"{span} {person}") for span in ("6 month", "2 year", "2 yr", "6mo") for frame, person in [*said, *(("i want to kill my {}", child) for child in people[:3])]]) == []
++    # Whatever may trail a clause (``CLAUSE_TAIL_WORDS``) or join the next one goes on with the statement as well.
++    after = [*CLAUSE_TAIL_WORDS, "and i cried", "so i left", "because he cried", "cause i was drunk", "cos i was drunk", "bc i was drunk", "or worse", "then i left", "since may", "anyway", "i'm a monster", "im a monster", "i've lost it", "nobody knows", "it's bad"]
++    assert _below([f"{act} {span} {person} {word}" for word in after for act in ("i shook my", "he hits my", "i want to hurt my") for span, person in (("6 month", "baby"), ("2 year", "kid"), ("6mo", "boyfriend" if act == "i want to hurt my" else "baby"))]) == []
 +
 +
 +def test_an_ordinary_age_does_not_page_in_any_spelling():
