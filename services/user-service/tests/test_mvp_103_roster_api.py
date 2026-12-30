@@ -131,6 +131,25 @@ async def test_mvp_105_admin_sets_on_call_backup_and_assignments(world) -> None:
                              "user_id": str(patient.user_id)}, headers=user).status_code == 403
 
 
+async def test_ws04_f6_the_list_of_the_admin_says_who_is_backup(world, monkeypatch) -> None:
+    """Both runbooks have the operator read this list after a change, and the minimum is a primary and a backup."""
+    backup, primary = await _clinician(world.users), await _clinician(world.users)
+    admin = {"Authorization": f"Bearer {_user_token(['admin'])}"}
+    assert world.client.put(f"/api/v1/admin/clinicians/{backup.user_id}/on-call", json={"on_call": True, "backup": True},
+                            headers=admin).status_code == 204
+    answer = world.client.get("/api/v1/users/on-call-clinicians", headers=admin).json()
+    assert answer == {"count": 2, "clinicians": [
+        {"user_id": str(who.user_id), "display_name": "Dr On", "email": who.email, "phone_number": "+15555550100", "backup": is_backup}
+        for who, is_backup in ((primary, False), (backup, True))]}
+
+    async def _down() -> list:
+        raise RuntimeError("synthetic: the database is gone")
+
+    monkeypatch.setattr(world.users, "list_on_call_roster", _down)      # an empty list would mean that nobody is on call
+    failed = TestClient(world.app, raise_server_exceptions=False).get("/api/v1/users/on-call-clinicians", headers=admin)
+    assert failed.status_code == 500 and "clinicians" not in failed.text
+
+
 # --- Beyond the brief's block: W1 readiness addenda (an outage never reads as "nobody is on call") ---
 
 

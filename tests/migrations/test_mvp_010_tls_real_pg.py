@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
@@ -26,13 +27,16 @@ def tls_pg(tmp_path_factory):
     from conftest import start_postgres  # tests/migrations/conftest.py helper (prepend import mode)
 
     certs = tmp_path_factory.mktemp("tls")
-    assert gen_certs.main(["--out", str(certs), "--san", "localhost", "--ip", "127.0.0.1"]) == 0
+    # The strict migrate job refuses a loopback host, as the services do (WS-04.F6), so its tests use the name of this machine:
+    # Docker publishes the port on every address.
+    name = socket.gethostname()
+    assert gen_certs.main(["--out", str(certs), "--san", "localhost", "--san", name, "--ip", "127.0.0.1"]) == 0
     pw = {"POSTGRES_PASSWORD": secrets.token_urlsafe(18), "SOLACE_APP_PASSWORD": secrets.token_urlsafe(18),
           "SOLACE_MIGRATOR_PASSWORD": secrets.token_urlsafe(18)}
     container = start_postgres(env=pw, tls_dir=certs, tls_mode="required")
     try:
         yield {"host": container.get_container_host_ip(), "port": int(container.get_exposed_port(5432)),
-               "ca": certs / "postgres-ca.crt", **pw}
+               "ca": certs / "postgres-ca.crt", "name": name, **pw}
     finally:
         container.stop()
 
@@ -88,7 +92,7 @@ def test_mvp_010_required_server_without_certificates_fails_closed(tmp_path: Pat
 
 
 def test_mvp_010_migrate_job_runs_over_verify_full(tls_pg) -> None:
-    url = (f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['host']}:{tls_pg['port']}/solace")
+    url = (f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['name']}:{tls_pg['port']}/solace")
     env = {k: v for k, v in os.environ.items() if not k.startswith("POSTGRES_")}
     env.update({"PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'src'}", "ENVIRONMENT": "production", "DATABASE_URL": url,
                 "POSTGRES_SSL_MODE": "verify-full", "POSTGRES_SSL_ROOT_CERT": str(tls_pg["ca"])})
@@ -108,7 +112,7 @@ ENTRYPOINT_IN_CONTAINER = "/usr/local/bin/solace-pg-entrypoint.sh"
 
 
 def _migrator_url(tls_pg) -> str:
-    return f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['host']}:{tls_pg['port']}/solace"
+    return f"postgresql://solace_migrator:{tls_pg['SOLACE_MIGRATOR_PASSWORD']}@{tls_pg['name']}:{tls_pg['port']}/solace"
 
 
 def _strict_env(url: str, ca: Path | None) -> dict[str, str]:
@@ -166,7 +170,7 @@ def test_mvp_010_strict_migrate_without_a_root_cert_is_a_usage_error() -> None:
     """No server needed: the TLS context is built before the first login attempt."""
     password = secrets.token_urlsafe(12)
     r = _run(["-m", "scripts.db.migrate", "current", "--wait-timeout", "1"],
-             _strict_env(f"postgresql://solace_migrator:{password}@127.0.0.1:1/solace", None))
+             _strict_env(f"postgresql://solace_migrator:{password}@postgres:1/solace", None))
     output = r.stdout + r.stderr
     assert r.returncode == 2, output[-3000:]
     assert "POSTGRES_SSL_ROOT_CERT" in output and password not in output

@@ -659,7 +659,7 @@ async def test_mvp_105_the_service_checks_the_audit_chain_until_it_stops(monkeyp
     _lifespan_on(monkeypatch, runtime)
     async with main.lifespan(FastAPI()):
         await asyncio.wait_for(started.wait(), 2)
-        assert list(runtime._background_tasks) == ["audit_chain_verifier"]
+        assert list(runtime._background_tasks) == ["on_call_cover", "audit_chain_verifier"]
         assert runtime.dead_background_task() is None
         task = runtime._background_tasks["audit_chain_verifier"]
     assert task.done() and events == ["stopped by its event", "pool closed"]
@@ -669,4 +669,4 @@ async def test_mvp_105_without_an_audit_configuration_no_verifier_reports_a_brok
     runtime = fake_runtime(redis=None, environment="development")
     _lifespan_on(monkeypatch, runtime)
     async with main.lifespan(FastAPI()):
-        assert runtime.background_tasks == {}
+        assert set(runtime.background_tasks) == {"on_call_cover"}  # which reads the roster (WS-14.F7)

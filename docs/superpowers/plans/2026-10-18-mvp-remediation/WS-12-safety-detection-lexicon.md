@@ -1373,6 +1373,19 @@ Run: same commands. Expected: PASS
 - Consumes: none.
 - Produces: none (deletions). Legacy coverage stays proven by `tests/clinical/legacy_terms_v0.yaml` (WS-12.3), which does not read the deleted JSON.
 
+**Also for the owner's word (collected by WS-12.F7 from the audit and the hand-offs, 2026-12-29).** Nothing here does anything at run time. Nothing is deleted before the owner says so (OPEN-ITEMS X-17), and each name is searched for once more on that day. The README of the safety service is corrected already (WS-12.F7).
+- `services/orchestrator_service/src/agents/safety_agent.py`: `SafetyServiceClient` with `check_safety` and `trigger_escalation` (it sends no token, so a later caller would be refused and page nobody), and the settings `enable_escalation`, `escalation_threshold`, `include_resources_threshold`, `max_retries` and `fallback_on_service_error`. None of them switches anything.
+- `services/orchestrator_service/src/langgraph/graph_builder.py`: the settings `enable_safety_precheck`, `enable_safety_postcheck`, `enable_parallel_processing`, `max_iterations`, `safety_timeout_ms` and `agent_timeout_ms`. Nothing reads them: the safety checks before and after a reply cannot be switched off.
+- Orchestrator: `BaseServiceClient` and `MemoryServiceClient` (WS-11.13), with their cases in `test_service_integration.py`, `test_infrastructure.py` and `test_mvp_162_memory_deadline.py`.
+- `requirements.in`, `services/safety_service/requirements.txt` and both locks: `langchain-anthropic` (no code imports it; its acceptance PYSEC-2026-2556 in `scripts/ci/accepted_vulns.yaml` goes with it) and `flashtext` (WS-12.18). The direct `langchain-core` can leave `services/safety_service/requirements.txt`, but stays in the locks, because LangGraph needs it. Compile both locks and build the images again.
+- `services/user-service/src/auth.py`: `AuthenticationService`, `create_authentication_service`, `AuthenticationResult` and `TokenRefreshResult`; `refresh_access_token` in `services/user-service/src/infrastructure/jwt_service.py`; with their tests and the unused `state.auth_service` lines in `test_api.py` and `test_oauth_endpoints.py` (WS-08.F6).
+- `services/user-service/src/infrastructure/token_service.py` as a whole (`generate_password_reset_token` and the others), with `FERNET_TOKEN_KEY`; `services/user-service/src/infrastructure/encryption_service.py` (`EncryptionService`), with `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (WS-09.15, WS-14.10).
+- `services/user-service/src/domain/service.py`: `get_on_call_clinicians`, which has no caller any more (WS-04.F6).
+- `services/memory_service/src/config.py` `topic_prefix` and `services/memory_service/src/events.py` `MEMORY_DLQ_TOPIC` (WS-03.F3).
+- `THERAPY_KAFKA_ENABLED` in `docker-compose.yml` and `deploy/env/env-contract.yaml`, then `OLD_EVENTS_FLAG` with its warning in `services/therapy_service/src/main.py` and its cases in `test_ws_15_f7_strict_start.py` (WS-15.F7).
+- Every variable that `deploy/env/env-contract.yaml` marks `Unused:`.
+- `deploy/sops/install_tools.sh` with its tests, and `docs/mvp/exec-state/tools/cloud/images/base/merge_curl.py` (WS-01.F6).
+
 - [ ] **Step 1: Write the failing test** in `services/safety_service/tests/test_mvp_174_no_dead_engines.py`
 ```python
 import ast

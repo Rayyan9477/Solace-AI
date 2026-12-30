@@ -1,4 +1,4 @@
-"""Lint the staging CloudFormation template with cfn-lint and cfn-guard. It deploys nothing and needs no AWS access.
+"""Lint the CloudFormation templates with cfn-lint, and the staging one with cfn-guard. It deploys nothing and needs no AWS access.
 
 ``make ci-local`` runs it without flags, so a machine without cfn-guard skips that half and says so. CI passes
 ``--require-guard``, where a missing binary or rules file fails.
@@ -14,6 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = "infrastructure/aws-staging/solace-staging.yaml"
+# the owner's side stacks (DEPLOY.md) hold nothing that the guard rules are about
+TEMPLATES = (TEMPLATE, "infrastructure/aws-staging/solace-mail.yaml", "infrastructure/aws-staging/solace-staging-watch.yaml")
 GUARD_RULES = "infrastructure/aws-staging/guard/solace-staging.guard"
 # the pinned cfn-lint has no ``python -m cfnlint``; its console entry point, run by the chosen interpreter
 CFN_LINT = "import sys; from cfnlint.runner import main; sys.argv[0] = 'cfn-lint'; main()"
@@ -23,9 +25,8 @@ MAY_SKIP = {"no_other_ingress_rule_opens_a_port"}
 
 
 def commands(root: Path, *, python: str) -> list[list[str]]:
-    template = str(root / TEMPLATE)
-    return [[python, "-c", CFN_LINT, template],
-            ["cfn-guard", "validate", "-d", template, "-r", str(root / GUARD_RULES)]]
+    return [[python, "-c", CFN_LINT, *(str(root / name) for name in TEMPLATES)],
+            ["cfn-guard", "validate", "-d", str(root / TEMPLATE), "-r", str(root / GUARD_RULES)]]
 
 
 def _passes(tool: str, cmd: list[str], root: Path) -> bool:
@@ -62,8 +63,9 @@ def _guard_passes(cmd: list[str], root: Path) -> bool:
 
 
 def run(root: Path, *, python: str, require_guard: bool) -> int:
-    if not (root / TEMPLATE).is_file():
-        print(f"FAIL template not found: {TEMPLATE}")
+    missing_templates = [name for name in TEMPLATES if not (root / name).is_file()]
+    if missing_templates:
+        print(f"FAIL template not found: {', '.join(missing_templates)}")
         return 1
     lint, guard = commands(root, python=python)
     ok = _passes("cfn-lint", lint, root)

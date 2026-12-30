@@ -9,6 +9,7 @@ from string import Template
 
 import pytest
 import yaml
+from cryptography import x509
 
 from deploy.env.compose_render import ComposeRenderError
 from scripts.db.images import POSTGRES_IMAGE
@@ -95,7 +96,8 @@ def test_the_image_is_the_base_services_postgres(render):
     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
     args = dict(re.findall(r"^ARG (\w+)=(\S+)$", dockerfile, re.M))   # the base is a build argument with a default
     bases = [Template(ref).substitute(args) for ref in re.findall(r"^FROM (\S+)", dockerfile, re.M)]
-    assert bases == [render("strict").services["postgres"]["image"]]
+    gosu, *rest = bases   # WS-01.F6: the first stage only builds gosu
+    assert gosu.startswith("golang:") and rest == [render("strict").services["postgres"]["image"]]
     r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"])
     assert {r.services[n]["image"] for n in ("pg-backup", "pg-restore", "backup")} == {"solace/pg-backup:dev"}
 
@@ -449,6 +451,11 @@ def test_strict_replicates_over_verified_tls_only(tmp_path):
         p.execute("CREATE TABLE backup_drill(id int primary key, body text); INSERT INTO backup_drill VALUES (1, 'strict')")
         p.call("pg-backup", "solace-backup", "base-now")
         _wait_for_wal(p, target)
+        # WS-04.F6: when the CA and the certificate that the server really uses end, read with the tools of the image
+        shown = p.textfile("solace_certificates.prom")
+        for file in ("postgres-ca.crt", "server.crt"):
+            end = x509.load_pem_x509_certificate((secrets_dir / file).read_bytes()).not_valid_after_utc
+            assert f'solace_certificate_expiry_timestamp_seconds{{file="{file}"}} {int(end.timestamp())}\n' in shown, shown
         # the server refuses a plaintext replication login, and the client a server whose certificate it cannot verify
         login = ("umask 077; printf 'postgres:5432:*:postgres:%s\\n' \"$(cat /run/secrets/POSTGRES_SUPERUSER_PASSWORD)\" > /tmp/p; "
                  "PGPASSFILE=/tmp/p psql -X -w -h {} 'sslmode={} replication=true dbname=postgres user=postgres' -c IDENTIFY_SYSTEM; rm /tmp/p")

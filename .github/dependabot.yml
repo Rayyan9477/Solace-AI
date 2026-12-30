@@ -2,7 +2,9 @@
 # and CI's supply-chain job (scripts/ci/supply_chain.py) gates it.
 #
 # Dependabot does not see these pins; a person raises them by hand: the Trivy image in that script, sops and age in
-# deploy/sops/tools.json, and uv (UV_VERSION in the workflows, and `COPY --from` in the Dockerfiles).
+# deploy/sops/tools.json (which has to say what go.mod next to it says), uv (UV_VERSION in the workflows, and `COPY --from` in
+# the Dockerfiles), gosu in deploy/backup/gosu/go.mod (its tags are not Go versions, so go.mod pins a commit), and
+# PACKAGES_DATE in deploy/backup/Dockerfile (the Alpine packages of that image).
 version: 2
 updates:
   # Only the .in files: Dependabot neither reads nor compiles a *.lock file, and those are what CI and the images
@@ -35,6 +37,21 @@ updates:
       - /infrastructure/test/stub-oidc
     schedule:
       interval: weekly
+
+  # sops, age and the modules of gosu, which our images build from source with fixed modules (WS-01.F6). go.mod calls all
+  # of them "// indirect", and without `allow` Dependabot raises direct ones only. They come as a group, because the limit of
+  # five open pull requests would hold most of them back.
+  - package-ecosystem: gomod
+    directories:
+      - /deploy/sops
+      - /deploy/backup/gosu
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: all
+    groups:
+      go-modules:
+        patterns: ["*"]
 
   # the third-party images of the compose files, pinned by digest
   - package-ecosystem: docker-compose

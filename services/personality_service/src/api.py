@@ -29,6 +29,7 @@ from solace_security.middleware import (
 )
 from solace_security.service_auth import ServicePermission
 from solace_security import Role, audit_runtime
+from solace_security.audit import AuditEventType
 from solace_common.request_context import reset_current_user_id, set_current_user_id
 
 logger = structlog.get_logger(__name__)
@@ -67,6 +68,9 @@ def _path_subject(request: Request) -> str:
 
 
 _AUDIT_SERVICE = Depends(audit_runtime.audit_phi_service_access("personality", subject=_body_subject))
+# A read that is sent as a POST: the method alone would record a write.
+_AUDIT_SERVICE_READ = Depends(audit_runtime.audit_phi_service_access(
+    "personality", subject=_body_subject, event_type=AuditEventType.PHI_READ))
 _AUDIT_USER_PATH = Depends(audit_runtime.audit_phi_access("personality", subject=_path_subject))
 
 # WS-18.8: the permissions come from the matrix of solace_security, never from the caller's token.
@@ -150,7 +154,7 @@ async def detect_personality(
 
 @router.post(
     "/style",
-    dependencies=[_AUDIT_SERVICE],
+    dependencies=[_AUDIT_SERVICE_READ],
     response_model=GetStyleResponse,
     status_code=status.HTTP_200_OK,
     responses={
@@ -188,7 +192,7 @@ async def get_style(
 
 @router.post(
     "/adapt",
-    dependencies=[_AUDIT_SERVICE],
+    dependencies=[_AUDIT_SERVICE_READ],
     response_model=AdaptResponseResponse,
     status_code=status.HTTP_200_OK,
     responses={

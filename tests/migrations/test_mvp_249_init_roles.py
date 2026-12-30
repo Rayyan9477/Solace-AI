@@ -71,6 +71,56 @@ def test_mvp_249_init_fails_closed_without_role_passwords(docker_client) -> None
     assert "SOLACE_APP_PASSWORD" in logs
 
 
+def _plain_image(docker_client, tmp_path: Path, files: dict[str, str], **environment: str):
+    """The image without the TLS wrapper of the stack, which loads the files before this script could see them."""
+    for name, value in files.items():
+        (tmp_path / name).write_text(value, encoding="utf-8")
+        (tmp_path / name).chmod(0o644)
+    tmp_path.chmod(0o755)     # the script runs as the postgres user of the container
+    return docker_client.containers.run(
+        POSTGRES_IMAGE, detach=True,
+        environment={"POSTGRES_PASSWORD": secrets.token_urlsafe(16), "POSTGRES_DB": "solace", **environment},
+        volumes={str(ROOT / "infrastructure" / "init-db"): {"bind": "/docker-entrypoint-initdb.d", "mode": "ro"},
+                 str(tmp_path): {"bind": "/pw", "mode": "ro"}})
+
+
+BY_FILE = {"SOLACE_APP_PASSWORD_FILE": "/pw/app", "SOLACE_MIGRATOR_PASSWORD_FILE": "/pw/migrator"}
+
+
+@pytest.mark.realinfra
+def test_ws04_f6_init_takes_the_role_passwords_from_files(docker_client, tmp_path: Path) -> None:
+    """AUD-WS-02-3: either form works."""
+    passwords = {"solace_app": "app'\\" + secrets.token_urlsafe(16), "solace_migrator": "m/@#:%" + secrets.token_urlsafe(12)}
+    container = _plain_image(docker_client, tmp_path, {"app": passwords["solace_app"] + "\n", "migrator": passwords["solace_migrator"]}, **BY_FILE)
+    try:
+        state = _wait_until_serving(container)
+        logins = {user: container.exec_run(["psql", "-h", "127.0.0.1", "-U", user, "-d", "solace", "-tAXc", "SELECT current_user"],
+                                           environment={"PGPASSWORD": pw}).output.decode().strip() for user, pw in passwords.items()}
+        logs = container.logs().decode("utf-8", "replace")
+    finally:
+        container.remove(force=True, v=True)
+    assert state == "ready" and logins == {name: name for name in passwords}
+    assert [user for user, pw in passwords.items() if pw in logs] == []
+
+
+@pytest.mark.realinfra
+@pytest.mark.parametrize(("files", "environment", "said"), [
+    ({"app": "a", "migrator": "m"}, BY_FILE | {"SOLACE_APP_PASSWORD": "also"}, "both SOLACE_APP_PASSWORD and SOLACE_APP_PASSWORD_FILE are set"),
+    ({"app": "a", "migrator": "m"}, BY_FILE | {"SOLACE_MIGRATOR_PASSWORD": "also"},
+     "both SOLACE_MIGRATOR_PASSWORD and SOLACE_MIGRATOR_PASSWORD_FILE are set"),
+    ({"app": "a"}, BY_FILE, "SOLACE_MIGRATOR_PASSWORD_FILE does not name a readable file"),
+    ({"app": "", "migrator": "m"}, BY_FILE, "SOLACE_APP_PASSWORD_FILE names an empty file"),
+], ids=["both-app", "both-migrator", "no-file", "empty-file"])
+def test_ws04_f6_init_fails_closed_on_an_unclear_role_password(docker_client, tmp_path: Path, files, environment, said) -> None:
+    container = _plain_image(docker_client, tmp_path, files, **environment)
+    try:
+        status = container.wait(timeout=120)["StatusCode"]
+        logs = container.logs().decode("utf-8", "replace")
+    finally:
+        container.remove(force=True, v=True)
+    assert status != 0 and said in logs, logs[-1500:]
+
+
 def test_mvp_249_init_script_is_lf_posix_sh() -> None:
     raw = ROLES_SCRIPT.read_bytes()
     assert raw.startswith(b"#!/bin/sh\n")  # also rules out a UTF-8 BOM

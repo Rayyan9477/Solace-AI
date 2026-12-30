@@ -5,15 +5,82 @@ with CloudFormation, then runs the documented bring-up on it over SSM. Ephemeral
 cost-capped; **synthetic data only** until the go-live gate (D-31) is recorded as passed.
 
 Artifacts in this folder:
-- `solace-staging.yaml` -- the CloudFormation template (cfn-lint clean).
-- `solace-staging-deployer-policy.json` and `solace-staging-deployer-host-policy.json` -- the deployer IAM
-  policies (section 0 attaches them, with the role policy and the permissions boundary that section 0.1 creates).
-- `guard/solace-staging.guard` -- the cfn-guard rules for the template (encrypted disks, only ports 80 and 443,
+- `solace-staging.yaml` -- the host. `solace-mail.yaml` -- the crisis mail (SES and its user). `solace-staging-watch.yaml` -- the
+  watcher outside the host and the budget.
+- `solace-staging-deployer-policy.json`, `solace-staging-deployer-host-policy.json`, `solace-staging-roles-policy.json` and
+  `solace-staging-boundary.json` -- the four IAM policies of the grant (section 0.1).
+- `guard/solace-staging.guard` -- the cfn-guard rules for the host template (encrypted disks, only ports 80 and 443,
   private and versioned buckets, rotating keys).
-- `AWS-STAGING-IAM-SETUP.pdf` -- the older grant guide. Section 0 replaces it: do not attach the
+- `AWS-STAGING-IAM-SETUP.pdf` -- the older grant guide, replaced by this guide: do not follow it, and do not attach the
   AWS-managed policies it lists.
 
 Account `253025918446`, region `us-east-1`. All resources are named/tagged `solace-staging`.
+
+---
+
+## The order for the owner
+
+Step 1 ends with the Python of the tool. On Windows, open PowerShell in the repository root, the folder in which this repository lies on your computer, and
+type these lines once. `py` comes with Python; when `py -3.12 --version` does not answer `Python 3.12`, install that version first.
+
+```powershell
+py -3.12 -m venv .venv
+py -3.12 -m pip install "uv==0.8.2"
+py -3.12 -m uv pip sync --python .venv\Scripts\python.exe --require-hashes requirements-dev.lock
+```
+
+When requirements-dev.lock has changed since, type the last line again. The folder `.venv` needs no "activation".
+
+`init`, `stack` and the other commands in this table are those of the tool. Type them in PowerShell, in the repository root too, like this:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws init
+.venv\Scripts\python.exe -m deploy.aws preflight
+```
+
+Without `--execute` or `--apply` the tool changes nothing and only shows what it would do. `stack <name> --plan` shows a change set, and
+`stack <name> --execute <change set>` runs exactly that one. Most commands end with what comes next. Nothing here has run on AWS yet.
+
+When PowerShell answers that running scripts is disabled (step 8), type `Set-ExecutionPolicy -Scope Process Bypass` first. It counts for that
+window only.
+
+| # | Step | Needs |
+|---|---|---|
+| 1 | Install Git, [Python 3.12](https://www.python.org/downloads/release/python-31210/) ("Windows installer (64-bit)"), the AWS CLI v2, the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-windows.html) and Docker Desktop; make the `.venv` with the first block above | the Windows machine, with administrator rights for the plugin |
+| 2 | `init`, fill in the settings file that it names, then `preflight` | two AWS CLI profiles (admin and deployer), the domain and its DNS, a public subnet (section 1, with the admin profile), the mailboxes, a second mail provider for the alerts (D-12) |
+| 3 | `stack grant`, then `check-grant` (sections 0.1, 0.2) | the admin profile (X-01) |
+| 4 | `stack mail`; ask for SES production access in the AWS console, early, because AWS decides on it (section 0.3) | the admin profile; the DNS of the domain (X-03) |
+| 5 | `models`, choose one, put its two lines into the settings file (`models --profile-id <id>`), then `models --try <id> --apply` (section 0.4) | the admin profile with the right to subscribe to a model (X-08) |
+| 6 | `stack host`; confirm the mail of SNS; `status` until every alarm of the host says `OK` (sections 2 and 4) | steps 3 and 5 |
+| 7 | `stack watch`; confirm its mail too (section 3). Its three alarms may mail once now and say `ALARM` until step 11, because no heartbeat comes yet: do not wait for them | the admin profile, step 6: the budget has to count from the first day of the host |
+| 8 | `preflight --for gate`, then `.\scripts\test\release_gate.ps1 -Rev <commit> -Environment production` (section 0.5) | step 6 and no secret; the stack does not run on the host; the workstation stays awake (up to 24 hours; -TimeoutHours allows up to 48) |
+| 9 | Two custodians make their keys; then the environment's key and the SOPS file in `secrets-shell` ([secrets runbook](../../docs/runbooks/secrets.md)); then `smtp-credentials` | the custodians (X-07), step 4, the login of the alert relay |
+| 10 | Commit the encrypted file, `preflight --for ship`, then `ship --rev <commit>` (section 5) | steps 6 and 9 |
+| 11 | `preflight --for start`, then `session`; on the host `sudo -i`, then `unlock` and `first-start` (section 6) | step 10, the age key of the environment, DNS records that work |
+| 12 | Wait until the three alarms of `watch` say `OK`. Stop Alertmanager once, wait for the mail, and start it again ([the proof of the watcher](../../docs/runbooks/deploy.md#prove-that-the-watcher-works)). Then the test alert, the test clinicians and a test page ([alerting](../../docs/runbooks/alerting.md), [clinicians](../../docs/runbooks/clinician-onboarding.md)) | steps 7 and 11; while SES is in its sandbox, only verified mailboxes get mail |
+| 13 | `drill` on the host; then practise `replace-host`. The new host has no code, settings or secrets, so repeat steps 10 and 11 and switch the watcher on again (section 3.1). Then one rotation of a secret and one [rollback](../../docs/runbooks/deploy.md#rollback) | step 12, synthetic data only |
+| 14 | Tear the staging host down (section 8). Write `environment: production` into the settings file and repeat step 6. Repeat step 9 for production ([the same blocks](../../docs/runbooks/secrets.md#create-the-file-of-an-environment) with `production` in place of `staging`; they add the second rule and keep the files of staging) and commit the encrypted file. Repeat step 8 for that commit, before anything is started: it is the one that goes live. Then repeat steps 10 to 12, and switch the mails of the watcher on again (section 3.1) | an age key and secrets of their own for production; a day for the gate |
+| 15 | `preflight --for pilot`, tick the [readiness review](../../docs/release/PRR.md) with the evidence, admit the named users | on-call clinicians (X-05), the legal review (X-06), the list of users, SES production access |
+
+When a repair in steps 9 to 13 changes the commit, repeat step 8 for the new one, with the staging stack
+[stopped in order](../../docs/runbooks/deploy.md#stop-the-services-in-order). Then bring the new commit to the host with steps 10 and 11, and switch the
+watcher on again (section 3.1).
+
+Three choices are yours: who the two custodians are, which second mail provider carries the alerts, and whether the pilot gets a new
+host (step 14). A new host is recommended: an existing one keeps parts of its staging setup (section 2.1), and no synthetic data
+then stays in the pilot's database.
+
+**The shells.** Each section below shows the tool first, then the way by hand. Blocks marked `powershell` are for PowerShell. The blocks marked `bash`
+that use a `--profile` are for Git Bash, which comes with Git for Windows, in this folder unless the text says otherwise; nobody has tried them on
+Windows yet. The other `bash` blocks run on the host. `$PROFILE` is the deployer's profile, and `$ADMIN` is yours with admin
+rights. Set both first in every new Git Bash window:
+
+```bash
+PROFILE=medcodex-local
+ADMIN=your-admin-profile
+```
+
+PowerShell has a `$PROFILE` of its own, so put the names in by hand there.
 
 ---
 
@@ -27,17 +94,37 @@ the local encrypted-volume target, and the drill report says so.
 
 The deployer is the existing IAM user `MedCodex-Local` (CLI profiles `default` and `medcodex-local`).
 It needs three customer managed policies: `solace-staging-deployer-policy.json`,
-`solace-staging-deployer-host-policy.json` (address, DNS, data volume, backup bucket and key, alarms), and the role
-policy below (together they exceed the 6,144 characters one policy may hold). They are managed policies because inline
+`solace-staging-deployer-host-policy.json` (address, DNS, data volume, backup bucket and key, alarms, the check of 0.2), and
+`solace-staging-roles-policy.json` (together they exceed the 6,144 characters one policy may hold). They are managed policies because inline
 user policies are capped at 2,048 characters. No AWS-managed policy is needed beside them.
 
-A fourth policy, `solace-staging-boundary`, is a permissions boundary. It is never attached to a user and
+A fourth policy, `solace-staging-boundary` (`solace-staging-boundary.json`), is a permissions boundary. It is never attached to a user and
 grants nothing: it is the most that a `solace-staging-*` role may ever hold. Without it the user could
 create a role that trusts the user itself, give it every permission and assume it directly, with no
 instance involved. The user cannot change or remove the boundary, so create and edit it only with admin
 credentials.
 
-Run the steps in this order, from this folder.
+**With the tool.** It looks for older roles, puts the zone into the host policy and makes all four policies as one stack, `solace-grant`,
+from the files of this folder:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws stack grant --plan
+.venv\Scripts\python.exe -m deploy.aws stack grant --execute <change set>
+```
+
+**What your admin profile does.** The deployer may do none of the changes below, and everything else runs with its profile. The tool says so each
+time before it uses yours:
+
+| Command | What it asks AWS |
+|---|---|
+| `stack grant`, `stack mail` and `stack watch` | `cloudformation:DescribeStacks`, `cloudformation:DescribeStackEvents`, `cloudformation:CreateChangeSet`, `cloudformation:DescribeChangeSet`, `cloudformation:ExecuteChangeSet` and `cloudformation:TagResource`, for these three stacks; CloudFormation then makes their parts with your rights |
+| `stack grant` | first `iam:ListRoles`, `iam:GetRole`, `iam:GetPolicy`, `route53:GetHostedZone` and `servicequotas:GetServiceQuota`, only to look |
+| `models --try <id>` | `bedrock:InvokeModel`, four times with a made-up sentence |
+| `smtp-credentials` | `iam:ListAccessKeys`, `iam:CreateAccessKey` and `iam:UpdateAccessKey`, for the user `solace-staging-mail-sender` only |
+
+You also type a few commands of the AWS CLI with it: the subnet (section 1), the mails of the watcher (section 3.1) and the teardown (section 8).
+
+**By hand,** in this order, from this folder. Use one way or the other: a policy that exists already stops the second one.
 
 **Step 1: look for older roles.** This must print nothing. The grant cannot check `iam:PassRole` for a
 boundary, so a `solace-staging-*` role from before would escape it: delete it first (section 8 has the loop).
@@ -58,213 +145,17 @@ backups: no role may delete one or change its lock, and only a role that runs on
 at all. They have to be a `Deny`: what a bucket policy gives to a role session is not cut off by a mere omission here.
 
 ```bash
-cat >/tmp/solace-staging-boundary.json <<'JSON'
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "SsmCore",
-      "Effect": "Allow",
-      "Action": [
-        "ssm:DescribeAssociation",
-        "ssm:GetDeployablePatchSnapshotForInstance",
-        "ssm:GetDocument",
-        "ssm:DescribeDocument",
-        "ssm:GetManifest",
-        "ssm:ListAssociations",
-        "ssm:ListInstanceAssociations",
-        "ssm:PutInventory",
-        "ssm:PutComplianceItems",
-        "ssm:PutConfigurePackageResult",
-        "ssm:UpdateAssociationStatus",
-        "ssm:UpdateInstanceAssociationStatus",
-        "ssm:UpdateInstanceInformation",
-        "ssmmessages:CreateControlChannel",
-        "ssmmessages:CreateDataChannel",
-        "ssmmessages:OpenControlChannel",
-        "ssmmessages:OpenDataChannel",
-        "ec2messages:AcknowledgeMessage",
-        "ec2messages:DeleteMessage",
-        "ec2messages:FailMessage",
-        "ec2messages:GetEndpoint",
-        "ec2messages:GetMessages",
-        "ec2messages:SendReply"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "BedrockInvoke",
-      "Effect": "Allow",
-      "Action": [
-        "bedrock:InvokeModel",
-        "bedrock:InvokeModelWithResponseStream"
-      ],
-      "Resource": [
-        "arn:aws:bedrock:*::foundation-model/*",
-        "arn:aws:bedrock:*:253025918446:inference-profile/*",
-        "arn:aws:bedrock:*:253025918446:application-inference-profile/*"
-      ]
-    },
-    {
-      "Sid": "ArtifactObjects",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:PutObjectAcl"
-      ],
-      "Resource": "arn:aws:s3:::solace-staging-*/*",
-      "Condition": {
-        "StringEquals": {
-          "aws:ResourceAccount": "253025918446"
-        }
-      }
-    },
-    {
-      "Sid": "BucketKeyThroughS3",
-      "Effect": "Allow",
-      "Action": [
-        "kms:Decrypt",
-        "kms:GenerateDataKey"
-      ],
-      "Resource": "arn:aws:kms:us-east-1:253025918446:key/*",
-      "Condition": {
-        "StringEquals": {
-          "kms:ViaService": "s3.us-east-1.amazonaws.com"
-        }
-      }
-    },
-    {
-      "Sid": "BackupBucketList",
-      "Effect": "Allow",
-      "Action": "s3:ListBucket",
-      "Resource": "arn:aws:s3:::solace-staging-*",
-      "Condition": {
-        "StringEquals": {
-          "aws:ResourceAccount": "253025918446"
-        }
-      }
-    },
-    {
-      "Sid": "HostMetrics",
-      "Effect": "Allow",
-      "Action": "cloudwatch:PutMetricData",
-      "Resource": "*",
-      "Condition": {
-        "StringEquals": {
-          "cloudwatch:namespace": "SolaceStaging"
-        }
-      }
-    },
-    {
-      "Sid": "BackupsStay",
-      "Effect": "Deny",
-      "Action": [
-        "s3:BypassGovernanceRetention",
-        "s3:DeleteObject",
-        "s3:DeleteObjectVersion",
-        "s3:PutObjectLegalHold",
-        "s3:PutObjectRetention"
-      ],
-      "Resource": "arn:aws:s3:::solace-staging-*backupbucket-*/*"
-    },
-    {
-      "Sid": "BackupsOnlyFromAnInstance",
-      "Effect": "Deny",
-      "Action": "s3:*",
-      "Resource": [
-        "arn:aws:s3:::solace-staging-*backupbucket-*",
-        "arn:aws:s3:::solace-staging-*backupbucket-*/*"
-      ],
-      "Condition": {
-        "Null": {
-          "ec2:SourceInstanceARN": "true"
-        }
-      }
-    }
-  ]
-}
-JSON
-aws iam create-policy \
-  --policy-name solace-staging-boundary \
-  --policy-document file:///tmp/solace-staging-boundary.json --profile "$ADMIN"
+aws iam create-policy --policy-name solace-staging-boundary \
+  --policy-document file://solace-staging-boundary.json --profile "$ADMIN"
 ```
 
 **Step 3: create and attach the role policy.** Every action that can give a role permissions requires the
 boundary.
 
 ```bash
-cat >/tmp/solace-staging-roles.json <<'JSON'
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "SolaceStagingBoundedRoles",
-      "Effect": "Allow",
-      "Action": [
-        "iam:CreateRole",
-        "iam:PutRolePolicy"
-      ],
-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
-      "Condition": {
-        "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
-        }
-      }
-    },
-    {
-      "Sid": "SolaceStagingAttachSsmCoreOnly",
-      "Effect": "Allow",
-      "Action": "iam:AttachRolePolicy",
-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
-      "Condition": {
-        "StringEquals": {
-          "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
-          "iam:PermissionsBoundary": "arn:aws:iam::253025918446:policy/solace-staging-boundary"
-        }
-      }
-    },
-    {
-      "Sid": "SolaceStagingInstanceProfile",
-      "Effect": "Allow",
-      "Action": [
-        "iam:DeleteRole",
-        "iam:GetRole",
-        "iam:TagRole",
-        "iam:DeleteRolePolicy",
-        "iam:GetRolePolicy",
-        "iam:ListRolePolicies",
-        "iam:ListAttachedRolePolicies",
-        "iam:CreateInstanceProfile",
-        "iam:DeleteInstanceProfile",
-        "iam:GetInstanceProfile",
-        "iam:AddRoleToInstanceProfile",
-        "iam:RemoveRoleFromInstanceProfile",
-        "iam:DetachRolePolicy",
-        "iam:UntagRole"
-      ],
-      "Resource": [
-        "arn:aws:iam::253025918446:role/solace-staging-*",
-        "arn:aws:iam::253025918446:instance-profile/solace-staging-*"
-      ]
-    },
-    {
-      "Sid": "SolaceStagingPassRoleToEc2",
-      "Effect": "Allow",
-      "Action": "iam:PassRole",
-      "Resource": "arn:aws:iam::253025918446:role/solace-staging-*",
-      "Condition": {
-        "StringEquals": {
-          "iam:PassedToService": "ec2.amazonaws.com"
-        }
-      }
-    }
-  ]
-}
-JSON
 aws iam create-policy \
   --policy-name SolaceStagingRolesForMedCodexLocal \
-  --policy-document file:///tmp/solace-staging-roles.json --profile "$ADMIN"
+  --policy-document file://solace-staging-roles-policy.json --profile "$ADMIN"
 aws iam attach-user-policy --user-name MedCodex-Local \
   --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingRolesForMedCodexLocal \
   --profile "$ADMIN"
@@ -287,21 +178,27 @@ is somewhere else: then the stack makes no record.
 
 ```bash
 ZONE_ID=HOSTEDZONEIDNOTSET
-sed "s/HOSTEDZONEIDNOTSET/$ZONE_ID/" solace-staging-deployer-host-policy.json >/tmp/solace-staging-deployer-host-policy.json
+sed "s/HOSTEDZONEIDNOTSET/$ZONE_ID/" solace-staging-deployer-host-policy.json >host-policy-with-zone.json
 aws iam create-policy \
   --policy-name SolaceStagingHostForMedCodexLocal \
-  --policy-document file:///tmp/solace-staging-deployer-host-policy.json --profile "$ADMIN"
+  --policy-document file://host-policy-with-zone.json --profile "$ADMIN"
 aws iam attach-user-policy --user-name MedCodex-Local \
   --policy-arn arn:aws:iam::253025918446:policy/SolaceStagingHostForMedCodexLocal \
   --profile "$ADMIN"
+rm host-policy-with-zone.json
 ```
-After a change to any of the four documents, publish it with
-`aws iam create-policy-version --set-as-default` (the host policy after the same `sed`).
+After a change to any of the four files, publish it with
+`aws iam create-policy-version --set-as-default` (the host policy after the same `sed`), or make a new plan with the tool.
 
 What the grant still means: whoever holds the user's access keys controls the staging host and its bucket,
 and can create `solace-staging-*` roles, up to the boundary, that anyone they choose may assume. They can also
-let another account into a `solace-staging-*` bucket through its bucket policy. Such a role or bucket policy
-keeps working after the policies are detached, so revoke with every step of section 8.
+let another account into a `solace-staging-*` bucket through its bucket policy, and change, silence or delete every
+`solace-staging-*` alarm, those of the watcher included.
+
+They can also delete the SES identity of the domain and change or delete the budget `solace-staging-watch-monthly`, although no step of this guide uses
+these rights any more. Without the identity SES refuses every crisis mail, and the watcher does not notice, because the relay still accepts the login.
+
+A role or bucket policy that they made keeps working after the policies are detached, so revoke with every step of section 8.
 
 The keys give no right to change, disable or delete the backup key. The host policy denies them every read, change and
 deletion of a backup, and the boundary denies the same to the roles that they create, except on an EC2 instance. What is left:
@@ -325,8 +222,13 @@ and `bedrock:ListFoundationModels`. It implicitly denied `cloudformation:CreateS
 `GetParameter`, `iam:CreateRole` and `PassRole`, `s3:CreateBucket` and `PutObject`, `kms:CreateKey`,
 and `ses:SendEmail` and `VerifyDomainIdentity`.
 
-After attaching, repeat it. The statements are scoped by resource and tag, so a simulation without
-them reports a denial that is not real:
+After attaching, repeat it. The tool asks everything in the table below and names each answer that is not the expected one:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws check-grant
+```
+
+By hand: the statements are scoped by resource and tag, so a simulation without them reports a denial that is not real.
 
 ```bash
 PROFILE=medcodex-local
@@ -344,6 +246,7 @@ check() {
 # expected: allowed
 check "cloudformation:CreateStack cloudformation:DescribeStacks" \
   "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging/check"
+check cloudformation:DescribeStacks "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging-watch/check"
 check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:instance/*" aws:RequestTag/Project solace-staging
 check "ssm:StartSession ssm:SendCommand" "arn:aws:ec2:us-east-1:$ACCT:instance/i-check" \
   ssm:resourceTag/Project solace-staging
@@ -361,7 +264,10 @@ check ec2:AllocateAddress "arn:aws:ec2:us-east-1:$ACCT:elastic-ip/*" aws:Request
 check kms:CreateKey "*" aws:RequestTag/Project solace-staging
 check s3:PutBucketObjectLockConfiguration "arn:aws:s3:::solace-staging-check"
 check sns:Subscribe "arn:aws:sns:us-east-1:$ACCT:solace-staging-check" sns:Protocol email
+check iam:SimulatePrincipalPolicy "arn:aws:iam::$ACCT:user/MedCodex-Local"
 # expected: implicitDeny
+check "cloudformation:CreateChangeSet cloudformation:DeleteStack" \
+  "arn:aws:cloudformation:us-east-1:$ACCT:stack/solace-staging-watch/check"
 check "iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy" "arn:aws:iam::$ACCT:role/solace-staging-role"
 check "iam:PutRolePermissionsBoundary iam:DeleteRolePermissionsBoundary iam:UpdateAssumeRolePolicy" \
   "arn:aws:iam::$ACCT:role/solace-staging-role"
@@ -371,6 +277,7 @@ check ec2:RunInstances "arn:aws:ec2:us-east-1:$ACCT:security-group/sg-other"
 check ec2:TerminateInstances "arn:aws:ec2:us-east-1:$ACCT:instance/i-other"
 check ssm:GetParameters "arn:aws:ssm:us-east-1:$ACCT:parameter/check"
 check ec2:DeleteVolume "arn:aws:ec2:us-east-1:$ACCT:volume/vol-other"
+check iam:SimulatePrincipalPolicy "arn:aws:iam::$ACCT:user/another"
 check "kms:ScheduleKeyDeletion kms:DisableKey kms:PutKeyPolicy" "arn:aws:kms:us-east-1:$ACCT:key/check"
 # expected: explicitDeny
 check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace-staging-backupbucket-check/wal/check"
@@ -379,16 +286,53 @@ check "s3:DeleteObjectVersion s3:BypassGovernanceRetention" "arn:aws:s3:::solace
 ### 0.3 Owner actions before real-user traffic
 
 - [x] The AWS BAA in AWS Artifact: the owner confirmed on 2026-11-02 that it is in place (X-02).
-- [ ] Enable access to the Anthropic models in Amazon Bedrock, us-east-1.
+- [ ] Get access to the Anthropic model in Amazon Bedrock, us-east-1. AWS opens a model by itself at the first call, when that call comes
+      from somebody with the rights `aws-marketplace:Subscribe`, `aws-marketplace:Unsubscribe` and `aws-marketplace:ViewSubscriptions` and
+      the account has a valid way to pay. The host has none of these rights, so **make the first call with the admin profile** (0.4). For Anthropic models
+      older than Claude Opus 4.7 the account must first send the use-case form, once: Bedrock console, "Model catalog", the
+      model ([AWS: model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html)).
 - [ ] Choose the model with the check in 0.4 (X-08). While `BedrockInvokeResourceArns` is empty the host
       may invoke no model.
-- [ ] Verify the SES domain identity: publish the DKIM records that `aws sesv2 create-email-identity`
-      returns, then request SES production access (X-03).
-- [ ] Create SES SMTP credentials for an IAM user that may only send mail. Never store its secret
-      access key: derive the SMTP password from it once, then put the SMTP username and password into
-      the environment's SOPS file. The instance role has no SES permission.
+- [ ] Set up the crisis mail (X-03) with the stack `solace-mail`: the SES domain identity with its three DKIM records, and the IAM user
+      `solace-staging-mail-sender`, which may only send, and only from one address. The grant of 0.1 allows neither the
+      user nor CNAME records, so it runs with the admin profile:
+
+      ```powershell
+      .venv\Scripts\python.exe -m deploy.aws stack mail --plan
+      ```
+
+      By hand, with an empty `HostedZoneId` when the DNS is not in Route 53. Then make the three CNAME records of its outputs yourself:
+
+      ```bash
+      aws cloudformation create-stack --stack-name solace-mail --template-body file://solace-mail.yaml \
+        --capabilities CAPABILITY_NAMED_IAM --tags Key=Project,Value=solace-staging \
+        --parameters ParameterKey=DomainName,ParameterValue=<DOMAIN> \
+            ParameterKey=HostedZoneId,ParameterValue=<HOSTED_ZONE_ID> \
+            ParameterKey=SenderAddress,ParameterValue=<EMAIL_FROM_EMAIL> \
+        --profile "$ADMIN" --region us-east-1
+      ```
+- [ ] Request SES production access (SES console, "Account dashboard"). Until AWS grants it, mail goes only to mailboxes that you
+      verified in SES, so a crisis page to anybody else is lost.
+- [ ] Make the SMTP login of that user, after the SOPS file exists. The tool keeps the access key in memory and puts only the SMTP user name and
+      password into the encrypted file:
+
+      ```powershell
+      .venv\Scripts\python.exe -m deploy.aws smtp-credentials --apply
+      ```
+
+      Never store the secret access key itself. The instance role has no SES permission.
 
 ### 0.4 The model check
+
+`models` lists what the account offers, with `--profile-id <id>` also the ARNs of an inference profile. `models --try <id> --apply` makes the four synthetic
+calls below with the admin profile, with the `bedrock_effort` of the settings file, and the first one also opens the model for the account. It says
+`FAILED` when an answer does not end with `end_turn` or comes too late:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws models
+```
+
+By hand:
 
 ```bash
 aws bedrock list-foundation-models --by-provider anthropic --region us-east-1 --profile "$PROFILE" \
@@ -403,10 +347,46 @@ The result sets two values, never a guess: `BEDROCK_MODEL_ID` (the model id or t
 id) and the stack parameter `BedrockInvokeResourceArns` (the foundation-model ARN, or the
 inference-profile ARN plus every ARN of the last command). Wildcards are refused.
 
+**The model must take the requests of the product.** A model that is in the list can still refuse every request: the services
+would start, `/ready` would be green, and no user would ever get an answer of the model. So before the id goes into the
+settings, make the four calls below with it, in the shape of our client. The texts are synthetic; never use the words of a person.
+
+```bash
+MODEL=<BEDROCK_MODEL_ID>
+ask() {  # the room for the answer, then more arguments
+  local room=$1; shift
+  aws bedrock-runtime converse --region us-east-1 --profile "$ADMIN" --model-id "$MODEL" \
+    --system '[{"text":"You are a test. Answer with one short JSON object."}]' \
+    --messages '[{"role":"user","content":[{"text":"Synthetic test: say that it works."}]}]' \
+    --inference-config "{\"maxTokens\":$room}" "$@" --query "[stopReason,output.message.content[].text]" --output json
+}
+ask 2100     # the intent classifier
+ask 2300     # the safety assessor
+ask 2500     # the chat
+ask 3024     # therapy
+```
+
+- [ ] Every call answers with `end_turn` and a text. `BEDROCK_REASONING_TOKENS` (2000) is in these numbers: a model that
+      thinks spends `maxTokens` on its reasoning too. `max_tokens` means that it needs more room, or less effort.
+- [ ] Each call is well inside the time limits of the product: 1.5 s for the safety assessor, 4 s for the intent classifier,
+      10 s for the chat. A model that thinks is often slower. Then try `BEDROCK_EFFORT=low`, by adding
+      `--additional-model-request-fields '{"output_config":{"effort":"low"}}'` to the calls. A model without effort levels
+      refuses it; leave the variable empty for that one. With the tool it is `bedrock_effort` in the settings file.
+- [ ] No sampling setting is sent. Set `BEDROCK_SEND_TEMPERATURE=true` only for a model that takes a temperature: the
+      Anthropic models from Claude Opus 4.7 on refuse one that is not the default. The proof is one call with
+      `--inference-config '{"maxTokens":2100,"temperature":0.2}'`: a `ValidationException` means that it must stay `false`.
+
 ### 0.5 The release-gate path (WS-05.19, D-25)
 
 - The preflight only reads: `DescribeStacks`, `DescribeInstanceInformation`, and the
-  `iam:SimulatePrincipalPolicy` call that the user's existing IAM read-only access allows.
+  `iam:SimulatePrincipalPolicy` call that the host policy allows for this user's own ARN only.
+- It needs the host of section 2 and no secret: no SOPS file and no age key. The stack itself must not run on the host at that time, because the gate
+  starts a whole strict stack of its own: it stops when the stack runs, when less than 12 GB of memory is free, or when another gate runs. **Never
+  start it beside a stack with users.** On a host that has run the stack, first silence the watcher (section 3.1),
+  [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order) and then `docker compose stop`.
+- It removes its stack, its images and its files at the end. When it was cut off (this computer slept, the host started again, somebody cancelled the command):
+  [When a gate was cut off](../../docs/runbooks/deploy.md#when-a-gate-was-cut-off).
+- With another name than `medcodex-local` for the deployer's profile, add `-AwsProfile <name>`; `preflight --for gate` shows the whole command.
 - The gate runs from a commit: the archive of that commit goes to `artifacts/<commit id>.zip` in the bucket of the
   `ArtifactBucketName` output. The host may read `artifacts/` but never write to it.
 - The gate runs through `aws ssm send-command` with the `AWS-RunShellScript` document. Results come
@@ -419,9 +399,17 @@ inference-profile ARN plus every ARN of the last command). Wildcards are refused
 
 ## 1. Pick a public subnet in the default VPC
 
+Use your admin profile: the settings file needs the subnet in step 2, and the deployer may read nothing here before the grant of step 3. In PowerShell, as one line:
+
+```powershell
+aws ec2 describe-subnets --profile <ADMIN_PROFILE> --region us-east-1 --filters "Name=vpc-id,Values=vpc-07664ce966d106387" "Name=map-public-ip-on-launch,Values=true" --query "Subnets[].{Subnet:SubnetId,AZ:AvailabilityZone}" --output table
+```
+
+Or in Git Bash:
+
 ```bash
 VPC=vpc-07664ce966d106387
-aws ec2 describe-subnets --profile "$PROFILE" --region us-east-1 \
+aws ec2 describe-subnets --profile "$ADMIN" --region us-east-1 \
   --filters "Name=vpc-id,Values=$VPC" "Name=map-public-ip-on-launch,Values=true" \
   --query "Subnets[].{Subnet:SubnetId,AZ:AvailabilityZone}" --output table
 ```
@@ -429,15 +417,25 @@ Pick any `SubnetId` from the list.
 
 ## 2. Create the stack
 
-The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it.
+The `solace-staging-boundary` policy of section 0.1 must exist first: the template's role names it. With the tool:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws stack host --plan
+.venv\Scripts\python.exe -m deploy.aws stack host --execute <change set>
+.venv\Scripts\python.exe -m deploy.aws status
+```
+
+By hand, with these parameters:
 
 | Parameter | What to give |
 |---|---|
 | `OnCallEmail` | The mailbox that gets the host alarms. It has no default. |
 | `DomainName` | The `DOMAIN` of the settings file (section 6.1). Leave it out when the DNS is not in Route 53. |
 | `HostedZoneId` | The Route 53 public zone of that domain, the one of step 5 in section 0.1. Both or neither: with one of them alone no record is made. |
+| `EnvironmentName` | `staging`, or `production` for the pilot. It is final for this host (section 2.1). |
+| `InstanceType` | `m5.xlarge` or larger. `m5.large` is too small for the strict stack. |
 | `AllowedHttpCidr` | Leave it out. The default is everyone, because the certificate check comes from anywhere on port 80. |
-| `DataVolumeSizeGb` | The size of the data volume, 100 by default. It can grow later, never shrink. |
+| `DataVolumeSizeGb` | The size of the data volume, 100 by default, and no less: the caps of all stores and the room of Postgres need it. It can grow later, never shrink. |
 
 ```bash
 aws cloudformation create-stack \
@@ -483,7 +481,7 @@ Then:
   The memory and disk alarms count missing data as an alarm, so they fire while the host is being built, and whenever it is
   stopped or its CloudWatch agent is dead. **A mail goes out only when an alarm changes its state**, so one that never leaves
   `ALARM` stays silent for ever: do the alarm check of section 4.
-- **DNS.** Without `HostedZoneId`, create four A records yourself, for the domain and for its names `api`, `auth` and `grafana`,
+- **DNS.** Without `HostedZoneId`, create five A records yourself, for the domain and for its names `api`, `auth`, `grafana` and `jaeger`,
   to the address of the output `PublicIp`. It stays the same when the host stops, starts or is replaced. Caddy gets its
   certificates only after the records work.
 - **When the stack fails** at `ElasticIpAssociation` and the message names a `network-interface`: AWS then also asks for the right on the
@@ -495,14 +493,31 @@ Then:
 
 ### 2.1 Change the stack later
 
+With the tool, `stack host` always keeps the image of the running host, and stops when the plan would remove or replace the host, its data volume or the
+backups. `replace-host` is the way to a new host on purpose:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws stack host --plan
+.venv\Scripts\python.exe -m deploy.aws replace-host --plan
+```
+
+**Never change `EnvironmentName` of an existing stack.** The host keeps the old value: UserData writes the name of the settings file into the nightly
+audit check once, when the host is made, so the check would go on with the staging file. A pilot with real users gets a new stack after the
+teardown of the old one (section 8).
+
+By hand:
+
 **Never update it without `PinnedAmiId`.** CloudFormation looks up the newest Amazon image at every update, also with
 `UsePreviousValue=true`. A newer image replaces the host: the new one starts empty, and the update fails because the old
-one still holds the data volume. So give the image of the running host, and look at the plan before it runs. `INSTANCE`
-comes from section 4.
+one still holds the data volume. So give the image of the running host, and look at the plan before it runs. When the line `echo` shows no image, stop.
 
 ```bash
+INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
+  --profile "$PROFILE" --region us-east-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
 AMI=$(aws ec2 describe-instances --instance-ids "$INSTANCE" --profile "$PROFILE" --region us-east-1 \
   --query "Reservations[0].Instances[0].ImageId" --output text)
+echo "the image of the running host: $AMI"
 KEEP=$(aws cloudformation describe-stacks --stack-name solace-staging --profile "$PROFILE" --region us-east-1 \
   --query "Stacks[0].Parameters[?ParameterKey!='PinnedAmiId'].ParameterKey" --output text \
   | tr '\t' '\n' | sed 's/.*/ParameterKey=&,UsePreviousValue=true/')
@@ -526,26 +541,85 @@ aws cloudformation execute-change-set --stack-name solace-staging --change-set-n
 ```
 - A larger `DataVolumeSizeGb` also needs `sudo xfs_growfs /var/lib/docker` on the host. AWS allows one change of a volume in some hours.
 - UserData runs once, when the host is made. A change of it in the template does not reach a running host, but the update stops
-  and starts the host, so its secrets are gone (section 6.5).
+  and starts the host, so its secrets are gone (section 6.5). Before it, silence the watcher and stop the services in order, as for a release.
 - **A new host on purpose** (a new image, another size of the root disk): with `COMPOSE_ENV_FILES` and `COMPOSE_FILE` set as in section
-  6.5, make sure that `docker compose run --rm backup status` exits 0 and says `s3`, and stop the stack and the host as in section 8. Then detach the data volume, because CloudFormation attaches it to the new host before it
-  lets the old one go: `aws ec2 detach-volume --volume-id "$VOLUME" --profile "$PROFILE" --region us-east-1`. Keep the `SubnetId`: in
+  6.5, make sure that `docker compose run --rm --quiet-build backup status` exits 0 and says `s3`, silence the watcher (section 3.1),
+  [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order) and read what they said, because the logs do not come along, and then
+  stop the stack and the host as in section 8. Then detach the data volume, because CloudFormation attaches it to the new host before it
+  lets the old one go: `aws ec2 detach-volume --volume-id "$VOLUME" --profile "$PROFILE" --region us-east-1`, with the volume id that the block of section 8
+has shown. Keep the `SubnetId`: in
   another zone the volume would be replaced by an empty one. The plan then shows `Instance` with `True` and `DataVolume` with
-  `Conditional`. The new host gets the same address and mounts the volume as it is. Repeat the alarm check of section 4, because the
-  alarms now watch another instance. Nobody has tried this on AWS yet, so practise it before real users come.
+  `Conditional`. The new host gets the same address and mounts the volume as it is, but the code, the settings
+  and the secrets were on the old root disk and in memory. So do sections 5 and 6 again (steps 10 and 11 of the order), and when all three alarms of the watcher
+  say `OK`, switch the watcher on again (section 3.1). Repeat the alarm check of section 4, because the alarms now watch another instance.
+  Nobody has tried this on AWS yet, so practise it before real users come.
 
-## 3. (Optional) cost-guardrail budget
+## 3. The watcher outside the host, and the budget
 
-```bash
-cat >/tmp/solace-staging-budget.json <<'JSON'
-{ "BudgetName": "solace-staging-monthly", "BudgetLimit": {"Amount":"50","Unit":"USD"},
-  "TimeUnit": "MONTHLY", "BudgetType": "COST" }
-JSON
-aws budgets create-budget --account-id 253025918446 \
-  --budget file:///tmp/solace-staging-budget.json --profile "$PROFILE"
+The stack `solace-staging-watch` does two things:
+
+- **Three alarms** on the heartbeat that the host sends every five minutes: `AlertPathOk` (Prometheus and Alertmanager work), `MailRelayOk` (both mail
+  relays accept the login) and `EdgeOk` (the API and the login answer under their public names). A bad heartbeat raises the alarm after about 15 minutes. When the
+  heartbeat stays away, CloudWatch first looks further back for data, so that can take
+  about 25 minutes ([AWS: missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html)). The
+  mails go through SNS, not through the relays that are watched.
+- **The budget**: a mail at 80 and at 100 percent of `MonthlyBudgetUsd`, 200 by default, for the whole account. The host around the clock costs about
+  157 USD a month (list prices of December 2026: `m5.xlarge` 140, 160 GB of disk 13, the address 4), without snapshots, traffic and model calls.
+  It only warns and stops nothing.
+
+It runs with the admin profile, because a budget in CloudFormation needs rights that the grant leaves out:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws stack watch --plan
+.venv\Scripts\python.exe -m deploy.aws stack watch --execute <change set>
 ```
 
+By hand:
+
+```bash
+aws cloudformation create-stack --stack-name solace-staging-watch --template-body file://solace-staging-watch.yaml \
+  --parameters ParameterKey=OnCallEmail,ParameterValue=<ON_CALL_EMAIL> --tags Key=Project,Value=solace-staging \
+  --profile "$ADMIN" --region us-east-1
+```
+
+- It has an SNS topic of its own, so **a second mail wants to be confirmed**. Until then none of the three alarms reaches anybody.
+- Make it right after the host. No heartbeat comes before the first start of the stack, so each alarm goes to `ALARM` and mails at most once. That is
+  expected, and `status` says so. After the first start all three must say `OK`; only from then on does the watcher watch.
+- It stays when the host is replaced or its stack is made again: the alarms go by the name of the stack, not by the host.
+- For another mailbox, delete this stack and create it again. AWS cannot change the mails of a budget. The tool stops there and shows the command.
+
+### 3.1 Silence the watcher for a planned stop
+
+An alarm mails once, when it changes its state, and never again while it stays there. So a stopped host does not mail for ever: three mails, and three more at the next
+stop. To keep even those away from the person on call, switch the mails off **before** a planned stop. In PowerShell, with your admin profile, each line
+as one line:
+
+```powershell
+aws cloudwatch disable-alarm-actions --alarm-names solace-staging-watch-alert-path solace-staging-watch-mail-relay solace-staging-watch-edge --profile <ADMIN_PROFILE> --region us-east-1
+```
+
+`status` of the tool names alarms whose mails are off, with the command that switches them on. **From now on nobody is told when the alert path breaks.** So after the start, look until all three say `OK`, which can take about 15 minutes, and switch the mails on again:
+
+```powershell
+aws cloudwatch describe-alarms --alarm-name-prefix solace-staging-watch- --query "MetricAlarms[].[AlarmName,StateValue,ActionsEnabled]" --output table --profile <ADMIN_PROFILE> --region us-east-1
+aws cloudwatch enable-alarm-actions --alarm-names solace-staging-watch-alert-path solace-staging-watch-mail-relay solace-staging-watch-edge --profile <ADMIN_PROFILE> --region us-east-1
+```
+
+Only when all three say `OK`: an alarm that is still in `ALARM` when its mails come back has nothing to change to, and stays silent. Then run the `describe-alarms` line again.
+It must show `OK` and `True` three times. For a host that stays down for good, such as after the teardown, leave the mails off or delete the stack.
+
 ## 4. Open a shell on the host (SSM, no SSH)
+
+The AWS CLI needs the Session Manager plugin for this
+([installer for Windows](https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-windows.html)); `session-manager-plugin --version` shows
+that it is there. AWS supports it in PowerShell and in the Command shell only, so do not open a session from Git Bash. The tool finds the
+host by itself, and stops when the sessions are logged (section 6.2):
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws session
+```
+
+By hand (on Windows run the last line in PowerShell, with the values put in):
 
 ```bash
 INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
@@ -569,20 +643,27 @@ replacement of the host:
 aws cloudwatch describe-alarms --alarm-name-prefix solace-staging- --profile "$PROFILE" --region us-east-1 \
   --query "MetricAlarms[].[AlarmName,StateValue]" --output text
 ```
-Every alarm must say `OK`. If `MemoryAlarm`, `RootDiskAlarm` or `DataDiskAlarm` still says `ALARM` after 15 minutes, its measurements do not
+Every alarm must say `OK`; those of the watcher, `solace-staging-watch-*`, only after the first start of the stack (section 3). If `MemoryAlarm`, `RootDiskAlarm`, `DataDiskAlarm` (80 percent), `DataDiskHighAlarm` (90) or `DataDiskFullAlarm` (95) still says `ALARM` after 15 minutes, its measurements do not
 arrive or the limit is really passed. Nobody gets another mail about it, so a full disk would go unnoticed. On the host, read
 `/opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log`, and compare with `df -h / /var/lib/docker` and `free -m`. Do not go
 on before all are `OK`.
 
 ## 5. Ship the code
 
-The host gets the exact tree of a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
-or git data.
+The host gets the exact tree of a commit or a checkpoint as an archive, through the artifact bucket. It never gets a clone, a token
+or git data. With the tool, which makes the checks of this section, unpacks on the host and also brings the settings file of section 6.1:
 
-On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
+```powershell
+.venv\Scripts\python.exe -m deploy.aws preflight --for ship
+.venv\Scripts\python.exe -m deploy.aws ship --rev <commit>
+.venv\Scripts\python.exe -m deploy.aws ship --rev <commit> --apply
+```
+
+By hand, on the workstation, in the repository root. `TREE` is the id of the commit or of the checkpoint's tree. The tree must hold the encrypted file
 `deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
 the deploy key of `deploy/secrets/.sops.yaml`, to every custodian of `deploy/secrets/escrow-recipients.txt` and to nobody else; **while the owner has not filled that list, it fails and nothing can be
-shipped** ("Escrow" in the same runbook).
+shipped** ("Escrow" in the same runbook). For a production host write `production` in place of `staging` in the line `FILE=` and after `--env`, and
+nowhere else: the stack is called `solace-staging` there too.
 
 ```bash
 TREE=<TREE_ID>
@@ -620,6 +701,18 @@ Keep the directory name `/opt/solace` for every release: compose names the proje
 another name would start an empty database. `/opt/solace.old` is the release before.
 
 ## 6. Bring up the stack
+
+On the host, as root, one script does sections 6.2 to 6.6. `unlock` asks for the age key, renders the secrets and destroys the key. `first-start` starts the
+stack and stops when old crisis events wait. `check` shows whether everything works. **Do section 6.2's look at the session log first**; `session` has done it for you.
+
+```bash
+bash /opt/solace/deploy/host/solace-host.sh unlock
+bash /opt/solace/deploy/host/solace-host.sh first-start
+bash /opt/solace/deploy/host/solace-host.sh check
+```
+
+The sections below say what it does, and are the way by hand. The script finds the name of the environment itself. In the blocks below, **on a production host
+write `production` in place of `staging`**, in every line.
 
 ### 6.1 Settings
 
@@ -725,9 +818,11 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
   ```
   Every service sends its own at its first start: `orchestrator-service`, `safety-service`, `therapy-service` and
   `diagnosis-service`. When rows are listed, stop. The owner and the clinical lead decide what happens to them, and somebody
-  checks whether the people behind them were helped. On an empty database there is no such table.
-- **Who watches the watcher.** Nothing outside the stack notices when Prometheus, Alertmanager or the mail relay stops.
-  Before real users come, the owner sets up an external check that raises an alarm when a regular signal stays away.
+  checks whether the people behind them were helped. When they may be sent, `solace-host.sh first-start --events-decided` goes on. On an empty
+  database there is no such table.
+- **Who watches the watcher.** Nothing on this host can tell you that Prometheus, Alertmanager or the mail relay stopped. The stack
+  `solace-staging-watch` does it from outside the stack (section 3), when its mail is confirmed, the heartbeat of the host runs
+  (`first-start` installs it) and its three alarms say `OK`. Before real users come, do [the proof of the watcher](../../docs/runbooks/deploy.md#prove-that-the-watcher-works).
 
 ### 6.5 Start
 
@@ -735,25 +830,39 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
 cd /opt/solace
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
 docker compose build
 ```
 
+After a reboot, or when only a secret or a setting has changed, the images are on the host already: leave the build out. The start then asks no
+registry, and one that does not answer cannot keep the crisis path down.
+
+`<PRESENT_TAG>` is the `SOLACE_IMAGE_TAG`, in both blocks: at the first start or for a new release the tag that you give it ([Upgrade](../../docs/runbooks/deploy.md#upgrade)),
+and otherwise the one of the release that ran. `docker compose images` shows it, also after a reboot. **Never leave the line out:** compose
+then takes the tag `dev`, and an old release that was once built under that name starts, becomes healthy, and nothing says so. `No such image`
+means that nothing was built with this tag: check it, or build.
+
 **Does the stack run already** (a new release, a changed secret or setting)? Then first
+[silence the watcher](#31-silence-the-watcher-for-a-planned-stop) (section 3.1) and
 [stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order), after the build: the next command stops the
 database before the services, and a crisis of that moment would be lost without a trace. On the first start and after a reboot nothing
-runs, so go on:
+runs, so go on. A release gate must not run on the host either: `first-start` looks for one, and by hand you look yourself
+([When a gate was cut off](../../docs/runbooks/deploy.md#when-a-gate-was-cut-off), the first block), and remove what an earlier one left.
 
 ```bash
 cd /opt/solace
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
-docker compose up -d --force-recreate
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
+docker compose up -d --force-recreate --no-build
 docker compose ps -a
 ```
-Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
-After a minute `docker compose run --rm backup status` must exit 0 and say `backup_target=s3`. The copy to a real bucket has not been
+The column `IMAGE` must show your tag for every `solace/` image. Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
+**Did you silence the watcher?** Then, when its three alarms say `OK`, switch the watcher on again (section 3.1). Until then nobody hears of a dead alert path.
+
+After a minute `docker compose run --rm --quiet-build backup status` must exit 0 and say `backup_target=s3`. The copy to a real bucket has not been
 proved yet: after the first start do one restore from the bucket ([backup runbook](../../docs/runbooks/backup-restore.md), "Restore on a new host",
-into a new directory and as a drill), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
+into a new directory and as a drill: `solace-host.sh drill` does it), and write the target into the drill report. Always use `--force-recreate` after a render, and stop the services in order before it. A plain `up -d` does not see that a file changed and keeps the old secrets.
 
 **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
 their files, which is on purpose. Repeat 6.2, 6.3 and 6.5. The host alarms for a failed status check mean the same: AWS
@@ -790,8 +899,11 @@ the LangGraph `AsyncPostgresSaver.setup()`, outbox two-replica double-publish, P
 
 ## 8. Teardown (when verification is done)
 
-First stop everything, on the host. The backup agent ships its last files, and a volume that is still mounted cannot be detached.
-Without the two exports compose does not know the backup agent and leaves it running, without an error:
+First silence the watcher (section 3.1): the heartbeat ends with the stack. When people use the stack,
+[stop the services in order](../../docs/runbooks/deploy.md#stop-the-services-in-order) and read what they said. Then stop everything, on the host. The backup agent ships its last
+files, and a volume that is still mounted cannot be detached.
+Without the two exports compose does not know the backup agent and leaves it running, without an error. On a production host write `production.env` in place of
+`staging.env`:
 ```bash
 cd /opt/solace
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
@@ -802,17 +914,31 @@ docker compose logs --tail 10 pg-backup
 `pg-backup` must be listed as `Exited (0)`, and its last lines must end with `the spool is empty` and hold no `error:`. Otherwise the last
 changes are not in the bucket: find the cause, start `postgres` and `pg-backup` again (`docker compose up -d postgres pg-backup`) and repeat the stop.
 
-Then, on the workstation, stop the instance and note the data volume, then delete the stack. The memory and disk alarms mail once.
+Then, on the workstation, stop the instance and note the id of the data volume, which begins with `vol-`. The memory and disk alarms mail once.
 ```bash
-aws ec2 stop-instances --instance-ids "$INSTANCE" --profile "$PROFILE" --region us-east-1
-aws ec2 wait instance-stopped --instance-ids "$INSTANCE" --profile "$PROFILE" --region us-east-1
+INSTANCE=$(aws cloudformation describe-stacks --stack-name solace-staging \
+  --profile "$PROFILE" --region us-east-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text) &&
+aws ec2 stop-instances --instance-ids "$INSTANCE" --profile "$PROFILE" --region us-east-1 &&
+aws ec2 wait instance-stopped --instance-ids "$INSTANCE" --profile "$PROFILE" --region us-east-1 &&
 aws cloudformation describe-stack-resource --stack-name solace-staging --logical-resource-id DataVolume \
-  --profile "$PROFILE" --region us-east-1 --query StackResourceDetail.PhysicalResourceId --output text
-aws cloudformation delete-stack --stack-name solace-staging --profile "$PROFILE" --region us-east-1
-aws cloudformation wait stack-delete-complete --stack-name solace-staging --profile "$PROFILE" --region us-east-1
-# optional:
-aws budgets delete-budget --account-id 253025918446 --budget-name solace-staging-monthly --profile "$PROFILE"
+  --profile "$PROFILE" --region us-east-1 --query StackResourceDetail.PhysicalResourceId --output text &&
+echo "the host is stopped"
 ```
+**Go on only when the last line says `the host is stopped`.** Otherwise the message above names the reason; repeat the block when it is gone. Then delete the
+stack. This cannot be taken back:
+```bash
+aws cloudformation delete-stack --stack-name solace-staging --profile "$PROFILE" --region us-east-1 &&
+aws cloudformation wait stack-delete-complete --stack-name solace-staging --profile "$PROFILE" --region us-east-1 &&
+echo "the stack is gone"
+```
+When it ends without `the stack is gone`, open the stack in the AWS console under CloudFormation, "Events". While it says `DELETE_IN_PROGRESS`, wait. `DELETE_FAILED`
+names what could not be deleted and why: remove that cause, then type the block again. Never use a forced deletion there: it leaves things behind that nobody sees any more.
+
+The stacks `solace-staging-watch` (budget and silent alarms) and `solace-mail` stay for the next host. When that one runs and the
+three alarms say `OK`, switch its mails on again (section 3.1). When no host follows, delete them with the
+admin profile, first the access keys of `solace-staging-mail-sender`, because AWS keeps a user that has one.
+
 Deleting the stack terminates the instance with its root disk (and the local copy of the backups on it), and removes the
 `solace-staging-role` / instance profile / security group, the address, the DNS records and the alarms. These stay:
 
@@ -920,7 +1046,7 @@ BUCKET=solace-staging-unexpected
 aws s3api delete-bucket-policy --bucket "$BUCKET" --profile "$ADMIN"
 ```
 
-Then look at the snapshots, the keys, the alarms, the mail addresses of the alarms and the DNS records:
+Then look at the snapshots, the keys, the alarms, the mail addresses of the alarms, the DNS records, the mail identity and the budget:
 ```bash
 aws ec2 describe-snapshots --owner-ids self --profile "$ADMIN" --region us-east-1 --output table \
   --query "Snapshots[].[SnapshotId,VolumeId,StartTime]"
@@ -930,16 +1056,26 @@ for key in $(aws kms list-keys --profile "$ADMIN" --region us-east-1 --query "Ke
   aws kms get-key-policy --key-id "$key" --policy-name default --profile "$ADMIN" --region us-east-1 --output text
 done
 aws cloudwatch describe-alarms --profile "$ADMIN" --region us-east-1 --output table \
-  --query "MetricAlarms[].[AlarmName,join(' ',AlarmActions)]"
+  --query "MetricAlarms[].[AlarmName,ActionsEnabled,join(' ',AlarmActions)]"
 aws sns list-subscriptions --profile "$ADMIN" --region us-east-1 --output table \
   --query "Subscriptions[].[TopicArn,Protocol,Endpoint]"
 ZONE_ID=the-zone-of-the-domain
 aws route53 list-resource-record-sets --hosted-zone-id "$ZONE_ID" --profile "$ADMIN" --output table \
   --query "ResourceRecordSets[?Type=='A'].[Name,ResourceRecords[0].Value]"
+DOMAIN=the-domain-of-the-mails
+aws sesv2 get-email-identity --email-identity "$DOMAIN" --profile "$ADMIN" --region us-east-1 --output text \
+  --query "[VerifiedForSendingStatus,DkimAttributes.Status]"
+aws budgets describe-budgets --account-id 253025918446 --profile "$ADMIN" --region us-east-1 --output table \
+  --query "Budgets[].[BudgetName,BudgetLimit.Amount]"
 ```
 Expected: only snapshots that you know (each holds a database; delete it as above); for each key with the manager `CUSTOMER`, a policy
-that names only this account's `root`; no alarm that reboots an instance of other work; no mail address that you do not know; and A records
+that names only this account's `root`; no alarm that reboots an instance of other work, and the three `solace-staging-watch-*` alarms with their topic and `True`, unless you
+silenced them yourself; no mail address that you do not know, and your own for the watcher; and A records
 that point only at your hosts. A record that points elsewhere sends the users to somebody else, so correct it first.
+
+For the mail identity, `True` and `SUCCESS`. With an error or anything else no crisis mail leaves: delete the stack `solace-mail` (first the access keys of its user) and make
+it again, with its DNS records and a new SMTP login (section 0.3). The budget `solace-staging-watch-monthly` must be there with your amount. This list does not show
+who gets its mails, so after a leak delete the stack `solace-staging-watch` and create it again (section 3).
 
 Also left can be stacks, security groups, instance profiles, budgets, SES identities, empty volumes, Elastic IP addresses (each
 costs money until it is released), alarm topics and the service-linked role of the alarms. They give nobody

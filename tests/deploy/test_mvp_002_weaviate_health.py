@@ -39,3 +39,9 @@ def test_weaviate_stays_opt_in_in_strict(render):
 def test_weaviate_healthcheck_waits_for_a_slow_start(render):
     hc = render("dev", profiles=["vector"]).services["weaviate"]["healthcheck"]
     assert (hc["start_period"], hc["retries"]) == ("1m0s", 10)
+
+@pytest.mark.parametrize("profile", ["dev", "strict"])
+def test_ws04_f6_weaviate_sends_no_telemetry(render, profile):
+    # by default it reports to its maker; no third party hears of a host with health data
+    environment = render(profile, profiles=["vector"]).services["weaviate"]["environment"]
+    assert environment.get("DISABLE_TELEMETRY") == "true"

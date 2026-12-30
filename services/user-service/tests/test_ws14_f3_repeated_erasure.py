@@ -339,6 +339,48 @@ async def test_ws14_f3_without_the_fanout_there_is_nothing_to_repeat(world, miss
     assert await svc.repeat_due_erasures(DELAYS) == 0
 
 
+# --- An erasure that nobody confirms (WS-04.F6, D-24) ---
+
+
+def _open(logs) -> list[str]:
+    assert all(set(e) == {"event", "log_level", "request_id"} and e["log_level"] == "error"
+               for e in logs if e["event"] == "erasure_not_confirmed")
+    return [e["request_id"] for e in logs if e["event"] == "erasure_not_confirmed"]
+
+
+@pytest.mark.asyncio
+async def test_ws04_f6_a_request_that_a_service_has_not_confirmed_after_24_hours_is_an_error_of_every_pass(world, logs) -> None:
+    user_id, request_id = await world.deleted_user()
+    done_user, done = await world.deleted_user()
+    for service in EXPECTED_ERASURE_SERVICES:
+        await world.svc.handle_erasure_completed(_completed(done_user, done, service))
+    for service in EXPECTED_ERASURE_SERVICES[1:]:
+        await world.svc.handle_erasure_completed(_completed(user_id, request_id, service))
+    for hours in (1, 23, 23.99):
+        await world.repeat_at(hours=hours)
+    assert _open(logs) == []
+    await world.repeat_at(hours=24.01)
+    await world.repeat_at(hours=24 * 30)      # no repeat is left, and it is still open
+    assert _open(logs) == [str(request_id)] * 2
+    assert str(user_id) not in repr([e for e in logs if e["event"] == "erasure_not_confirmed"])
+    await world.svc.handle_erasure_completed(_completed(user_id, request_id, EXPECTED_ERASURE_SERVICES[0]))
+    await world.repeat_at(hours=24 * 31)
+    assert len(_open(logs)) == 2
+
+
+@pytest.mark.asyncio
+async def test_ws04_f6_a_look_for_open_requests_that_fails_ends_the_pass_after_the_repeats(world) -> None:
+    await world.deleted_user()
+
+    async def _open_requests(_age):
+        raise RepositoryError("The erasure request could not be stored or read")
+
+    world.requests.unconfirmed = _open_requests
+    with pytest.raises(RepositoryError):
+        await world.repeat_at(hours=1)
+    assert len(world.plane.published) == 2
+
+
 # --- The background task ---
 
 

@@ -14,6 +14,7 @@
 
 .EXAMPLE
   .\scripts\test\release_gate.ps1 -Rev <commit id> -Environment production
+  .\scripts\test\release_gate.ps1 -Rev <commit id> -Environment production -TimeoutHours 48
   .\scripts\test\release_gate.ps1 -Rev <commit id> -Rehearsal
 #>
 [CmdletBinding()]
@@ -28,6 +29,10 @@ param(
     [switch]$Rehearsal,
 
     [string]$AwsProfile = "medcodex-local",
+
+    # AWS ends the command after so many hours, and the gate has failed. This workstation must stay awake until the end.
+    [ValidateRange(1, 48)]
+    [int]$TimeoutHours = 24,
 
     # The interpreter with the dependencies of requirements-dev.lock (default: the repository's .venv).
     [string]$Python = "",
@@ -58,7 +63,7 @@ try {
     }
     & $Python scripts\test\release_gate.py preflight --profile $AwsProfile
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $Python scripts\test\release_gate.py remote --rev $Rev --environment $Environment --profile $AwsProfile --out $Out
+    & $Python scripts\test\release_gate.py remote --rev $Rev --environment $Environment --profile $AwsProfile --out $Out --timeout-hours $TimeoutHours
     exit $LASTEXITCODE
 } finally {
     Pop-Location

@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  Solace-AI crisis mail (D-12). The domain that Amazon SES sends from, with DKIM, and the IAM user whose
+  only right is to send from one address. The owner deploys it with admin rights as the stack solace-mail
+  (DEPLOY.md section 0.3). It holds no access key: the key is made afterwards, and its secret goes
+  only into the encrypted secrets file.
+
+Parameters:
+  DomainName:
+    Type: String
+    AllowedPattern: "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
+    Description: The domain of the sender address. SES may then send from every address of it and of its subdomains.
+
+  HostedZoneId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^Z[A-Z0-9]{1,31}$"
+    Description: >
+      The Route 53 public hosted zone of DomainName. Empty when its DNS is elsewhere: then the owner
+      makes the three CNAME records of the outputs by hand.
+
+  SenderAddress:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}$"
+    Description: >
+      The one address that the mail user may send from, an address of DomainName. It must be the same
+      text as EMAIL_FROM_EMAIL of the settings file, with the same capital letters.
+
+Conditions:
+  HasZone: !Not [!Equals [!Ref HostedZoneId, ""]]
+
+Resources:
+  MailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref DomainName
+      DkimAttributes: { SigningEnabled: true }
+
+  # SES checks these three names itself. The domain counts as verified when it finds them.
+  DkimName1:
+    Type: AWS::Route53::RecordSet
+    Condition: HasZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !GetAtt MailIdentity.DkimDNSTokenName1
+      Type: CNAME
+      TTL: "300"
+      ResourceRecords: [!GetAtt MailIdentity.DkimDNSTokenValue1]
+
+  DkimName2:
+    Type: AWS::Route53::RecordSet
+    Condition: HasZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !GetAtt MailIdentity.DkimDNSTokenName2
+      Type: CNAME
+      TTL: "300"
+      ResourceRecords: [!GetAtt MailIdentity.DkimDNSTokenValue2]
+
+  DkimName3:
+    Type: AWS::Route53::RecordSet
+    Condition: HasZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !GetAtt MailIdentity.DkimDNSTokenName3
+      Type: CNAME
+      TTL: "300"
+      ResourceRecords: [!GetAtt MailIdentity.DkimDNSTokenValue3]
+
+  # The SMTP login of the crisis mails. Every identity of the account, because in the sandbox SES asks for
+  # the right on the identity of the recipient too; the condition keeps the sender to the one address.
+  MailSender:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: solace-staging-mail-sender
+      Policies:
+        - PolicyName: send-from-one-address
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ses:SendRawEmail
+                Resource: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
+                Condition:
+                  StringEquals: { "ses:FromAddress": !Ref SenderAddress }
+      Tags:
+        - { Key: Project, Value: solace-staging }
+
+Outputs:
+  DkimRecord1:
+    Description: First of three DNS records. Make it by hand only when HostedZoneId is empty.
+    Value: !Sub "${MailIdentity.DkimDNSTokenName1} CNAME ${MailIdentity.DkimDNSTokenValue1}"
+  DkimRecord2:
+    Description: Second DNS record.
+    Value: !Sub "${MailIdentity.DkimDNSTokenName2} CNAME ${MailIdentity.DkimDNSTokenValue2}"
+  DkimRecord3:
+    Description: Third DNS record.
+    Value: !Sub "${MailIdentity.DkimDNSTokenName3} CNAME ${MailIdentity.DkimDNSTokenValue3}"
+  MailSenderUser:
+    Description: The IAM user whose access key becomes the SMTP login.
+    Value: !Ref MailSender
+  SmtpHost:
+    Description: EMAIL_SMTP_HOST of the settings file.
+    Value: !Sub "email-smtp.${AWS::Region}.amazonaws.com"

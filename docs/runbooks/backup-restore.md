@@ -37,7 +37,7 @@ archived was on the target, and in the bucket when there is one. So a quiet data
 
 ## Commands
 
-As root, in the repository root (`/opt/solace` on the AWS host), once in each shell:
+As root, in the repository root (`/opt/solace` on the AWS host), once in each shell. On a production host write `production.env` in place of `staging.env`.
 
 ```bash
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
@@ -46,13 +46,29 @@ export SOLACE_IMAGE_TAG=<PRESENT_TAG>     # the tag of the release that runs; "d
 ```
 
 The commands of this runbook build their image from the present directory first. So they always run the scripts of the release in
-it, also in a shell without the tag.
+it, also in a shell without the tag. `--quiet-build` keeps the log of the build out of the output, which often goes into a file or is
+read by the next command: never leave it out. On a new host the first command can then say nothing for some minutes.
+
+**When a build fails because a registry does not answer**, the images of a release that has run on this host are still there. Write
+`--pull never` after `docker compose run`, and `--no-build` after `docker compose up -d`: they take the image that is there. The starts of the checklist below have it already. Do it only in a
+shell with the right `SOLACE_IMAGE_TAG`: without the tag they would take an old image named `dev`, or none.
+
+Docker takes the Alpine packages of that image from its cache until a release raises
+`PACKAGES_DATE` in `deploy/backup/Dockerfile`. For an urgent fix of Alpine in between, while the stack runs:
 
 ```bash
-docker compose run --rm backup status
-docker compose run --rm backup backup-now
-docker compose run --rm backup restore-latest
-docker compose run --rm pg-restore --target-time 2026-12-25T09:30:00Z --wipe
+docker compose build --no-cache pg-backup && docker compose up -d --no-deps pg-backup
+```
+
+A build alone does not change the running agent; the second command replaces its container. The new one starts with a base backup.
+
+The usual commands:
+
+```bash
+docker compose run --rm --quiet-build backup status
+docker compose run --rm --quiet-build backup backup-now
+docker compose run --rm --quiet-build backup restore-latest
+docker compose run --rm --quiet-build pg-restore --target-time 2026-12-25T09:30:00Z --wipe
 ```
 
 - `status` prints the two last successes, the newest backup and `backup_target=local` or `s3`. It fails when one is too old, when
@@ -92,23 +108,38 @@ Tell the on-call clinical lead first: while the stack is down, nobody is paged f
   episodes included, and what was taken away since then comes back: erased accounts, old passwords and second factors, consents
   that were withdrawn, the on-call list of that time.
 
-**So write down what changed since then, before you restore.** Stop Caddy first, so that nobody can add to it. The command only
-reads, and needs nothing but Postgres:
+**So write down what changed since then, before you restore.** [Stop the services in order](deploy.md#stop-the-services-in-order)
+first, and read what they said: nobody can add anything then, and the list has the crisis events that they stored at the end. When
+Postgres, Kafka, Loki or Alloy does not work and the restore is the repair, leave out step 1 of that section, do its steps 2 and 3 all
+the same, and then [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures). The command below only reads, and needs
+nothing but Postgres:
 
 ```bash
 cd /opt/solace
 docker compose stop caddy
-( umask 077; set -C; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json ) \
+( umask 077; set -C; docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> > /etc/solace/restore-list.json ) \
+  && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json \
   || [ -s /etc/solace/restore-list.json ] || rm -f /etc/solace/restore-list.json
-docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
 ```
 
 - `<TARGET_TIME>` is the time of the restore, as `2026-12-25T09:30:00Z`. The last line counts what was found. When it says
   `failed`, or names bad arguments, there is no list, and the block has removed the empty file: correct the cause and repeat it.
-- The third command reads the file back. It may name differences, but it must not say `the list cannot be read`. A file that is empty
-  or that cannot be read, for example after Ctrl-C, is no list: remove it and repeat the block.
-- An existing file is never replaced: it can hold what no database knows any more. When there is one of the same incident, go on
-  with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away.
+- **Go on only when the first command said `written: ...` and the last line ends with `was written at` and a time of just now.** The
+  second command, which reads the file back, runs only after the first one has worked. It may name differences, but it must not say `the list cannot be read`. A file that is empty
+  or that was cut off, for example after Ctrl-C, is no list: remove it and repeat the block.
+- **Look into a file that cannot be read before you remove it.** When some lines of a log come first and then a line with `{` alone, the
+  list is in it, whole. It may be the only one, so keep it. Take the lines off into a new file, and read that one back:
+
+  ```bash
+  ( umask 077; sed -n '/^{$/,$p' /etc/solace/restore-list.json > /etc/solace/restore-list-new.json )
+  [ -s /etc/solace/restore-list-new.json ] \
+    && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list-new.json
+  ```
+
+  Only when that ends with `was written at` and the time at which you wrote the list, put the new file in the place of the old one:
+  `mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json`. When it prints nothing, there was no list in the file.
+- `cannot overwrite existing file`: an existing file is never replaced, and is not read back either: it can hold what no database knows any more. When there is one of the same incident, go on
+  with [the second restore](#a-second-restore-in-the-same-incident). Move one of an older, closed incident away and repeat the block.
 - `this database was restored after that time`: nothing was written. When there is a list from before that restore, go on with
   [the second restore](#a-second-restore-in-the-same-incident). When there was none, repeat the block with
   `--since <TARGET_TIME> --first`.
@@ -143,10 +174,10 @@ have changes of its own since the first restore. It has to run, with point 1 of 
 ```bash
 cd /opt/solace
 docker compose stop caddy
-( umask 077; docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> --also - < /etc/solace/restore-list.json > /etc/solace/restore-list-new.json ) \
+( umask 077; docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --since <TARGET_TIME> --also - < /etc/solace/restore-list.json > /etc/solace/restore-list-new.json ) \
   && mv /etc/solace/restore-list.json "/etc/solace/restore-list-$(date -u +%Y%m%dT%H%M%SZ).json" \
-  && mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json
-docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
+  && mv /etc/solace/restore-list-new.json /etc/solace/restore-list.json \
+  && docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
 ```
 
 `<TARGET_TIME>` is the time of the second restore, earlier or later than the first. When the command fails, the first list stays
@@ -183,9 +214,14 @@ number from the manifest, as above the table.
 
 ### Restore on the same host
 
+**When any service still runs, first [stop the services in order](deploy.md#stop-the-services-in-order), and read what they said.** With a
+damaged database they may hold a crisis in memory that they could not store. Their last line names the person, and it goes with
+the containers, which the checklist after the restore replaces. When Postgres, Kafka, Loki or Alloy does not work, leave out step 1 of that section, do its steps 2 and 3
+all the same, and then [step 6 of CrisisEventPublishFailures](alerting.md#crisiseventpublishfailures).
+
 ```bash
 docker compose stop
-docker compose run --rm pg-restore --wipe
+docker compose run --rm --quiet-build pg-restore --wipe
 ```
 
 Add `--target-time` for a point in time.
@@ -204,7 +240,7 @@ an empty database, which the restore then refuses to overwrite.
 ```bash
 docker compose rm -sf postgres pg-backup
 docker volume rm solace_postgres_data
-docker compose run --rm pg-restore
+docker compose run --rm --quiet-build pg-restore
 ```
 
 A restore that ends with `Nothing was changed` has not touched the old database. All WAL is put together and checked before that
@@ -254,7 +290,8 @@ the audit trail would no longer verify. A signing key that differs is only repor
    render must hold the `BACKUP_ENCRYPTION_KEY` of the time of the backup, and every other key: the rows are encrypted with them.
    When the operator's age key is lost, a custodian renders with theirs ([Escrow](secrets.md#escrow)).
 2. Mount the backup volume and set `BACKUP_TARGET_DIR`, or copy the bucket: `aws s3 sync <BACKUP_S3_URI> <BACKUP_TARGET_DIR>`.
-3. `docker compose build pg-backup`, then `docker compose run --rm pg-restore`.
+3. `docker compose build`, then `docker compose run --rm --quiet-build pg-restore`. Build everything here: the checklist starts the services
+   without a build.
 
 ### Before the services start again
 
@@ -263,8 +300,10 @@ until then no person can reach the restored accounts. The commands are safe to r
 something only say what they would do, so look at that first. `ops.jane` stands for your operator name, which goes into the
 audit trail.
 
-Every `docker compose` command needs the variables of [Commands](#commands). After a rollback the tag is that of the older
-release.
+Every `docker compose` command needs the variables of [Commands](#commands). `<PRESENT_TAG>` is the tag of the release in `/opt/solace`,
+after a rollback that of the older one. The starts have `--no-build`, so that no registry can stop them: without the tag they would start
+an old release named `dev`, and nothing would say so. When one says `No such image`, check the tag, then run `docker compose build` and
+repeat it.
 
 **1. Start only the database, and give it the present passwords.** The restored roles have those of the restored time, and no
 command below gets in when one was rotated since. It harms nothing when none was. This is "Database passwords" of the secrets
@@ -272,6 +311,7 @@ runbook without its last line, which would start everything.
 
 ```bash
 cd /opt/solace
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
 docker compose up -d --force-recreate --wait postgres
 docker compose exec -T postgres sh -c '
   APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
@@ -294,12 +334,12 @@ SQL
 
 ```bash
 docker compose exec -T postgres psql -U postgres -d solace < scripts/db/crisis_events.sql
-docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - --target-time <TARGET_TIME> < /etc/solace/restore-list.json
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - --target-time <TARGET_TIME> < /etc/solace/restore-list.json
 ```
 
 - **Without a list** (a restore of everything), run this in its place, here and in point 8. It needs no file, and names the erasures
   that are not confirmed, and whether nobody is on call:
-  `docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --no-list`
+  `docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --no-list`
 - `<TARGET_TIME>` is the `--target-time` of the restore. **Look first that `recovered_to`, in the last line of the restore, is close to
   it.** The command only knows the time that you type. When `recovered_to` is much earlier although people used the app until
   `<TARGET_TIME>`, the restore followed the wrong timeline: do not go on, and restore again. That is more than one restore, so give
@@ -328,6 +368,56 @@ decides about each one:
   that nobody was told about:** give the user id to the clinician on call by phone.
 - *Third table, and `state=open_again`:* these alerts are open, some of them again. Each is sent to the backups and the fallback
   mailbox in the first minute. Tell them before point 8, and let a clinician acknowledge those that are over.
+- **What no table shows:** a crisis that a service could not store is neither in the database nor in the list, only in the log. Unless
+  the stop in order was done and read, search Loki since the start of the outage. Its volume survives a restore on the same host. Start it
+  with `docker compose up -d loki grafana`, and then:
+
+  ```bash
+  loki() { docker compose exec -T grafana curl -sS "$@" < /dev/null; }
+  flush() {
+    tries=0
+    until loki -f http://loki:3100/ready > /dev/null; do tries=$((tries + 1)); [ $tries -lt 120 ] || return 1; sleep 5; done
+    loki -f -X POST http://loki:3100/flush && sleep 10 &&
+      [ "$(loki -f http://loki:3100/metrics | grep -cE '^loki_ingester_(chunks_flush_failures_total|flush_queue_length) 0$')" = 2 ]
+  }
+  search() {
+    page=$(loki -G http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} | json | event=~".+_(lost|abandoned|retry_full|retry_error|left_at_stop|not_paged|not_screened|screen_failed|not_published|not_kept|not_reported)|.*crisis.*_failed|safety_(manual_escalation|assessment_publish)_failed|risk_alert_undeliverable|user_pii_unreadable|care_team_patient_unreadable" | event!~"crisis_(page_sweep|repage_sweep|unacknowledged_count)_failed"' --data-urlencode "start=$1" --data-urlencode "end=$2" --data-urlencode limit=1000)
+    case $?$page in '0{"status":"success"'*) good=yes;; *) good=no;; esac
+    if [ $good = yes ] && [ "$(printf '%s\n' "$page" | grep -oE '\["[0-9]{19}"' | wc -l)" -lt 1000 ]; then
+      printf '%s\n' "$page"
+    elif [ $good = yes ] || [ $(($2 - $1)) -gt 60000000000 ]; then
+      search "$1" $((($1 + $2) / 2)) && search $((($1 + $2) / 2)) "$2"
+    else
+      printf 'no good answer: %s\n' "$page"; return 1
+    fi
+  }
+  if ! from=$(date -u -d <START_OF_THE_OUTAGE> +%s); then echo "search=FAILED"
+  elif ! flush; then echo "flush=FAILED"; echo "search=FAILED"
+  elif search "${from}000000000" "$(date -u +%s)000000000"; then echo "search=complete"
+  else echo "search=FAILED"; fi
+  ```
+
+  `<START_OF_THE_OUTAGE>` is in UTC, as `2026-12-25T09:30:00Z`, at most 30 days ago. **Go on only when the block ends with
+  `search=complete`.** It does three things:
+
+  - It waits until Loki is ready, for ten minutes at most. Until then `curl` may say `503` every few seconds: Loki is still reading what it
+    had in memory before it stopped.
+  - It has Loki write to its disk what it holds in memory: older lines are not found there. `flush=FAILED` means that Loki was not
+    ready in time, or could not write. `docker compose logs --tail 20 loki` says why. Make room on the disk when it is full, **and only
+    then** `docker compose restart loki`, and repeat the block.
+  - It searches. Loki gives at most 1000 lines here and does not say when it left some out, and it gives no answer at all when that would be too
+    large or takes too long. The block then asks for each half of the time by itself. `no good answer:` before
+    `search=FAILED` means that even a minute got none, and shows what came instead. When that is empty, look at the log of Loki as above; then
+    repeat the block. The lines above it are real ones, but not all: use them, and do not take them for the whole.
+
+  It leaves out three events of notification-service that come every few seconds while the database is away and name nobody.
+
+  Each line with a `user_id` that has no row in the tables is a crisis that perhaps nobody was told about: phone as above
+  ([Finding logs](alerting.md#finding-logs), [from a user id to help](alerting.md#from-a-user-id-to-help)). For a line without a `user_id`,
+  such as `chat_refused_messages_left_at_stop` or `diagnosis_unread_crises_lost`, look for the person
+  ([from a line to a person](alerting.md#from-a-line-to-a-person)), and tell the clinical lead the service and the time also when you find
+  nobody. When the logs are gone too (a new host), tell the clinical
+  lead the time of the outage, and that somebody may have been missed.
 - `state=lost`: the database does not know this crisis any more. The clinical lead makes sure that somebody follows it up.
 - `state=closed_again`: when the list was written, this alert was open, and nobody had acknowledged it since the last page. The
   restored one is closed, so **nothing pages it any more.** Give the user id to the clinician on call by phone, now.
@@ -337,24 +427,25 @@ decides about each one:
 **4. Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so replace the key that
 signs the user tokens (`AUTH_PRIVATE_KEY_PEM`). Do it as after a compromise of the user key, never with `new_jwt_key`, which keeps the
 old tokens valid: [Rotate a secret](secrets.md#rotate-a-secret), up to and including the render. **Leave out its last step,
-`docker compose up -d --force-recreate`**: it would start Caddy and the pager now, with the erased accounts, the old passwords and the
+`docker compose up -d --force-recreate --no-build`**: it would start Caddy and the pager now, with the erased accounts, the old passwords and the
 old on-call list. Point 5 starts the services with the new key. Every user then has to log in again.
 
 **5. Start the services, but neither Caddy nor the one that pages.**
 
 ```bash
-docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
+docker compose config --services | grep -vxE 'caddy|notification-service' | xargs docker compose up -d --force-recreate --no-build
 docker compose ps -a
 ```
 
-Go on when `user-service` is `healthy`. From now on nobody is paged for a crisis until point 8, so do not stop in between.
+Go on when `user-service` is `healthy`, and the column `IMAGE` shows your tag for every `solace/` image. From now on nobody is paged for a crisis until point 8, so do not stop in between.
 
 **6. Old passwords and second factors.** The restore brought back every password and second factor that was replaced since then,
 also one that was replaced because somebody else had it.
 
 ```bash
-docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
-docker compose run --rm --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane < /etc/solace/restore-list.json
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.end_credentials --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
 ```
 
 These accounts then open only with a new link of "Forgot password". The command also removes their links to Google accounts, one that
@@ -365,13 +456,14 @@ done.
 
 **7. The on-call list and the care teams.** The restored ones are of the restored time: a page could go to somebody who is off
 duty, and their mailbox would accept it. `check=roster` and `check=care_team` say what differs. Correct it with the routes of
-the [onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from inside, because Caddy is still down. Sign
-in as an ADMIN; paste the answers when you are asked:
+the [onboarding runbook](clinician-onboarding.md#3-on-call-backup-and-patients), from the host straight to the container,
+because Caddy is still down. Sign in as an ADMIN; paste the answers when you are asked:
 
 ```bash
-api() { docker compose exec -T user-service curl -sS -H 'Content-Type: application/json' "$@"; echo; }
+IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$(docker compose ps -q user-service)" | head -n 1)
+api() { curl -sS --noproxy '*' -H 'Content-Type: application/json' "$@"; echo; }
 as_admin() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | api -K - "$@"; }
-V1=http://127.0.0.1:8001/api/v1
+V1="http://$IP:8001/api/v1"
 read -rsp '{"email": "...", "password": "..."}: ' LOGIN; echo
 printf '%s' "$LOGIN" | api -d @- "$V1/auth/login"
 read -rsp '{"mfa_token": "...", "code": "<code of the app>"}: ' FACTOR; echo
@@ -387,8 +479,9 @@ as_admin -d '{"clinician_id": "<CLINICIAN_ID>", "user_id": "<USER_ID>"}' "$V1/ad
 as_admin "$V1/users/on-call-clinicians"
 ```
 
-- Put the right people on call before you take anyone off. Then read the list: the right people, at least two, with the right
-  addresses. An address that was changed since the restored time is the old one again.
+- Put the right people on call before you take anyone off. Then read the list: the right people, at least one with `"backup": false`
+  and one with `"backup": true`, with the right addresses. An address that was changed since the restored time is the old one again, and so is a phone number, which gets the SMS of a
+  page: compare it with the clinic's records and [change it](clinician-onboarding.md#a-clinician-with-a-new-phone-number).
 - `state=account_missing`: this clinician was provisioned after the restored time and needs a new account
   ([onboarding](clinician-onboarding.md#1-create-the-account)), and then the same duty and patients. Until then put somebody
   else on call.
@@ -396,9 +489,14 @@ as_admin "$V1/users/on-call-clinicians"
   ([onboarding](clinician-onboarding.md#1-create-the-account)). It gets in with the second block below.
 - `state=no_primary_on_call`: nobody would be paged first. Put somebody on call as a primary.
 - `state=active_again` is an account that had been suspended. No command suspends one: give it to the engineering team, and do
-  not start Caddy before it is done. `state=not_in_the_list` needs a look, and no command removes an assignment either.
+  not start Caddy before it is done. `state=not_in_the_list` needs a look: the assignment was ended after the restored time, or somebody
+  made it since. Ask the clinical lead, and end it only when they say so:
+  `as_admin -X DELETE "$V1/admin/assignments?clinician_id=<CLINICIAN_ID>&user_id=<USER_ID>"`
+- **Who may register** is of the restored time too: a withdrawn admission works again, and one that was made since is gone. Compare
+  `scripts.admissions list` with your own file, then withdraw and admit
+  ([onboarding](clinician-onboarding.md#5-admit-the-people-of-the-pilot)), before Caddy starts.
 
-For a new ADMIN, after the first three lines of the block above, which define `api`, `as_admin` and `V1`. The password is set with the
+For a new ADMIN, after the first four lines of the block above, which define `IP`, `api`, `as_admin` and `V1`. The password is set with the
 token of the link, and the answer of the login has an `enrollment_token`. The answer of `enroll/start` has the `secret` for the
 authenticator app, and the last one has ten recovery codes and the `access_token` for the block with the changes. Keep the codes as
 [the onboarding](clinician-onboarding.md#4-second-factor) says, and clear the terminal.
@@ -419,10 +517,11 @@ read -rsp 'access_token, without the quotes: ' TOKEN; echo
 one again. The other services do their part when they get the event, and that includes the one that pages. So start it now:
 
 ```bash
-docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane < /etc/solace/restore-list.json
-docker compose run --rm --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
-docker compose up -d --force-recreate notification-service
-docker compose run --rm --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane < /etc/solace/restore-list.json
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.erase_accounts --list - --operator ops.jane --confirm < /etc/solace/restore-list.json
+docker compose up -d --force-recreate --no-build notification-service
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.restore_list --compare - < /etc/solace/restore-list.json
 ```
 
 **Repeat the last command until it exits 0**, without a list as `scripts.restore_list --no-list`. Then every service has confirmed
@@ -434,7 +533,7 @@ within about an hour. An account that the restored database does not know shows 
 
 ```bash
 as_admin "$V1/users/on-call-clinicians"
-docker compose run --rm --no-deps -T user-service python -m scripts.send_test_page --operator ops.jane --confirm
+docker compose run --rm --quiet-build --no-deps -T user-service python -m scripts.send_test_page --operator ops.jane --confirm
 ```
 
 Go on when a primary has the page. The link in it works only once Caddy runs, so let them acknowledge it then.
@@ -442,8 +541,9 @@ Go on when a primary has the page. The link in it works only once Caddy runs, so
 **10. Start Caddy,** and look whether the database is backed up again:
 
 ```bash
-docker compose up -d --force-recreate caddy
-docker compose run --rm backup status
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
+docker compose up -d --force-recreate --no-build caddy
+docker compose run --rm --quiet-build backup status
 ```
 
 The agent takes a new base backup at once, because the database is on a new timeline. `status` fails until that is done, so
@@ -466,11 +566,37 @@ shred -u /etc/solace/restore-list*.json
 ## The drill, every month
 
 It proves that the backups can be restored, without touching the running stack: another project name has volumes of its
-own, and `pg-restore` can only read the target. The copy holds the real data, so remove it at the end.
+own, and `pg-restore` can only read the target. The copy holds the real data, so it has to go at the end.
+
+**On the AWS host** one command does it, as root, with the backup from the bucket and not with the local copy. So it also proves that
+the backups survive the loss of the host:
 
 ```bash
-docker compose run --rm backup status
-docker compose -p solace-drill run --rm pg-restore
+bash /opt/solace/deploy/host/solace-host.sh drill
+```
+
+It copies the bucket into a new directory, restores as the project `solace-drill`, and compares the newest audit row and the number of
+rows with the running database. It only reads that database and the bucket. It is refused when a second drill runs, and when the
+disk or the memory has no room for a second Postgres. The last output is a report as JSON. It names no person, so keep it as the evidence
+([readiness review](../release/PRR.md)):
+
+- `passed`: everything below is as it should be. The exit code is 0 only then.
+- `rpo_seconds`: how much older the backup is than the last change of the running database. At most 900.
+- `rto_seconds`: from the start of the copy to a database that answers. At most 14400. The services are not in it.
+- `audit_tip_matches`: the newest audit row of the backup is the same row in the running database.
+- `counts`: the rows from before the last minute of the backup. `restored` may be higher than `live`: what was erased since
+  then stays in the backups for up to 35 days. It must never be lower.
+- `failed_step`: `copy`, `room`, `restore`, `start` or `compare`. The message is above the report.
+- `left_behind`: what it could not remove, with the commands for it above the report. **They remove a copy of the real data, so do it.**
+
+Broken off with Ctrl-C, or by the end of the session, it removes what it made, also when its output went to `tee`, which Ctrl-C ends
+too: then no report appears, and it proves nothing. When it was killed, the next one names what is left and starts nothing.
+
+**On any other host**, or to try the local copy:
+
+```bash
+docker compose run --rm --quiet-build backup status
+docker compose -p solace-drill run --rm --quiet-build pg-restore
 docker compose -p solace-drill up -d --wait postgres
 docker compose -p solace-drill exec -T postgres psql -U postgres -d solace -c "SELECT count(*), max(created_at) FROM users"
 docker compose -p solace-drill rm -sf postgres
@@ -497,7 +623,7 @@ The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`
 | `is not shipped: the archived ... differs, or needs another key` | Look first which of the three it is. **Two databases wrote to one target:** stop one, and give the other a target of its own. **The file on the target is older than the last key rotation:** it is good, and only it fits the base backups from before the rotation. Leave it in `wal/`; the copy that `pg-backup` still holds, in the volume `pg_wal_restore` under `kept`, is not needed and the line in the log does no harm. **Its own key cannot open it** (the key that was in use when it was written): it is damaged. Move it out of `wal/` and keep it until a restore is proved; `pg-backup` then ships the good copy that it has. |
 | `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool` or `pg_wal_restore`. Move that file away. |
 | `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
-| `Postgres does not answer` | Look at `docker compose ps postgres`. |
+| `Postgres does not answer` | [Does it really run](alerting.md#does-it-really-run)? After a full disk `docker compose ps` can say so wrongly. |
 | `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
 | `the target time is later than the last archived change` | Choose an earlier time, or none. But when your time is after an earlier restore was made, and you gave its older `--timeline`, take neither: the message then says `Only --timeline <n> holds the target time`. Take that number, or leave `--timeline` out ([which timeline](#a-second-restore-in-the-same-incident)); after more than one restore, a wrong one included, always give the number. |
 | `timeline ... does not hold the target time` | An earlier restore left that time behind, and this timeline would give its database again. Take the number that the message names. When it names none, see [a second restore](#a-second-restore-in-the-same-incident). |

@@ -61,6 +61,7 @@ CLEAR_STORES = {
     "services/notification-service/src/infrastructure/crisis_alert_repository.py": "ids, codes, hashes and times",
     "services/notification-service/src/infrastructure/delivery_repository.py": "ids, codes and hashes; no caller gives a title",
     "services/orchestrator_service/src/infrastructure/thread_registry.py": "ids and the channel",
+    "services/user-service/src/infrastructure/admission_repository.py": "the blind index of an address, who admitted it and when",
     "services/user-service/src/infrastructure/oauth_account_repository.py": "ids; the email column is always NULL",
     "services/user-service/src/password_reset.py": "the user's id, the hash of a one-time token, and times",
 }

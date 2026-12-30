@@ -42,7 +42,7 @@ SERVICES = {
     "memory-service": Svc((REPO, REPO / "src"), "services.memory_service.src.main", "services/memory_service/src/main.py", dict(PHI, rate_limited=False, edge=False)),
     "personality-service": Svc((REPO, REPO / "src"), "services.personality_service.src.main", "services/personality_service/src/main.py", dict(PHI, rate_limited=False, edge=False)),
     "user-service": Svc((REPO / "services" / "user-service", REPO, REPO / "src"), "src.main", "services/user-service/src/main.py", dict(PHI, rate_limited=True, edge=True)),
-    "notification-service": Svc((REPO / "services" / "notification-service", REPO, REPO / "src"), "src.main", "services/notification-service/src/main.py", dict(ALL, handles_phi=False, audited=True, rate_limited=False, edge=False)),
+    "notification-service": Svc((REPO / "services" / "notification-service", REPO, REPO / "src"), "src.main", "services/notification-service/src/main.py", dict(ALL, handles_phi=False, audited=True, rate_limited=True, edge=False, public_paths=["/api/v1/notifications/crisis-alerts"])),
     "analytics-service": Svc((REPO / "services" / "analytics-service" / "src", REPO, REPO / "src"), "main", "services/analytics-service/src/main.py", dict(ALL, handles_phi=False, audited=False, rate_limited=False, edge=False)),
 }
 

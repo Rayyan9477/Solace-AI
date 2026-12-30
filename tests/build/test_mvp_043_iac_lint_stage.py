@@ -31,7 +31,8 @@ class _Done:
 
 
 def _tree(tmp_path: Path, *, template: str | None = "Resources: {}\n", rules: str | None = "rule r {\n    this exists\n}\n") -> Path:
-    for rel, text in ((iac_lint.TEMPLATE, template), (iac_lint.GUARD_RULES, rules)):
+    side = [(rel, "Resources:\n  Topic:\n    Type: AWS::SNS::Topic\n") for rel in iac_lint.TEMPLATES if rel != iac_lint.TEMPLATE]
+    for rel, text in ((iac_lint.TEMPLATE, template), (iac_lint.GUARD_RULES, rules), *side):
         if text is not None:
             (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / rel).write_text(text, encoding="utf-8")
@@ -50,10 +51,13 @@ def _fake_tools(monkeypatch, *, installed: bool = True, lint: int = 0, guard: in
     return ran
 
 
-def test_iac_lint_runs_cfn_lint_then_cfn_guard_on_the_staging_template() -> None:
+def test_iac_lint_runs_cfn_lint_on_every_template_then_cfn_guard_on_the_staging_one() -> None:
     lint, guard = iac_lint.commands(ROOT, python="py")
     # the pinned cfn-lint has no ``python -m cfnlint``: its console entry point is called through the interpreter
-    assert lint[:2] == ["py", "-c"] and "cfnlint.runner" in lint[2] and lint[3:] == [str(TEMPLATE)]
+    assert lint[:2] == ["py", "-c"] and "cfnlint.runner" in lint[2] and lint[3:] == [str(ROOT / name) for name in iac_lint.TEMPLATES]
+    # a template that nobody lints fails only at the owner's first run
+    found = {p for p in TEMPLATE.parent.glob("*.yaml") if "AWSTemplateFormatVersion" in p.read_text(encoding="utf-8")}
+    assert found == {ROOT / name for name in iac_lint.TEMPLATES}
     assert guard == ["cfn-guard", "validate", "-d", str(TEMPLATE), "-r", str(RULES)]
 
 
@@ -149,6 +153,19 @@ def test_missing_template_fails(tmp_path, monkeypatch, capsys, require) -> None:
     ran = _fake_tools(monkeypatch)
     assert iac_lint.run(_tree(tmp_path, template=None), python="py", require_guard=require) == 1
     assert "FAIL" in capsys.readouterr().out and ran == []
+
+
+@pytest.mark.parametrize("name", iac_lint.TEMPLATES)
+def test_no_template_can_be_missing_or_wrong_without_a_failure(tmp_path, monkeypatch, capsys, name) -> None:
+    monkeypatch.setattr(iac_lint.shutil, "which", lambda _: None)
+    good = "Resources:\n  Topic:\n    Type: AWS::SNS::Topic\n"
+    root = _tree(tmp_path, template=good)
+    assert iac_lint.run(root, python=sys.executable, require_guard=False) == 0
+    (root / name).write_text(good + "    Properties:\n      NoSuchProperty: 1\n", encoding="utf-8")
+    assert iac_lint.run(root, python=sys.executable, require_guard=False) == 1
+    (root / name).unlink()
+    assert iac_lint.run(root, python=sys.executable, require_guard=False) == 1
+    assert f"FAIL template not found: {name}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("lint,guard,ok", [(0, 0, True), (2, 0, False), (0, 19, False), (4, 19, False), (0, -9, False)])

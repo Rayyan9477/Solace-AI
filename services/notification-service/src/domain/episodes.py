@@ -126,6 +126,17 @@ def _joined(episode: CrisisEpisode, signal: CrisisSignal, now: datetime) -> Cris
         sources=_merged(episode.sources, [signal.source]), categories=_merged(episode.categories, signal.categories))
 
 
+def has_unacknowledged_crisis(episode: CrisisEpisode) -> bool:
+    """True when a rise or another crisis came after the last acknowledgement, or after the opening when there was none.
+
+    A sent update changes nothing here: nobody knows whether it was read.
+    """
+    if episode.status == "open" and (episode.acknowledged_at is not None
+                                     or episode.pages_requested - episode.repage_count > 1):
+        return True  # a later page than the first one was requested; this does not depend on the clocks of two replicas
+    return episode.last_event_at > (episode.acknowledged_at or episode.opened_at)
+
+
 class AckOutcome(str, Enum):
     """Result of an acknowledge or resolve request."""
 
@@ -136,6 +147,8 @@ class AckOutcome(str, Enum):
     EXPIRED = "expired"
     INVALID = "invalid"
     NOT_FOUND = "not_found"
+    NEWER_CRISIS = "newer_crisis"
+    OWN_ALERT = "own_alert"
 
 
 @dataclass(frozen=True)

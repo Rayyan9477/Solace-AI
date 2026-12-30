@@ -37,7 +37,7 @@ CONSENT = "/api/v1/users/me/consent"
 VERSION_VARIABLE = "USER_SERVICE_CONSENT_DOCUMENT_VERSION"
 SECRET_TEXT = "postgresql://solace:hunter2@db alice@example.com"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
-ALL_REQUIRED = {"terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure"}
+ALL_REQUIRED = {"terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure", "age_18_or_older"}
 
 
 class _Plane:
@@ -89,7 +89,7 @@ def _others() -> list[ConsentRecord]:
 # --- The rule ---
 
 
-def test_mvp_100_the_required_consents_are_the_four_of_d23() -> None:
+def test_mvp_100_the_required_consents_are_the_four_of_d23_and_the_age() -> None:
     assert {c.value for c in REQUIRED_CONSENTS} == ALL_REQUIRED
     assert {c for c in ConsentType if c.is_required()} == set(REQUIRED_CONSENTS)
     assert ConsentType.CRISIS_CONTACT.is_required() is False

@@ -8,6 +8,7 @@ from ``solace_infrastructure.runtime``. This module composes the therapy service
 """
 from __future__ import annotations
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -42,6 +43,9 @@ from .infrastructure.redis_session_repository import RedisSessionRepository
 
 logger = structlog.get_logger(__name__)
 
+# The switch of this service before EVENTS_ENABLED. Nothing reads its value (WS-15.F7).
+OLD_EVENTS_FLAG = "THERAPY_KAFKA_ENABLED"
+
 
 class TherapyServiceAppSettings(BaseSettings):
     """Therapy service application configuration."""
@@ -62,7 +66,7 @@ class TherapyServiceAppSettings(BaseSettings):
     # Event plane: Kafka bootstrap servers come from KAFKA_BOOTSTRAP_SERVERS (KafkaSettings).
     events_enabled: bool = Field(
         default=True,
-        validation_alias=AliasChoices("EVENTS_ENABLED", "THERAPY_KAFKA_ENABLED", "events_enabled"),
+        validation_alias=AliasChoices("EVENTS_ENABLED", "events_enabled"),
     )
     kafka_use_mock: bool = Field(default=False)
     model_config = SettingsConfigDict(
@@ -75,6 +79,11 @@ class TherapyServiceAppSettings(BaseSettings):
         if self.cors_origins == "*":
             return ["*"]
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+def _is_strict(settings: TherapyServiceAppSettings) -> bool:
+    """Whether the service's own environment or the bare ``ENVIRONMENT`` is staging or production."""
+    return is_strict_environment(settings.environment) or is_strict_environment()
 
 
 _SETTINGS = TherapyServiceAppSettings()
@@ -128,19 +137,19 @@ async def build_therapy_components(
     from .infrastructure.repository import create_unit_of_work
     from services.shared.infrastructure import LLMClientSettings, UnifiedLLMClient
 
-    strict = is_strict_environment(settings.environment)
+    strict = _is_strict(settings)
     if runtime.redis is None and strict:
         raise StartupDependencyError(
             "redis", "therapy session store requires REDIS_URL in strict environments"
         )
-    if runtime.phi_codec is None and (strict or is_strict_environment()):
+    if runtime.phi_codec is None and strict:
         raise StartupDependencyError(
             "phi_codec", "therapy stores no PHI without its codec in strict environments"
         )
     session_store = build_session_store(runtime.redis, codec=runtime.phi_codec)
 
     # The runtime refuses this already; a crisis page must not depend on one lock.
-    if runtime.event_plane is None and (strict or is_strict_environment()):
+    if runtime.event_plane is None and strict:
         raise StartupDependencyError(
             "events", "therapy crisis events require the event plane in strict environments"
         )
@@ -149,7 +158,7 @@ async def build_therapy_components(
     context_settings = ContextAssemblerSettings()
     if context_settings.memory_service_url.strip():
         context_assembler = ContextAssembler(context_settings)
-    elif strict or is_strict_environment():
+    elif strict:
         raise StartupDependencyError(
             "memory", "therapy memory context requires SERVICE_MEMORY_SERVICE_URL in strict environments"
         )
@@ -266,11 +275,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan: the runtime brackets it; this composes the therapy service."""
     async with service_runtime(app, SPEC) as runtime:
         settings = TherapyServiceAppSettings()
-        # WS-15.F1: a mock producer "sends" events to an in-process list, so they never reach the
-        # broker. Strict = the service's own environment OR the bare ENVIRONMENT.
-        if settings.kafka_use_mock and (
-            is_strict_environment(settings.environment) or is_strict_environment()
-        ):
+        strict = _is_strict(settings)
+        if strict and OLD_EVENTS_FLAG in os.environ:
+            logger.warning("therapy_ignores_setting", variable=OLD_EVENTS_FLAG,
+                           hint="nothing reads it: EVENTS_ENABLED alone switches the events; remove it")
+        # WS-15.F1: a mock producer "sends" events to an in-process list, so they never reach the broker.
+        if settings.kafka_use_mock and strict:
             raise StartupDependencyError(
                 "events",
                 "a mock Kafka producer is not allowed in staging and production "
@@ -288,6 +298,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime.register_shutdown("crisis_publish_flush", partial(finish_crisis_events, retrier))
             runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
 
+        if components.session_store is not None:  # else the memory is all that a development start has
+            runtime.register_background_task(
+                "therapy_memory_sweep", asyncio.create_task(components.orchestrator.run_memory_sweep()))
+
         if settings.events_enabled:
             from solace_events.config import KafkaSettings
             from .infrastructure.event_bridge import initialize_event_bridge, shutdown_event_bridge
@@ -299,7 +313,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             runtime.register_shutdown("therapy_event_bridge", shutdown_event_bridge)
             logger.info("kafka_event_bridge_started")
-        elif is_strict_environment(settings.environment):
+        elif strict:
             raise StartupDependencyError(
                 "events", "therapy events cannot be disabled in strict environments"
             )

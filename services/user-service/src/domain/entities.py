@@ -310,15 +310,15 @@ class User(BaseModel):
         """
         Update user profile fields.
 
-        Business Rule: Only allows updating specific safe fields.
+        Business Rule: Only allows updating specific safe fields. An empty phone number removes the stored one.
         """
-        allowed_fields = {"display_name", "timezone", "locale", "avatar_url", "bio"}
+        allowed_fields = {"display_name", "timezone", "locale", "avatar_url", "bio", "phone_number"}
 
         for key, value in kwargs.items():
             if key not in allowed_fields:
                 raise ValueError(f"Cannot update field: {key}")
             if value is not None:
-                setattr(self, key, value)
+                setattr(self, key, None if key == "phone_number" and not value else value)
 
         self.updated_at = datetime.now(timezone.utc)
         logger.info("profile_updated", user_id=str(self.user_id), fields=list(kwargs.keys()))

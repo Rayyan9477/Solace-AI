@@ -89,3 +89,45 @@ def test_no_model_id_is_committed(registry):
     # the line is blank, so a copied file keeps the LLM off and fails startup once egress is approved (WS-09.4),
     # instead of passing that check with a placeholder
     assert "\nBEDROCK_MODEL_ID=\n" in (REPO / ".env.example").read_text(encoding="utf-8")
+
+@pytest.mark.parametrize(("profile", "environment"), [("dev", "development"), ("strict", "production")])
+def test_ws09_f7_the_request_settings_reach_every_llm_service(render, registry, profile, environment):
+    """The defaults of the code, which every present model takes, and what the operator sets for another model."""
+    from services.shared.infrastructure.llm_client import BedrockSettings
+    default = {"BEDROCK_SEND_TEMPERATURE": "false", "BEDROCK_EFFORT": "", "BEDROCK_REASONING_TOKENS": "2000"}
+    chosen = {"BEDROCK_SEND_TEMPERATURE": "true", "BEDROCK_EFFORT": "low", "BEDROCK_REASONING_TOKENS": "500"}
+    fields = BedrockSettings.model_fields
+    assert (fields["send_temperature"].default, fields["effort"].default, fields["reasoning_tokens"].default) == (False, "", 2000)
+    rows = {v.name: v for v in registry if v.name in default}
+    assert {name: row.dev_default for name, row in rows.items()} == default
+    unset = render(profile, environment=environment, drop=list(default))
+    for expected, rendered in ((default, unset), (chosen, render(profile, environment=environment, overrides=chosen))):
+        for svc in LLM_SERVICES:
+            env = rendered.services[svc]["environment"]
+            assert {name: env.get(name) for name in default} == expected, svc
+
+def test_ws09_f7_the_room_of_the_safety_assessor_can_be_set(render, registry):
+    # The ruling of WS-12.5 names this remedy for a cut assessment, so the variable has to reach the container.
+    from services.safety_service.src.ml.llm_assessor import LLMAssessorConfig
+    [row] = [v for v in registry if v.name == "LLM_ASSESSOR_MAX_TOKENS"]
+    assert row.services == ("safety-service",) and row.dev_default == str(LLMAssessorConfig.model_fields["max_tokens"].default)
+    for overrides, expected in (({}, "300"), ({"LLM_ASSESSOR_MAX_TOKENS": "600"}, "600")):
+        env = render("strict", overrides=overrides).services["safety-service"]["environment"]
+        assert env.get("LLM_ASSESSOR_MAX_TOKENS") == expected
+
+def test_ws09_f7_the_model_check_asks_with_the_shape_of_our_client():
+    """DEPLOY.md 0.4 tries a model with the limits that the callers really send, and without a sampling setting."""
+    from services.orchestrator_service.src.agents.chat_agent import ChatAgentSettings
+    from services.safety_service.src.ml.llm_assessor import LLMAssessorConfig
+    from services.shared.infrastructure.llm_client import BedrockSettings, LLMClientSettings
+    text = (REPO / "infrastructure/aws-staging/DEPLOY.md").read_text(encoding="utf-8")
+    section = text.split("\n### 0.4 ", 1)[1].split("\n### ", 1)[0]
+    room = BedrockSettings.model_fields["reasoning_tokens"].default
+    supervisor = (REPO / "services/orchestrator_service/src/langgraph/supervisor.py").read_text(encoding="utf-8")
+    [intent] = re.findall(r"max_tokens=(\d+)", supervisor)
+    limits = [int(intent), LLMAssessorConfig.model_fields["max_tokens"].default,
+              ChatAgentSettings.model_fields["max_response_length"].default, LLMClientSettings.model_fields["max_tokens"].default]
+    assert [int(n) for n in re.findall(r"^ask (\d+)", section, re.M)] == [limit + room for limit in limits]
+    call = section.split("ask() {", 1)[1].split("\n}", 1)[0]
+    assert "temperature" not in call and "--system" in call and "stopReason" in call
+    assert all(name in section for name in ("BEDROCK_SEND_TEMPERATURE", "BEDROCK_EFFORT", "BEDROCK_REASONING_TOKENS", "end_turn"))

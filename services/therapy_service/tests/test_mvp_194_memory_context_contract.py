@@ -23,6 +23,7 @@ from services.shared.infrastructure.llm_client import (
     UnifiedLLMClient,
     _to_converse_request,
 )
+from services.shared.infrastructure.prompt_context import BACKGROUND_NOTE
 from services.therapy_service.src import api as therapy_api
 from services.therapy_service.src.domain.service import (
     TherapyOrchestrator,
@@ -31,7 +32,6 @@ from services.therapy_service.src.domain.service import (
 from services.therapy_service.src.domain.session_manager import SessionManager
 from services.therapy_service.src.domain.technique_selector import TechniqueSelector
 from services.therapy_service.src.infrastructure.context_assembler import (
-    _BACKGROUND_NOTE,
     ContextAssembler,
     ContextAssemblerSettings,
     MemoryContext,
@@ -56,7 +56,7 @@ BODY = {"context_id": str(uuid4()), "user_id": str(UID), "assembled_context": "U
 URL = "http://memory-service:8005"
 ROUTE_TURN = str(uuid4())  # the middleware replaces an id that is no random UUID
 # Text of unknown origin goes out with the role user, behind a note of our own.
-PINNED = [{"role": "user", "content": f"[User Context]\n{_BACKGROUND_NOTE}\n\nUser prefers walks."}]
+PINNED = [{"role": "user", "content": f"[User Context]\n{BACKGROUND_NOTE}\n\nUser prefers walks."}]
 NORMAL = "Work was stressful this week"
 MARK = "PHI-MARK"
 

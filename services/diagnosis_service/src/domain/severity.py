@@ -36,9 +36,26 @@ import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_clinical import score_band
+
 from ..schemas import SeverityLevel, SymptomDTO
 
 logger = structlog.get_logger(__name__)
+
+# What an assessment says of each band of ``solace_clinical.SCORE_BANDS``.
+_PHQ9_TEXTS = {
+    "minimal": "Minimal symptoms - monitor if clinically indicated",
+    "mild": "Mild depression - watchful waiting, repeat assessment",
+    "moderate": "Moderate depression - treatment plan should be considered",
+    "moderately_severe": "Moderately severe depression - active treatment warranted",
+    "severe": "Severe depression - immediate clinical attention recommended",
+}
+_GAD7_TEXTS = {
+    "minimal": "Minimal anxiety symptoms",
+    "mild": "Mild anxiety - monitoring recommended",
+    "moderate": "Moderate anxiety - further evaluation and treatment consideration",
+    "severe": "Severe anxiety - clinical intervention recommended",
+}
 
 
 class SeveritySettings(BaseSettings):
@@ -434,25 +451,11 @@ class SeverityAssessor:
 
     def _interpret_phq9(self, score: int) -> SeverityLevel:
         """Interpret PHQ-9 score to severity level."""
-        if score >= 20:
-            return SeverityLevel.SEVERE
-        if score >= 15:
-            return SeverityLevel.MODERATELY_SEVERE
-        if score >= 10:
-            return SeverityLevel.MODERATE
-        if score >= 5:
-            return SeverityLevel.MILD
-        return SeverityLevel.MINIMAL
+        return SeverityLevel.from_string(score_band("phq9", score))
 
     def _interpret_gad7(self, score: int) -> SeverityLevel:
         """Interpret GAD-7 score to severity level."""
-        if score >= 15:
-            return SeverityLevel.SEVERE
-        if score >= 10:
-            return SeverityLevel.MODERATE
-        if score >= 5:
-            return SeverityLevel.MILD
-        return SeverityLevel.MINIMAL
+        return SeverityLevel.from_string(score_band("gad7", score))
 
     def _interpret_phq15(self, score: int) -> SeverityLevel:
         """Interpret PHQ-15 score to severity level."""
@@ -484,25 +487,11 @@ class SeverityAssessor:
 
     def _get_phq9_interpretation(self, score: int) -> str:
         """Get PHQ-9 score interpretation."""
-        if score >= 20:
-            return "Severe depression - immediate clinical attention recommended"
-        if score >= 15:
-            return "Moderately severe depression - active treatment warranted"
-        if score >= 10:
-            return "Moderate depression - treatment plan should be considered"
-        if score >= 5:
-            return "Mild depression - watchful waiting, repeat assessment"
-        return "Minimal symptoms - monitor if clinically indicated"
+        return _PHQ9_TEXTS[score_band("phq9", score)]
 
     def _get_gad7_interpretation(self, score: int) -> str:
         """Get GAD-7 score interpretation."""
-        if score >= 15:
-            return "Severe anxiety - clinical intervention recommended"
-        if score >= 10:
-            return "Moderate anxiety - further evaluation and treatment consideration"
-        if score >= 5:
-            return "Mild anxiety - monitoring recommended"
-        return "Minimal anxiety symptoms"
+        return _GAD7_TEXTS[score_band("gad7", score)]
 
     def _get_phq15_interpretation(self, score: int) -> str:
         """Get PHQ-15 interpretation."""

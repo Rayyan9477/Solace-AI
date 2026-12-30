@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
+from solace_clinical import score_band
 
 from ..schemas import (
     TherapyModality, SeverityLevel, RiskLevel, SteppedCareLevel,
@@ -157,16 +158,7 @@ class TreatmentPlanner:
         - 15-19: High Intensity (Step 3)
         - 20+: Intensive + Referral (Step 4)
         """
-        if phq9_score <= 4:
-            return SteppedCareLevel.WELLNESS
-        elif phq9_score <= 9:
-            return SteppedCareLevel.LOW_INTENSITY
-        elif phq9_score <= 14:
-            return SteppedCareLevel.MEDIUM_INTENSITY
-        elif phq9_score <= 19:
-            return SteppedCareLevel.HIGH_INTENSITY
-        else:
-            return SteppedCareLevel.INTENSIVE_REFERRAL
+        return TreatmentPlanner._severity_to_stepped_care(SeverityLevel.from_string(score_band("phq9", phq9_score)))
 
     def get_stepped_care_recommendations(self, level: SteppedCareLevel) -> dict[str, Any]:
         """Get recommendations for a stepped care level."""
@@ -273,7 +265,7 @@ class TreatmentPlanner:
 
     @staticmethod
     def _severity_to_stepped_care(severity: SeverityLevel) -> SteppedCareLevel:
-        """Map severity level to stepped care level when PHQ-9 unavailable."""
+        """Map severity level to stepped care level: a stated one, or that of a PHQ-9 score."""
         mapping = {
             SeverityLevel.MINIMAL: SteppedCareLevel.WELLNESS,
             SeverityLevel.MILD: SteppedCareLevel.LOW_INTENSITY,
@@ -528,12 +520,12 @@ class TreatmentPlanner:
         plan = self._plans.get(plan_id)
         if not plan:
             return {"success": False, "error": "Plan not found"}
+        new_stepped_care = self.calculate_stepped_care_level(phq9_score)  # first: a score that it refuses changes nothing
         previous_score = plan.latest_phq9
         plan.latest_phq9 = phq9_score
         plan.updated_at = datetime.now(timezone.utc)
         response_status, recommendations = self._evaluate_treatment_response(plan, previous_score, phq9_score)
         plan.response_status = response_status
-        new_stepped_care = self.calculate_stepped_care_level(phq9_score)
         step_change = new_stepped_care != plan.stepped_care_level
         if step_change:
             old_level = plan.stepped_care_level

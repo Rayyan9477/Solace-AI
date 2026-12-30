@@ -159,6 +159,8 @@ class SafetyCheckResponse(BaseModel):
     crisis_resources: list[dict[str, str]] = Field(default_factory=list, description="Legacy copy of resources")
     detection_time_ms: int = Field(..., ge=0, description="Detection processing time")
     detection_layer: int = Field(..., ge=1, le=4, description="Highest detection layer triggered")
+    degraded: list[str] = Field(default_factory=list, description="Codes of the layers that this check lost")
+    in_crisis_watch: bool = Field(default=False, description="Whether the crisis watch of the user runs (D-06)")
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc), description="Check timestamp")
 
     @computed_field(description="Detected crisis level; crisis_level is its legacy name")
@@ -299,6 +301,8 @@ async def perform_safety_check(
         crisis_resources=resources,
         detection_time_ms=result.detection_time_ms,
         detection_layer=result.detection_layer,
+        degraded=result.degraded,
+        in_crisis_watch=result.in_crisis_watch,
     )
 
 

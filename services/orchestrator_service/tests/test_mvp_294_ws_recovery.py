@@ -121,11 +121,11 @@ class SlowRegistry(InMemoryThreadRegistry):
             await self._bind.wait()
         return await super().bind_or_verify(**kw)
 
-    async def record_turn(self, thread_id, user_id, turn_id):
+    async def record_turn(self, thread_id, user_id, turn_id, **took):
         if self._note:
             await self._note.wait()
         self.notes.append(turn_id)
-        await super().record_turn(thread_id, user_id, turn_id)
+        return await super().record_turn(thread_id, user_id, turn_id, **took)
 
 
 async def test_mvp_294_a_registry_that_hangs_holds_up_the_first_frame_for_a_moment_only(monkeypatch):

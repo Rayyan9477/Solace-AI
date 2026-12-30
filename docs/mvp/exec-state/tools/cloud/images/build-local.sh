@@ -8,14 +8,15 @@
 #
 # Tags: solace/<name>:${SOLACE_IMAGE_TAG:-dev}, as docker-compose.yml expects. No repo file is changed.
 #
-# Three hosts the Dockerfiles need are refused by the network policy; neither is contacted:
+# What the Dockerfiles need and this VM does not have as it is; no refused host is contacted:
 #   * pkg-containers.githubusercontent.com (uv blobs): Docker Hub publishes astral/uv with the SAME pinned digest. Once
 #     its blobs are local, the Dockerfiles' ghcr.io reference resolves as it is (only the manifest comes from ghcr.io).
-#   * deb.debian.org (apt-get install curl): the stand-in base (base/Dockerfile) is the pinned python image plus
-#     Debian's curl, copied from the official buildpack-deps:trixie-curl image, plus this VM's CA bundle.
+#   * the gateway signs PyPI and the Go module proxy again: the stand-in bases (base/Dockerfile, go-base/Dockerfile) are
+#     the pinned python and golang images plus this VM's CA bundle.
 #   * dl-cdn.alpinelinux.org (apk add gnupg aws-cli, deploy/backup/Dockerfile): the stand-in base (backup-base/Dockerfile)
-#     is postgres:16-alpine plus Debian's gpg, and an `aws` that always fails, so the image cannot reach S3.
-# source-policy.json makes BuildKit use the stand-ins wherever a Dockerfile names the pinned python base or that image.
+#     is postgres:16-alpine plus Debian's gpg, and an `aws` that always fails, so the image cannot reach S3. A scan of an
+#     image built here therefore says nothing about Alpine's gnupg and aws-cli, and shows what `apk upgrade` would fix.
+# source-policy.json makes BuildKit use the stand-ins wherever a Dockerfile names one of these images by its digest.
 # No proxy variable is passed: PyPI is reached directly (it is in this VM's NO_PROXY), with TLS verified by the bundle.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,8 +40,11 @@ prepare() {
     docker tag "mirror.gcr.io/docker/dockerfile@$FRONTEND_DIGEST" docker/dockerfile:1.7
   fi
   cp /root/.ccr/ca-bundle.crt "$HERE/base/ca-bundle.crt"
-  docker build -q -t solace-local/python-base:3.12-slim "$HERE/base"
-  # without the policy: this one is built from the image that the policy replaces
+  cp /root/.ccr/ca-bundle.crt "$HERE/go-base/ca-bundle.crt"
+  # The tag names the digest, so that a worktree with another base does not take this one.
+  docker build -q -t solace-local/python-base:3.12-slim-df5f432 "$HERE/base"
+  # without the policy: these are built from the images that the policy replaces
+  env -u EXPERIMENTAL_BUILDKIT_SOURCE_POLICY PATH="${PATH//"$HERE/bin:"/}" docker build -q -t solace-local/go-base:1.27.5-alpine "$HERE/go-base"
   env -u EXPERIMENTAL_BUILDKIT_SOURCE_POLICY PATH="${PATH//"$HERE/bin:"/}" docker build -q -t solace-local/backup-base:16-alpine "$HERE/backup-base"
 }
 

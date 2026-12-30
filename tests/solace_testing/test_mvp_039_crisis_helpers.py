@@ -342,7 +342,7 @@ class LoginStack:
     sends a verification mail, unless ``mailed`` is False. ``link`` is the answer to a mailed one-time link. An account of
     the operator has to set a second factor up at its first login, and gets its tokens there (WS-08.16)."""
 
-    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
+    config = SimpleNamespace(profile="dev", env_file=Path("no-such-e2e.env"))
 
     def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ACCEPTED,
                  token: str | None = ACCESS_TOKEN, mailed: bool = True, link: int = 204) -> None:

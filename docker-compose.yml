@@ -27,7 +27,8 @@
 # Every built service (the nine app services and migrate) is tagged solace/<service>:<tag>, the
 # reference WS-01's image builder uses (scripts/ci/build_images.py image_ref); SOLACE_IMAGE_TAG is a
 # compose interpolation variable only (default dev). Each has pull_policy build, so Compose never
-# asks a registry for that unqualified reference.
+# asks a registry for that unqualified reference. But every `up` and `run` then builds first, and a build whose layers are not
+# in the cache does ask one: `up --no-build` and `run --pull never` start what is on the host.
 #
 # Secrets (IF-22, MVP-349): no container gets a secret as an environment value. Each one is a file under
 # /run/secrets that only its readers mount, named by <NAME>_FILE; docker/entrypoint.sh (or the image's own
@@ -149,11 +150,10 @@ x-app-depends-on: &app-depends-on
 # Every app service: restart, and a stop grace sized for the runtime's ordered shutdown (WS-04.4).
 # On SIGTERM uvicorn first drains in-flight requests (an orchestrator turn is bounded by
 # ORCHESTRATOR_TURN_TIMEOUT_SECONDS=20), then the runtime runs its closers last-registered first, each
-# bounded by SHUTDOWN_STEP_TIMEOUT_SECONDS=5 (W0 registers three: readiness refresher, redis, postgres;
-# W1 adds the event plane). Budget six closers: 20 s + 6 x 5 s = 50 s, so Docker waits 60 s before
-# it sends SIGKILL.
+# bounded by SHUTDOWN_STEP_TIMEOUT_SECONDS=5 and 1 s for a cancelled one. All but a few closers end at once, so
+# Docker waits 60 s before it sends SIGKILL. orchestrator-service has a grace of its own (WS-11.F6).
 # pull_policy build: solace/<service>:<tag> is an unqualified (Docker Hub) reference, so a service that
-# builds its image never asks a registry for it (controller ruling, WS-03.3).
+# builds its image never asks a registry for it (controller ruling, WS-03.3). The build itself can need one for its base images.
 # The label marks what autoheal (WS-04.13) may restart when its /live check fails.
 x-app-service: &app-service
   <<: *hardening
@@ -183,6 +183,9 @@ x-llm-environment: &llm-env
   BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
   BEDROCK_ENDPOINT_URL: ${BEDROCK_ENDPOINT_URL:-}
   BEDROCK_TIMEOUT_SECONDS: ${BEDROCK_TIMEOUT_SECONDS:-20}
+  BEDROCK_SEND_TEMPERATURE: ${BEDROCK_SEND_TEMPERATURE:-false}
+  BEDROCK_EFFORT: ${BEDROCK_EFFORT:-}
+  BEDROCK_REASONING_TOKENS: ${BEDROCK_REASONING_TOKENS:-2000}
   LLM_PORTKEY_API_KEY_FILE: /run/secrets/LLM_PORTKEY_API_KEY
   LLM_PORTKEY_GATEWAY_URL: ${LLM_PORTKEY_GATEWAY_URL:-https://api.portkey.ai/v1}
   LLM_ANTHROPIC_API_KEY_FILE: /run/secrets/LLM_ANTHROPIC_API_KEY
@@ -311,6 +314,9 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+      # WS-03.F11: it deletes no old snapshot and no old log unless told: once a day, all but the last three
+      ZOOKEEPER_AUTOPURGE_PURGE_INTERVAL: 24
+      ZOOKEEPER_AUTOPURGE_SNAP_RETAIN_COUNT: 3
       # MVP-045: an explicit heap inside the strict 512m limit (the image default is larger).
       KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
     ports:
@@ -388,6 +394,7 @@ services:
       DEFAULT_VECTORIZER_MODULE: "none"
       ENABLE_MODULES: ""
       CLUSTER_HOSTNAME: "node1"
+      DISABLE_TELEMETRY: "true"   # it reports to its maker by default (WS-04.F6)
       GRPC_PORT: "50051"
     configs: [*s-weaviate]
     group_add: *secrets-group
@@ -434,6 +441,9 @@ services:
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
+      # WS-03.F11: it is on the disk of the database, and is blind when that is full. With a size alone the 15 days are gone
+      - '--storage.tsdb.retention.time=15d'
+      - '--storage.tsdb.retention.size=4GB'
       - '--web.enable-lifecycle'
     ports:
       - "127.0.0.1:9090:9090"
@@ -503,6 +513,8 @@ services:
       USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:-http://localhost:3000}
       # version of the legal documents that chat needs consent to (WS-14.17)
       USER_SERVICE_CONSENT_DOCUMENT_VERSION: "1.0"
+      # who may register (WS-14.F7): everybody here; only whom an operator admitted in the strict overlay
+      REGISTRATION_ADMISSION: open
       # OAuth is off unless both the client id and secret are set (IF-02, IF-17).
       GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
       GOOGLE_OAUTH_CLIENT_SECRET_FILE: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET
@@ -552,6 +564,7 @@ services:
       SAFETY_REPO_STORAGE_BACKEND: postgres
       CRISIS_WATCH_SECONDS: "1800"
       LLM_ASSESSOR_TIMEOUT_SECONDS: "1.5"
+      LLM_ASSESSOR_MAX_TOKENS: ${LLM_ASSESSOR_MAX_TOKENS:-300}
       SAFETY_SERVICE_MAX_TRACKED_USERS: "10000"
       SAFETY_SERVICE_STATE_TTL_SECONDS: "86400"
       # legacy aliases (IF-02): the DSN is built from the same POSTGRES_PASSWORD source as solace_app's
@@ -609,6 +622,9 @@ services:
       NOTIFICATION_MAX_REPAGES: "3"
       # base of the one-time acknowledgement link; Caddy routes it here (Caddyfile, the API site)
       NOTIFICATION_ACK_BASE_URL: ${NOTIFICATION_ACK_BASE_URL:-http://api.localhost:8088}
+      # Caddy publishes the crisis-alert routes, so they get the CORS and the limits of an edge service (WS-13.F11)
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      TRUSTED_PROXY_HOPS: "0"
       # SMS is an optional second channel for CRITICAL alerts; push is out of scope (D-12)
       SMS_ENABLED: ${SMS_ENABLED:-false}
       SMS_PROVIDER_URL: ${SMS_PROVIDER_URL:-https://api.twilio.com/2010-04-01}
@@ -818,6 +834,10 @@ services:
       context: .
       dockerfile: services/orchestrator_service/Dockerfile
     image: solace/orchestrator-service:${SOLACE_IMAGE_TAG:-dev}
+    # Room for every closer that it registers, also when Postgres and Kafka are silent: 25 s of drain (uvicorn's
+    # --timeout-graceful-shutdown in the Dockerfile) + 26 x 6 s = 181 s. tests/bootstrap/test_ws11_f6_stop_grace.py counts
+    # them. A new number goes to autoheal (docker-compose.observability.yml) and the runbooks too.
+    stop_grace_period: 185s
     environment:
       <<: [*app-env, *data-plane-env, *llm-env]
       ORCHESTRATOR_ENVIRONMENT: ${ENVIRONMENT:-development}

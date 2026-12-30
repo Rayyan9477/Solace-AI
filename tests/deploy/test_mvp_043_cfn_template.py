@@ -49,7 +49,7 @@ def _written_file(t, path):
 def test_ingress_allows_only_http_and_https(cfn_template):
     sg = cfn_template["Resources"]["SecurityGroup"]["Properties"]
     ports = sorted((r["IpProtocol"], r["FromPort"], r["ToPort"]) for r in sg["SecurityGroupIngress"])
-    assert ports == [("tcp", 80, 80), ("tcp", 443, 443), ("udp", 443, 443)]
+    assert ports == [("tcp", 80, 80), ("tcp", 443, 443)]      # Caddy serves no HTTP/3, so nothing answers on UDP
     assert all(r["CidrIp"] == {"Ref": "AllowedHttpCidr"} for r in sg["SecurityGroupIngress"])
     # the certificate check of the ACME server comes from anywhere, on port 80
     assert cfn_template["Parameters"]["AllowedHttpCidr"]["Default"] == "0.0.0.0/0"
@@ -69,7 +69,7 @@ def test_stable_address_and_optional_dns(cfn_template):
     names = [json.dumps(r["Properties"]["Name"]) for r in records]
     assert sorted(names) == sorted(json.dumps(n) for n in (
         {"Ref": "DomainName"}, {"Fn::Sub": "api.${DomainName}"}, {"Fn::Sub": "auth.${DomainName}"},
-        {"Fn::Sub": "grafana.${DomainName}"}))
+        {"Fn::Sub": "grafana.${DomainName}"}, {"Fn::Sub": "jaeger.${DomainName}"}))
     assert all(r["Properties"]["Type"] == "A" and r["Properties"]["ResourceRecords"] == [{"Ref": "ElasticIp"}] for r in records)
     assert [cfn_template["Parameters"][p]["Default"] for p in ("DomainName", "HostedZoneId")] == ["", ""]
 
@@ -263,6 +263,9 @@ def test_the_thresholds_are_the_planned_ones(cfn_template):
     assert limits == [("CPUUtilization", "", 90, "GreaterThanThreshold"),
                       ("disk_used_percent", "/", 80, "GreaterThanThreshold"),
                       ("disk_used_percent", "/var/lib/docker", 80, "GreaterThanThreshold"),
+                      # an alarm mails once, so a disk that goes on filling needs more than one (WS-03.F11)
+                      ("disk_used_percent", "/var/lib/docker", 90, "GreaterThanThreshold"),
+                      ("disk_used_percent", "/var/lib/docker", 95, "GreaterThanThreshold"),
                       ("mem_used_percent", "", 90, "GreaterThanThreshold")]
     (cpu,) = (a for a in _alarms(cfn_template) if a["MetricName"] == "CPUUtilization")
     assert cpu["Period"] * cpu["EvaluationPeriods"] == 15 * 60
@@ -290,6 +293,8 @@ def test_the_agent_sends_exactly_what_the_alarms_read(cfn_template):
 def test_the_host_installs_and_starts_the_agent(cfn_template):
     script = _user_data(cfn_template)
     installed = {p for line in re.findall(r"dnf install -y (.+)", script) for p in line.split()}
+    # xargs, flock and pkill of the release gate and the host scripts: a small image of Amazon Linux lacks them
+    assert {"findutils", "util-linux", "procps-ng"} <= installed
     assert "amazon-cloudwatch-agent" in installed
     (start,) = re.findall(r"^/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl (.+)$", script, re.M)
     assert start == "-a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/solace-host.json"
@@ -309,7 +314,7 @@ def test_the_runbook_waits_until_the_agent_alarms_are_ok(cfn_template):
     prefix = re.search(r"--alarm-name-prefix (\S+)", command)[1]
     names = [n for n, r in cfn_template["Resources"].items() if r["Type"] == "AWS::CloudWatch::Alarm"]
     silent = [n for n in names if cfn_template["Resources"][n]["Properties"].get("TreatMissingData") == "breaching"]
-    assert len(silent) == 3 and "AlarmName" not in json.dumps(cfn_template["Resources"][silent[0]]["Properties"])
+    assert len(silent) == 5 and "AlarmName" not in json.dumps(cfn_template["Resources"][silent[0]]["Properties"])
     listed = [{"AlarmName": f"solace-staging-{n}-SYNTHETIC", "StateValue": "OK"} for n in names]     # CloudFormation names them
     assert all(a["AlarmName"].startswith(prefix) for a in listed)
     shown = jmespath.search(re.search(r'--query "([^"]+)"', command)[1], {"MetricAlarms": listed})
@@ -441,7 +446,7 @@ def test_the_teardown_stops_the_backup_agent(tmp_path):
 
 def test_the_host_replacement_names_the_files_for_the_backup_status():
     new_host = DEPLOY.split("**A new host on purpose**", 1)[1].split("\n## ", 1)[0]
-    assert new_host.index("`COMPOSE_FILE`") < new_host.index("docker compose run --rm backup status")
+    assert new_host.index("`COMPOSE_FILE`") < new_host.index("docker compose run --rm --quiet-build backup status")
 
 def test_the_teardown_unmounts_first_and_names_what_stays():
     # a mounted volume cannot be detached, and the snapshot holds everything the database held (D-24)
@@ -470,7 +475,7 @@ def test_the_guard_rules_are_there_and_name_every_subject():
     # because the cases below skip where cfn-guard is not installed
     for rule in ("only_the_web_ports_are_open", "no_other_ingress_rule_opens_a_port"):
         body = text.split(f"rule {rule} ", 1)[1].split("\nrule ", 1)[0]
-        for clause in ("IpProtocol IN ['tcp', 'udp']", "FromPort IN [80, 443]", "FromPort == ToPort"):
+        for clause in ("IpProtocol == 'tcp'", "FromPort IN [80, 443]", "FromPort == ToPort"):
             assert clause in body, (rule, clause)
 
 def test_cfn_guard_passes():
@@ -497,7 +502,7 @@ def _break(path, value):
     *(_break(("SecurityGroup", "Properties", "SecurityGroupIngress", 0, "IpProtocol"), p) for p in ("-1", -1, "icmp", "50")),
     *(_break(("Extra",), {"Type": "AWS::EC2::SecurityGroupIngress",
                           "Properties": {"IpProtocol": p, "FromPort": a, "ToPort": b, "CidrIp": "0.0.0.0/0"}})
-      for p, a, b in (("tcp", 80, 443), ("udp", 80, 443), ("-1", 80, 80), ("icmp", 80, 80), ("tcp", 443, 80))),
+      for p, a, b in (("tcp", 80, 443), ("udp", 80, 443), ("udp", 443, 443), ("-1", 80, 80), ("icmp", 80, 80), ("tcp", 443, 80))),
     _break(("Extra",), {"Type": "AWS::EC2::SecurityGroupIngress", "Properties": {"FromPort": 80, "ToPort": 80, "CidrIp": "0.0.0.0/0"}}),
     _break(("BackupBucket", "Properties", "PublicAccessBlockConfiguration", "BlockPublicPolicy"), False),
     _break(("ArtifactBucket", "Properties", "VersioningConfiguration", "Status"), "Suspended"),

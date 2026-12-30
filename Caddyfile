@@ -45,8 +45,11 @@
     # When read_body fires, Go cancels the request, and Caddy 2.8 answers a cancelled proxy request with an
     # empty 200. So each app proxy has flush_interval -1, which ignores that cancel: the client gets a 5xx.
     # A request that arrived whole is then also finished when its client leaves.
+    # Headers: 431 above 16 KB (up to 20 KB over HTTP/1.1). Caddy's own limit is 1 MB, and a few hundred requests with so
+    # much filled the memory of a service. An access token, also in the WebSocket subprotocol, has 1 to 2 KB (WS-13.F11).
     servers {
         protocols h1 h2
+        max_header_size 16KB
         timeouts {
             read_header 10s
             read_body 30s
@@ -91,6 +94,24 @@
     respond @control_characters 400
 }
 
+# One header of the request goes on to the service, although `request_header -*` takes all away: keep stands before that, and
+# the proxy reads {vars.<name>}. find_absent (also before the proxy) and pass_on (inside it) do the same, but send no empty
+# header when the client sent none: the service asks whether it is there at all.
+(keep) {
+    vars {args[0]} {http.request.header.{args[0]}}
+}
+(find_absent) {
+    import keep {args[0]}
+    map {vars.{args[0]}} {absent.{args[0]}} {
+        "" {args[0]}
+        default none
+    }
+}
+(pass_on) {
+    header_up {args[0]} {vars.{args[0]}}
+    header_up -{absent.{args[0]}}
+}
+
 (security_headers) {
     header {
         # HSTS for 6 months with preload (browsers ignore it on the plain-HTTP dev sites)
@@ -98,6 +119,30 @@
         X-Content-Type-Options "nosniff"
         Referrer-Policy "strict-origin-when-cross-origin"
         -Server
+    }
+}
+
+# The way to user-service: all of the auth site, and the sign-in of the clinicians' page on the API site.
+(user_service) {
+    route {
+        import never_routed
+        reverse_proxy user-service:8001 {
+            health_uri /live
+            health_interval 10s
+            health_timeout 5s
+            health_fails 3
+            health_passes 1
+            lb_try_duration 10s
+            lb_try_interval 250ms
+            lb_retry_match expression false  # see the crisis alerts
+            flush_interval -1
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
+                keepalive 60s
+                keepalive_idle_conns_per_host 32
+            }
+        }
     }
 }
 
@@ -112,29 +157,79 @@
         max_size 1MB
     }
 
-    # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician acknowledge
-    # and resolve routes are served by notification-service; nothing else of its API is public. Caddy
-    # sorts this path-matched route ahead of the catch-all below, and it has its own never_routed.
-    route /api/v1/notifications/crisis-alerts/* {
+    # Crisis alerts (IF-09, MVP-042): the one-time acknowledgement link and the clinician list, acknowledge and
+    # resolve routes are served by notification-service; nothing else of its API is public. The same paths are the
+    # public_paths of its SPEC: it limits and opens to browsers only those (WS-13.F11). Caddy sorts this
+    # path-matched route ahead of the catch-all below, and it has its own never_routed.
+    # The matcher ignores the case and cleans the path, but the path goes on as it was sent, and the service limits
+    # only what is spelled exactly. So any other spelling ends here. A body of 30000 bytes or more never gets to the
+    # service, which allows 8 KB: it could fill its memory, and the service answers a slightly larger one with CORS.
+    # One of unknown length goes on, up to 128 KB. That is what the limiter reads and drops while it holds a refusal back
+    # (_MAX_HELD_BODY_BYTES in solace_security): with a lower limit here, the edge answers a flood of such bodies at once, and
+    # that took the crisis pager its time.
+    # Only the headers that the service reads go on, because thousands of small ones cost the pager its time and memory. That
+    # ends WebSockets here too: the limiter counts HTTP only, and without its Upgrade header the request is an ordinary one.
+    @crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*
+    route @crisis_alerts {
         import never_routed
-        handle /api/v1/notifications/crisis-alerts/* {
-            reverse_proxy notification-service:8003 {
-                health_uri /live
-                health_interval 10s
-                health_timeout 5s
-                health_fails 3
-                health_passes 1
-                lb_try_duration 10s
-                lb_try_interval 250ms
-                flush_interval -1
-                transport http {
-                    dial_timeout 5s
-                    response_header_timeout 30s
-                    keepalive 60s
-                    keepalive_idle_conns_per_host 32
-                }
+        @other_spelling not vars_regexp {path} ^/api/v1/notifications/crisis-alerts(/|$)
+        respond @other_spelling 404
+        @too_large header_regexp Content-Length ^([3-9]\d|\d{3,})\d{3}$
+        respond @too_large 413
+        request_body {
+            max_size 128KiB
+        }
+        import find_absent Authorization
+        import find_absent Origin
+        import find_absent Access-Control-Request-Method
+        import find_absent Access-Control-Request-Headers
+        import keep Content-Type
+        import keep X-Request-ID
+        import keep X-Correlation-ID
+        vars Host {hostport}
+        # here and not only in the proxy: otherwise Caddy keeps them, and a copy, as long as the request waits for its answer
+        request_header -*
+        reverse_proxy notification-service:8003 {
+            header_up -*
+            header_up Host {vars.Host}
+            header_up X-Forwarded-For {remote_host}
+            header_up Content-Type {vars.Content-Type}
+            header_up X-Request-ID {vars.X-Request-ID}
+            header_up X-Correlation-ID {vars.X-Correlation-ID}
+            import pass_on Authorization
+            import pass_on Origin
+            import pass_on Access-Control-Request-Method
+            import pass_on Access-Control-Request-Headers
+            health_uri /live
+            health_interval 10s
+            health_timeout 5s
+            health_fails 3
+            health_passes 1
+            lb_try_duration 10s
+            lb_try_interval 250ms
+            # Repeat only what never reached the service. By default a failed GET is sent again for 10 s, also when it failed
+            # by its own malformed body: that made 41 requests of one.
+            lb_retry_match expression false
+            flush_interval -1
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
+                keepalive 60s
+                keepalive_idle_conns_per_host 32
             }
         }
+    }
+
+    # The page on which a clinician acknowledges an alert by its id is one of the crisis-alert paths. It may ask its own origin
+    # only (connect-src 'self'), so its sign-in goes through here too: these three routes, as POST and spelled exactly like
+    # this. Everything else of user-service stays on the auth site (WS-13.F12).
+    @clinician_sign_in {
+        method POST
+        path /api/v1/auth/login /api/v1/auth/mfa/verify /api/v1/auth/logout
+        vars_regexp {path} ^/api/v1/auth/(login|mfa/verify|logout)$
+    }
+    route @clinician_sign_in {
+        import user_service
     }
 
     route {
@@ -147,6 +242,7 @@
             health_passes 1
             lb_try_duration 10s
             lb_try_interval 250ms
+            lb_retry_match expression false  # see the crisis alerts
             flush_interval -1
             # A turn has ORCHESTRATOR_TURN_TIMEOUT_SECONDS (20), but a batch of 10 messages may take 105 s
             # (docs/api/orchestrator.md), and an edge that gives up earlier loses its crisis replies.
@@ -169,25 +265,7 @@
         max_size 1MB
     }
 
-    route {
-        import never_routed
-        reverse_proxy user-service:8001 {
-            health_uri /live
-            health_interval 10s
-            health_timeout 5s
-            health_fails 3
-            health_passes 1
-            lb_try_duration 10s
-            lb_try_interval 250ms
-            flush_interval -1
-            transport http {
-                dial_timeout 5s
-                response_header_timeout 30s
-                keepalive 60s
-                keepalive_idle_conns_per_host 32
-            }
-        }
-    }
+    import user_service
 }
 
 # ---- Observability dashboards (basic-auth protected) ----------------------

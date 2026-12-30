@@ -36,13 +36,25 @@ class CompressionType(str, Enum):
     ZSTD = "zstd"
 
 
+# D-24: an erasure deletes nothing in Kafka, so this is how long an event outlives its user.
+USER_EVENT_RETENTION_MS = 604800000  # 7 days
+
+
 class TopicConfig(BaseModel):
-    """Configuration for a Kafka topic."""
+    """Configuration for a Kafka topic.
+
+    Kafka deletes whole segments, by their last event, so an event can live for ``retention_ms`` plus ``segment_ms``.
+    """
 
     name: str = Field(..., min_length=1, max_length=249)
     partitions: int = Field(default=4, ge=1, le=256)
     replication_factor: int = Field(default=3, ge=1, le=5)
-    retention_ms: int = Field(default=7776000000, ge=-1)  # 90 days, -1 for infinite
+    retention_ms: int = Field(default=USER_EVENT_RETENTION_MS, ge=-1)  # -1 for infinite
+    segment_ms: int = Field(default=21600000, ge=1)  # 6 hours
+    # A cap for each partition, beside the time: the broker is on the disk of the database (WS-03.F11). It deletes the oldest
+    # events, also when nobody has read them, so None (no cap) is for whatever must not be lost.
+    retention_bytes: int | None = Field(default=None, ge=1)
+    segment_bytes: int = Field(default=33554432, ge=1048576)  # 32 MB; asked for only with a cap
     cleanup_policy: str = Field(default="delete")
     min_insync_replicas: int = Field(default=2, ge=1)
 
@@ -86,23 +98,26 @@ class SolaceTopic(str, Enum):
         raise ValueError(f"Unknown topic: {value}")
 
 
-# The one registry of topics: ``ensure_topics`` creates what is missing, and never alters a topic that exists.
-# D-24: the crisis and user topics keep 7 days (604800000 ms).
+# The one registry of topics: ``ensure_topics`` creates what is missing. Of a topic that exists it changes only a longer
+# retention. Every topic with events of users keeps them for ``USER_EVENT_RETENTION_MS`` at most (WS-06.F10). Nothing is
+# published to ``solace.audit``. A new topic gets its cap when it is created; an existing one keeps its size.
+# The crises and the erasures (``solace.safety``, ``solace.users``) have none, and keep all of their 7 days.
+_CAP = 134217728  # 128 MB a partition
 TOPIC_CONFIGS: dict[SolaceTopic, TopicConfig] = {
-    SolaceTopic.SESSIONS: TopicConfig(name="solace.sessions", partitions=4),
-    SolaceTopic.ASSESSMENTS: TopicConfig(name="solace.assessments", partitions=4),
-    SolaceTopic.THERAPY: TopicConfig(name="solace.therapy", partitions=2),
-    SolaceTopic.SAFETY: TopicConfig(name="solace.safety", partitions=4, retention_ms=604800000),
-    SolaceTopic.MEMORY: TopicConfig(name="solace.memory", partitions=4),
-    SolaceTopic.ANALYTICS: TopicConfig(name="solace.analytics", partitions=2),
-    SolaceTopic.PERSONALITY: TopicConfig(name="solace.personality", partitions=2),
-    SolaceTopic.MESSAGES: TopicConfig(name="solace.messages", partitions=4),
-    SolaceTopic.SYSTEM: TopicConfig(name="solace.system", partitions=2),
-    SolaceTopic.NOTIFICATIONS: TopicConfig(name="solace.notifications", partitions=2),
+    SolaceTopic.SESSIONS: TopicConfig(name="solace.sessions", partitions=4, retention_bytes=_CAP),
+    SolaceTopic.ASSESSMENTS: TopicConfig(name="solace.assessments", partitions=4, retention_bytes=_CAP),
+    SolaceTopic.THERAPY: TopicConfig(name="solace.therapy", partitions=2, retention_bytes=_CAP),
+    SolaceTopic.SAFETY: TopicConfig(name="solace.safety", partitions=4),
+    SolaceTopic.MEMORY: TopicConfig(name="solace.memory", partitions=4, retention_bytes=_CAP),
+    SolaceTopic.ANALYTICS: TopicConfig(name="solace.analytics", partitions=2, retention_bytes=_CAP),
+    SolaceTopic.PERSONALITY: TopicConfig(name="solace.personality", partitions=2, retention_bytes=_CAP),
+    SolaceTopic.MESSAGES: TopicConfig(name="solace.messages", partitions=4, retention_bytes=_CAP),
+    SolaceTopic.SYSTEM: TopicConfig(name="solace.system", partitions=2, retention_bytes=_CAP),
+    SolaceTopic.NOTIFICATIONS: TopicConfig(name="solace.notifications", partitions=2, retention_bytes=_CAP),
     SolaceTopic.AUDIT: TopicConfig(
         name="solace.audit", partitions=4, retention_ms=-1, cleanup_policy="compact",
     ),
-    SolaceTopic.USERS: TopicConfig(name="solace.users", partitions=2, retention_ms=604800000),
+    SolaceTopic.USERS: TopicConfig(name="solace.users", partitions=2),
 }
 
 

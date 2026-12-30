@@ -50,6 +50,8 @@ GATE_ACCOUNT: Final = "253025918446"
 GATE_ENVIRONMENTS: Final = ("staging", "production")
 GATE_RUNS: Final = 2
 GATE_WAVE: Final = "5"
+#: two full runs; an estimate until a rehearsal has measured them (AUD-WS-05-2). The document takes at most 48
+TIMEOUT_HOURS: Final = 24
 DOCUMENT: Final = "AWS-RunShellScript"
 DEFAULT_OUT: Final = Path.home() / "solace-release"
 POLL_SECONDS: Final = 60
@@ -58,6 +60,26 @@ _POLICIES = ("SolaceStagingDeployerForMedCodexLocal, SolaceStagingRolesForMedCod
              "SolaceStagingHostForMedCodexLocal", "solace-staging-boundary")
 _UV = "/usr/local/bin/uv"
 _HOST_DIR = "/opt/solace-release"
+_LOCK = "/run/solace-release-gate.lock"
+#: one strict stack wants about 8 GB, and the tests around it some more
+_FREE_KB = 12 * 1024 * 1024
+#: the gate ends itself so long before AWS does: what AWS ends has no time to clean up
+_SPARE_SECONDS = 1800
+#: the containers of the host, and which of them a gate has made: tests/e2e, tests/deploy and tests/bootstrap start compose projects solace-<name>,
+#: and what runs an image of a gate keeps that image. The projects solace and solace-drill are the product and its drill.
+_CONTAINERS = """docker ps -a --format '{{.ID}}|{{.Label "com.docker.compose.project"}}|{{.Image}}|{{.Names}}' | awk -F'|' """
+_OF_A_GATE = r'$2 != "solace" && $2 != "solace-drill" && ($2 ~ /^solace-/ || $3 ~ /^solace\/[^:]*:gate-/ || $4 ~ /^solace-e2e-/)'
+_OF_A_PROJECT = """--filter label=com.docker.compose.project --format '{{.Name}}|{{.Label "com.docker.compose.project"}}' | awk -F'|' """
+#: what a gate leaves behind on the host: its stacks, its images, its folder, its archive. Nothing here may reach the project
+#: solace, whose stopped containers and volumes stay. deploy.md, "When a gate was cut off", has the same lines.
+CLEAN_UP: Final = (
+    "docker ps -aq --filter name=solace-e2e- | xargs -r docker rm -f -v >/dev/null",
+    f"{_CONTAINERS}'{_OF_A_GATE} {{print $1}}' | xargs -r docker rm -f -v >/dev/null",
+    *(f"docker {kind} ls {_OF_A_PROJECT}'$2 ~ /^solace-/ && $2 != \"solace-drill\" {{print $1}}' | xargs -r docker {kind} rm >/dev/null"
+      for kind in ("volume", "network")),
+    "docker images --filter reference='solace/*:gate-*' --format '{{.Repository}}:{{.Tag}}' | xargs -r docker rmi >/dev/null",
+    f"rm -rf {_HOST_DIR} /tmp/{'?' * 40}.zip",  # noqa: S108 - the archive of a gate, on the host
+)
 _COUNTED = ("tests", "failures", "errors", "skipped")
 _WAITING = ("Pending", "InProgress", "Delayed", "Cancelling")
 
@@ -222,41 +244,89 @@ def _results(rev: str, attempt: str) -> str:
     return f"gate/{_rev(rev)}/results/{_checked(attempt, r'[0-9a-f]{32}', 'the attempt')}/"
 
 
-def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environment: str = "production") -> list[str]:
+def _late(timeout_hours: int) -> str:
+    """Why a gate ended itself, and what helps."""
+    return "the time of the gate is over" + (". Repeat it with -TimeoutHours 48" if timeout_hours < 48 else
+                                             ", and 48 hours are the most that AWS allows. Ask the person who helps you")
+
+
+def host_commands(rev: str, bucket: str, *, sha256: str, attempt: str, environment: str = "production",
+                  timeout_hours: int = TIMEOUT_HOURS) -> list[str]:
     """The shell lines the host runs as root. ``set -eu`` first: the first failure ends the command."""
     _rev(rev)
     _checked(bucket, r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", "the bucket name")
     _checked(sha256, r"[0-9a-f]{64}", "the checksum")
     _checked(environment, "|".join(GATE_ENVIRONMENTS), "the environment")
     archive, release = f"/tmp/{rev}.zip", f"{_HOST_DIR}/{rev}"
+    results = f"s3://{bucket}/{_results(rev, attempt)}"
+    late = f"stop '{_late(timeout_hours)}'"
     return [
         "set -eu",
         "export HOME=/root",
-        "test -f /opt/solace-staging-ready || { echo 'STOP: /opt/solace-staging-ready is missing' >&2; exit 3; }",
+        "SAID= AT=",
+        # AWS shows the first 8,000 characters of the error output only, and one build writes more: the reason of a stop goes to the bucket too
+        f"stop() {{ SAID=1; echo \"STOP: $1\" >&2; echo \"STOP: $1\" | aws s3 --region {GATE_REGION} cp - {results}stop.txt --only-show-errors || "
+        "echo 'the reason could not be sent to the bucket' >&2; }",
+        "test -f /opt/solace-staging-ready || { stop '/opt/solace-staging-ready is missing'; exit 3; }",
+        # everything that this shell starts holds the lock too, so it is free only when the whole gate is gone. The host script holds
+        # it while it starts the product
+        f"exec 9>{_LOCK}",
+        "flock -n 9 || { stop 'another release gate runs on this host, or the product is being started. Wait until it ends'; exit 3; }",
+        # the end-to-end suites start a second strict stack, and the host has no memory for two
+        "STACK=$(docker ps -q --filter label=com.docker.compose.project=solace) || { stop 'docker does not answer on this host'; exit 1; }",
+        "test -z \"$STACK\" || { stop 'the stack runs on this host. Stop the services in order "
+        "(docs/runbooks/deploy.md), then everything with docker compose stop'; exit 3; }",
+        f"UNTIL=$(($(date +%s) + {timeout_hours * 3600 - _SPARE_SECONDS}))",
+        f"clean_up() {{ cd /; {'; '.join(CLEAN_UP)}; }}",
+        # an earlier gate that was cut off still has its memory. An image or a volume that stays costs room only, and does not end this one
+        "set +e; clean_up; set -e",
+        f"OLD=$({_CONTAINERS}'{_OF_A_GATE} {{print $4}}' | paste -s -d ' ' - | cut -c1-150)",
+        "test -z \"$OLD\" || { stop \"docker cannot remove what an earlier gate left on this host: $OLD. Restart the host, then repeat the gate\"; exit 3; }",
+        f"test ! -e {_HOST_DIR} || {{ stop 'the folder of an earlier gate cannot be removed: {_HOST_DIR}'; exit 3; }}",
+        f"awk '/^MemAvailable:/ && $2 >= {_FREE_KB} {{ enough = 1 }} END {{ exit !enough }}' /proc/meminfo || "
+        "{ stop \"less than 12 GB of memory is free on this host, and the gate starts a whole stack. "
+        "What still runs: $(docker ps --format '{{.Names}}' | paste -s -d ' ' - | cut -c1-150)\"; exit 3; }",
+        # what a broken gate has so far tells why; `run` uploads by itself when it ends
+        "finish() { code=$?; trap '' INT TERM HUP; set +e; if [ $code = 0 ] || [ -n \"$SAID\" ]; then :; "
+        f"elif [ $code = 124 ] || [ $(date +%s) -ge $UNTIL ]; then {late}; "
+        f"elif [ ! -e {release}/results/summary.json ]; then stop \"the gate broke off while $AT. The end of its output (ssm-output) tells why\"; fi; "
+        f"[ $code = 0 ] || [ ! -d {release}/results ] || aws s3 --region {GATE_REGION} cp --recursive {release}/results {results} --only-show-errors; "
+        "clean_up; exit $code; }",
+        "trap finish EXIT",
+        "trap 'exit 1' INT TERM HUP",
+        # /tmp of Amazon Linux is memory, and the runs keep whole backups in their temporary folders
+        f"export TMPDIR={_HOST_DIR}/tmp",
+        "AT='it fetched the archive of the commit'",
+        f"mkdir -p {_HOST_DIR}/tmp {release}",
         f"aws s3 cp s3://{bucket}/artifacts/{rev}.zip {archive} --region {GATE_REGION}",
         # whoever holds the deployer's keys can write to the bucket: compare before anything is unpacked
         f"echo '{sha256}  {archive}' | sha256sum -c -",
-        f"rm -rf {release}",
-        f"mkdir -p {release}",
         f"unzip -q {archive} -d {release}",
         f"cd {release}",
+        "AT='it installed the Python packages'",
         f"{_UV} venv .venv --python python3.12",
         f"{_UV} pip sync --python .venv/bin/python --require-hashes requirements-dev.lock",
+        # the suites run the images that are built and probed here, and leave the tag of the host's own stack (dev) alone
+        f"export SOLACE_IMAGE_TAG=gate-{rev[:7]}",
+        "AT='it built the images'",
         f".venv/bin/python scripts/ci/build_images.py --all --tag gate-{rev[:7]} --context . --probe",
-        f".venv/bin/python scripts/test/release_gate.py run --environment {environment} --runs {GATE_RUNS} "
-        f"--out results --rev {rev} --archive {archive} --upload-to s3://{bucket}/{_results(rev, attempt)}",
+        # `timeout 0` would be no limit
+        f"LEFT=$((UNTIL - $(date +%s))); [ $LEFT -gt 60 ] || {{ {late}; exit 3; }}",
+        "AT='it ran the suites'",
+        f"timeout --kill-after=60 $LEFT .venv/bin/python scripts/test/release_gate.py run --environment {environment} --runs {GATE_RUNS} "
+        f"--out results --rev {rev} --archive {archive} --upload-to {results}",
     ]
 
 
 def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str, attempt: str,
-                         environment: str = "production", timeout_hours: int = 8) -> dict[str, Any]:
+                         environment: str = "production", timeout_hours: int = TIMEOUT_HOURS) -> dict[str, Any]:
     if not 1 <= timeout_hours <= 48:  # the document takes at most 48 hours
         raise ValueError("timeout_hours must be from 1 to 48")
     return {
         "DocumentName": DOCUMENT,
         "InstanceIds": [instance_id],
         "Parameters": {"commands": host_commands(rev, bucket, sha256=sha256, attempt=attempt,
-                                                 environment=environment),
+                                                 environment=environment, timeout_hours=timeout_hours),
                        "executionTimeout": [str(timeout_hours * 3600)]},
         # the inline output is cut at 24,000 characters
         "OutputS3BucketName": bucket,
@@ -264,12 +334,20 @@ def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str
     }
 
 
-def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int, sleep: Callable[[float], None]) -> str:
+def _reasons(text: str) -> list[str]:
+    return [line for line in text.splitlines() if re.fullmatch(r"STOP: [ -~]{1,300}", line)]
+
+
+def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int, sleep: Callable[[float], None],
+          stops: list[str] | None = None, late: str = "") -> str:
+    """The last status of the command. ``stops`` gets the reasons that the host gave for a stop of its own, as far as AWS shows them, and
+    ``late`` when the host ended the command for its time."""
     status, errors = "unknown", 0
     for _ in range(timeout_s // POLL_SECONDS + 1):
         sleep(POLL_SECONDS)
         try:
-            status = clients.ssm.get_command_invocation(CommandId=command, InstanceId=instance)["Status"]
+            answer = clients.ssm.get_command_invocation(CommandId=command, InstanceId=instance)
+            status = answer["Status"]
         except Exception as error:  # the invocation appears a little after the send; a poll may be throttled
             errors += 1
             if errors >= 10:
@@ -278,6 +356,8 @@ def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int, 
             continue
         errors = 0
         if status not in _WAITING:
+            if stops is not None:       # texts of host_commands; every other line of the host could hold anything
+                stops += _reasons(answer.get("StandardErrorContent", "")) or ([f"STOP: {late}"] if late and answer.get("ResponseCode") == 124 else [])
             return status
     return status
 
@@ -309,7 +389,7 @@ def _green(summary: Any, rev: str, environment: str) -> bool:
         return False
 
 
-def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_hours: int = 8,
+def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_hours: int = TIMEOUT_HOURS,
            environment: str = "production", out: Path = DEFAULT_OUT, sleep: Callable[[float], None] = time.sleep) -> int:
     """Ship the commit, run the gate on the host, fetch the results. 0 only for two green runs of equal size."""
     _rev(rev)
@@ -338,9 +418,12 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
         ))["Command"]["CommandId"]
         print(f"command {command} sent; output under gate/{rev}/ssm-output/")
         # an hour more than the host's own limit, for the delivery and the upload of the output
-        status = _wait(clients, command, instance, timeout_s=(timeout_hours + 1) * 3600, sleep=sleep)
+        stops: list[str] = []
+        status = _wait(clients, command, instance, timeout_s=(timeout_hours + 1) * 3600, sleep=sleep, stops=stops, late=_late(timeout_hours))
         target = out / rev / command  # a new folder here too: no summary of an earlier command is ever read
         _download(clients, bucket, _results(rev, attempt), target)
+        if (reason := target / "stop.txt").is_file():
+            stops += _reasons(reason.read_text(encoding="utf-8", errors="replace"))
         summary_file = target / "summary.json"
         summary = json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.is_file() else None
     except Exception as error:
@@ -349,6 +432,13 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
     passed = status == "Success" and _green(summary, rev, environment)
     counts = [tuple(r.get(key) for key in _COUNTED) for r in (summary or {}).get("runs", [])]
     print(f"command status {status}; ({', '.join(_COUNTED)}) per run: {counts}; results in {target}")
+    for line in dict.fromkeys(stops):
+        print(f"the host says: {line}")
+    if status not in ("Success", "Failed"):
+        print(f"The command {command} did not end by itself. It may still run on the host, or have left a whole stack there. Look on the host, as root, "
+              "with docs/runbooks/deploy.md, \"When a gate was cut off\". Only when no gate runs any more:")
+        for line in CLEAN_UP:
+            print(f"  {line}")
     print("GATE PASSED" if passed else "GATE FAILED")
     return 0 if passed else FAILED
 
@@ -585,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--rev", required=True)
         parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     rem.add_argument("--environment", choices=GATE_ENVIRONMENTS, default="production")
-    rem.add_argument("--timeout-hours", type=int, choices=range(1, 49), default=8, metavar="N")
+    rem.add_argument("--timeout-hours", type=int, choices=range(1, 49), default=TIMEOUT_HOURS, metavar="N")
     gate.add_argument("--environment", choices=GATE_ENVIRONMENTS, required=True)
     gate.add_argument("--runs", type=int, choices=range(1, 11), default=GATE_RUNS, metavar="N")
     gate.add_argument("--out", type=Path, required=True)

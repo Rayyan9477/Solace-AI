@@ -237,6 +237,7 @@ class NotificationChannel(ABC):
         *,
         max_attempts: int | None = None,
         attempt_timeout_seconds: float | None = None,
+        total_timeout_seconds: float | None = None,
     ) -> DeliveryResult:
         """
         Send notification with retry logic.
@@ -249,6 +250,8 @@ class NotificationChannel(ABC):
             metadata: Optional delivery metadata
             max_attempts: Attempts in total (default: the configured retries plus one)
             attempt_timeout_seconds: Wall-clock bound of each attempt (default: none)
+            total_timeout_seconds: Wall-clock bound of all attempts with their pauses (default: none). The attempt in
+                hand is cut off, and none begins after it
 
         Returns:
             DeliveryResult with delivery status; after a failure ``error_message`` is the class
@@ -266,10 +269,15 @@ class NotificationChannel(ABC):
         task = asyncio.current_task()
         cancels = task.cancelling() if task else 0
         last_error: str | None = None
+        deadline = None if total_timeout_seconds is None else time.monotonic() + total_timeout_seconds
         for attempt in range(attempts):
+            limit = attempt_timeout_seconds
+            if deadline is not None:
+                left = max(0.0, deadline - time.monotonic())
+                limit = left if limit is None else min(limit, left)
             try:
                 result = await asyncio.wait_for(
-                    self._deliver(recipient, subject, body, html_body, metadata or {}), attempt_timeout_seconds)
+                    self._deliver(recipient, subject, body, html_body, metadata or {}), limit)
                 logger.info("notification_delivered", channel=self.channel_type.value, attempt=attempt + 1)
                 if task and task.cancelling() > cancels:
                     # EmailChannel returns a delivery that was cancelled after the relay accepted it. The
@@ -286,7 +294,10 @@ class NotificationChannel(ABC):
                 logger.warning("notification_delivery_failed", channel=self.channel_type.value,
                              attempt=attempt + 1, error_type=last_error)
                 if attempt < attempts - 1:
-                    await asyncio.sleep(self._config.retry_delay_seconds * (attempt + 1))
+                    pause = self._config.retry_delay_seconds * (attempt + 1)
+                    if deadline is not None and time.monotonic() + pause >= deadline:
+                        break
+                    await asyncio.sleep(pause)
 
         return DeliveryResult(
             channel_type=self.channel_type,

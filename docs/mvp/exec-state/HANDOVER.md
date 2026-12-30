@@ -2,7 +2,15 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-> **Final round RUNNING (2026-12-29, 19:15 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`). The fixes of the final round are NOT landed; they are saved as patches. Do not apply the patches in `pending/` or `wip/` that have landed.
+> **Final round LANDED (2026-12-30, 01:30 UTC), 21 of 22 fix lanes. This block is newer than everything below.** The branch has all of W0 to W5 and these lanes (tree `c87f12c` of `w4fix`). Every patch in `pending/` and `wip/` has landed except the one of WS-12.F8. Never apply a landed one again.
+>
+> - **Running:** WS-12.F8 (ages in other spellings in the crisis word list; worktree `ws12f8`, base `d6ba703`, run `wf_fd27dda8-662`, brief `briefs/WS-12.F8-brief.md`). It changes only `docs/CLINICAL-VALIDATION.md`, `src/solace_clinical/` and `tests/clinical/`.
+> - **At its join (controller):** the texts of WS-12.F7's hand-off 1 (CLINICAL-VALIDATION 11.7 and 11.10 item 4, YAML comments; exact words in `reports/WS-12.F7-report.md`) and question 13 of 11.12, then `PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"`; the clinical groups; `tests/clinical/test_screen_text_properties.py` once on a quiet machine; the crisis parts live.
+> - **After it:** rehearse the release gate on local Docker (commands in `reports/WS-05.F5-report.md`) and set TIMEOUT_HOURS from the measured time.
+> - **Release order:** therapy-service before or with the orchestrator; memory-service, migrate and orchestrator together; analytics-service before or with the orchestrator and with user-service; notification-service with `docker-compose.prod.yml` and the Caddyfile (strict needs `CORS_ALLOWED_ORIGINS`). The packages date of the pg-backup image is at most 30 days old, and that image can only be built where the Alpine mirror is reachable.
+> - **Owner only:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15 (X-17); X-05; X-06; X-15 and X-04 after the launch. No pull request, no AWS run, no clinical sign-off for now.
+
+> **(older) Final round RUNNING (2026-12-29, 19:15 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`). The fixes of the final round are NOT landed; they are saved as patches. Do not apply the patches in `pending/` or `wip/` that have landed.
 >
 > - **Joined and tested, not landed** (worktree `w4fix`, HEAD `d6ba703`, `wip/full/w4fix.patch`), 16 of 22 fix lanes: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6, WS-09.F7 (LLM on Bedrock), WS-06.F10 (events: 7 days, last flush, dead-letter command), WS-09.F6 (missing tests), WS-15.F7 (`82ed5b0`), WS-13.F11 (`c83431c`), WS-01.F6 (image security, `3d1084e`, `1ddd075`), WS-11.F7 (session events, `5f6994e`), WS-12.F6 (word list 1.2, `5e42f67`; its merge tests are running). Merge tests of all but WS-12.F6 green. The controller's time limit cut one test run (tests/deploy): rerun it in full.
 > - **Early live run of the joined tree `5f6994e`:** strict 147 passed, 1 failed (an outdated list in a test, corrected in `3090baf`, still to be shown live); dev 60 passed.

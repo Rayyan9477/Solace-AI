@@ -159,7 +159,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
     revoker = SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15))
     failure_counter = overrides.pop("failure_counter", None) or InMemoryFailureCounter()
     factors = InMemoryMFARepository()
-    reset_store = overrides.pop("reset_store", None) or InMemoryPasswordResetTokenStore(account_tokens=account_tokens)
+    reset_store = overrides.pop("reset_store", None) or InMemoryPasswordResetTokenStore(
+        account_tokens=account_tokens, oauth_accounts=overrides.get("oauth_account_repository") or oauth_accounts)
     reset_mailer = overrides.pop("reset_mailer", None) or RecordingResetMailer()
     state = IdentityTestState(
         stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
@@ -181,7 +182,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
         password_reset_store=reset_store, reset_mailer=reset_mailer,
         password_reset=PasswordResetService(
             reset_store, overrides.get("user_repository") or users, passwords, revoker, reset_mailer,
-            oauth_account_repository=overrides.get("oauth_account_repository") or oauth_accounts),
+            oauth_account_repository=overrides.get("oauth_account_repository") or oauth_accounts,
+            mfa_repository=overrides.get("mfa_repository") or factors),
     )
     for name, value in overrides.items():
         setattr(state, name, value)

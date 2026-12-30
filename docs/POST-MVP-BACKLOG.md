@@ -37,6 +37,7 @@ issue ID so traceability to `docs/MVP-ISSUES.md` is preserved.
 | mTLS | Istio service mesh with mutual TLS for service-to-service |
 | HashiCorp Vault | Secret rotation + auditable issuance for all service credentials |
 | Kubernetes | Migration off docker-compose for multi-AZ failover |
+| More than one orchestrator | Today exactly one process may run ([KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md) 3.9). First: a lock per chat that all processes share (a Postgres advisory lock) or sticky routing of a chat to one process, a mark in the thread registry for a session whose message is still being assessed, and a way to reach a WebSocket that another process holds. Then change `test_mvp_170_one_orchestrator_process_is_deployed` |
 | RPO < 1 min | Postgres streaming replica + WAL archiving to S3 |
 | RTO < 5 min | Hot standby region, automated failover |
 | Voice modality | Whisper-V3 ASR + emotion analysis + multimodal fusion live (today's mock vector replaced) |

@@ -3,6 +3,7 @@ Solace-AI Diagnosis Service - DSM-5-TR/HiTOP Differential Generation.
 Generates clinical hypotheses with confidence scores and dimensional mapping.
 """
 from __future__ import annotations
+import asyncio
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -14,7 +15,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from ..schemas import SymptomDTO, HypothesisDTO, SymptomType, SeverityLevel
-from .symptom_extractor import parse_llm_json
+from .symptom_extractor import count_lost_answer, parse_llm_json
 
 if TYPE_CHECKING:
     from services.shared.infrastructure.llm_client import UnifiedLLMClient
@@ -515,15 +516,20 @@ class DifferentialGenerator:
                 task_type="diagnosis",
                 max_tokens=600,
             )
+        except asyncio.CancelledError as e:
+            count_lost_answer(e)
+            raise
         except Exception as e:
             # Only the type is logged: the error's text may quote the answer.
             logger.warning("llm_differential_failed", error_type=type(e).__name__)
+            count_lost_answer(e)
             result.degraded.append("llm_unavailable")
             return []
         parsed = parse_llm_json(response)
         items = parsed.get("hypotheses") if isinstance(parsed, dict) else parsed
         if not isinstance(items, list):
             logger.warning("llm_differential_parse_failed")
+            count_lost_answer(None)
             result.degraded.append("llm_bad_response")
             return []
         given = {_plain(s.name): s.name for s in symptoms}

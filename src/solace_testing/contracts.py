@@ -21,7 +21,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Annotated, Any, TYPE_CHECKING
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID
 
@@ -417,7 +417,8 @@ class ContractFileRequest(BaseModel):
     method: str
     path: str
     headers_required: list[str] = Field(default_factory=list)
-    body_example: dict[str, Any] | None = None
+    # a list for a route whose body is a JSON array (/batch): never empty, or it would pin nothing
+    body_example: dict[str, Any] | Annotated[list[dict[str, Any]], Field(min_length=1)] | None = None
     path_example: dict[str, StrictStr | StrictInt] | None = None
     query_example: dict[str, StrictStr | StrictInt | StrictFloat | StrictBool] | None = None
 
@@ -759,6 +760,19 @@ def _path_pattern(template: str) -> re.Pattern[str]:
     return re.compile("".join("[^/]+" if _PLACEHOLDER.fullmatch(p) else re.escape(p) for p in parts))
 
 
+def _object_errors(where: str, body: Any, example: Mapping[str, Any]) -> list[str]:
+    """What ``body`` lacks of the object ``example``: every key with the same JSON type, a null one with any."""
+    if not isinstance(body, Mapping):
+        return [f"{where}: not a JSON object"]
+    errors = []
+    for key, expected in example.items():
+        if key not in body:
+            errors.append(f"{where}.{key}: missing")
+        elif expected is not None and _json_type(body[key]) != _json_type(expected):
+            errors.append(f"{where}.{key}: expected a JSON {_json_type(expected)}, got {_json_type(body[key])}")
+    return errors
+
+
 def assert_request_matches(contract: ContractFile | Mapping[str, Any],
                            request: httpx.Request | Mapping[str, Any]) -> None:
     """Check a consumer's request against its contract; raise AssertionError listing every mismatch.
@@ -769,7 +783,9 @@ def assert_request_matches(contract: ContractFile | Mapping[str, Any],
     (``{name}`` matches any one non-empty segment, whatever ``path_example`` says); every ``headers_required``
     header present and non-empty (names case-insensitive); every ``query_example`` key present in the query
     with a non-empty value; every ``body_example`` key present with the same JSON type (a null example value
-    accepts any type; a null ``body_example`` checks no body). Extra body keys and query keys are allowed.
+    accepts any type; a null ``body_example`` checks no body). A list ``body_example`` asks for a non-empty JSON
+    array whose items each have every key that all example items have, typed as in the first one; how many items
+    there are is free. Extra body keys and query keys are allowed.
     """
     if not isinstance(contract, ContractFile):
         contract = ContractFile.model_validate(contract)
@@ -787,15 +803,15 @@ def assert_request_matches(contract: ContractFile | Mapping[str, Any],
         if not any(value.strip() for value in query.get(name, [])):
             errors.append(f"query {name}: missing or empty")
     example = contract.request.body_example
-    if example is not None:
-        if not isinstance(body, Mapping):
-            errors.append("body: not a JSON object")
+    if isinstance(example, list):
+        shared = {key: value for key, value in example[0].items() if all(key in item for item in example)}
+        if not isinstance(body, list) or not body:
+            errors.append("body: not a JSON array with items")
         else:
-            for key, expected in example.items():
-                if key not in body:
-                    errors.append(f"body.{key}: missing")
-                elif expected is not None and _json_type(body[key]) != _json_type(expected):
-                    errors.append(f"body.{key}: expected a JSON {_json_type(expected)}, got {_json_type(body[key])}")
+            for number, item in enumerate(body):
+                errors += _object_errors(f"body[{number}]", item, shared)
+    elif example is not None:
+        errors += _object_errors("body", body, example)
     if errors:
         raise AssertionError(_report(f"{_label(contract)}: the request does not match the contract:", errors))
 

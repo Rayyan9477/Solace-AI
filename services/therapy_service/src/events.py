@@ -117,8 +117,8 @@ class InterventionCompletedEvent(DomainEvent):
     aggregate_type: str = "intervention"
 
     @classmethod
-    def create(cls, intervention_id: UUID, session_id: UUID, user_id: UUID, technique_name: str, engagement_score: float) -> InterventionCompletedEvent:
-        return cls(aggregate_id=intervention_id, user_id=user_id, payload={"session_id": str(session_id), "technique_name": technique_name, "engagement_score": engagement_score})
+    def create(cls, intervention_id: UUID, session_id: UUID, user_id: UUID, technique_name: str, engagement_score: float, *, modality: str = "cbt", correlation_id: UUID | None = None) -> InterventionCompletedEvent:
+        return cls(aggregate_id=intervention_id, user_id=user_id, correlation_id=correlation_id, payload={"session_id": str(session_id), "technique_name": technique_name, "engagement_score": engagement_score, "modality": modality})
 
 
 @dataclass

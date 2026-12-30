@@ -153,9 +153,10 @@ async def test_mvp_268_a_refusing_broker_backs_the_poller_off_without_churning_t
     poller = OutboxPoller(pub)
     await poller.start()
     await asyncio.sleep(1.0)
-    await poller.stop()
-    assert 2 <= len(store.claims_at) <= 4                         # 0.1 + 0.2 + 0.4 s waits fit in 1 s
-    assert store.releases <= 99 * len(topics) + 4                 # one batch for each topic, then one row per attempt
+    polled, released = len(store.claims_at), store.releases
+    await poller.stop()                                           # it flushes once more (WS-06.F10)
+    assert 2 <= polled <= 4                                       # 0.1 + 0.2 + 0.4 s waits fit in 1 s
+    assert released <= 99 * len(topics) + 4                       # one batch for each topic, then one row per attempt
     assert set(store.retry_limits) == {1}
     assert sum(r.retry_count for r in store._records.values()) == len(store.claims_at)
 

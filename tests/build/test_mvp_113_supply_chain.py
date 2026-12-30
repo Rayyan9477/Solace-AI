@@ -18,14 +18,24 @@ ROOT = Path(__file__).resolve().parents[2]
 TODAY = date(2026, 10, 20)
 
 
+@pytest.fixture(autouse=True)
+def _packages_of_today(monkeypatch):
+    """The gate wants fresh Alpine packages (WS-01.F6). No unit test may turn red because the days pass."""
+    from scripts.ci import supply_chain as sc
+
+    monkeypatch.setattr(sc, "packages_date", date.today)
+
+
 def test_mvp_113_gate_fails_unaccepted_and_expired_findings() -> None:
     from scripts.ci.supply_chain import Acceptance, Finding, gate
 
-    findings = [Finding("GHSA-aaaa", "pyjwt", "HIGH"), Finding("CVE-2026-1", "solace/user-service", "CRITICAL"),
+    findings = [Finding("GHSA-aaaa", "pyjwt", "HIGH"),
+                Finding("CVE-2026-1", "solace/user-service", "CRITICAL", package="debian:libc6"),
                 Finding("CVE-2026-2", "solace/user-service", "MEDIUM")]
-    accepted = [Acceptance("CVE-2026-1", "solace/user-service", "no fix upstream", "ops", date(2026, 11, 1))]
+    accepted = [Acceptance("CVE-2026-1", "solace/user-service", "no fix upstream", "ops", date(2026, 11, 1),
+                           "CRITICAL", ("debian:libc6",))]
     assert gate(findings, accepted, today=date(2026, 10, 20)) == ["GHSA-aaaa pyjwt HIGH"]
-    assert "CVE-2026-1 solace/user-service CRITICAL" in gate(findings, accepted, today=date(2026, 11, 2))
+    assert "CVE-2026-1 solace/user-service CRITICAL (debian:libc6)" in gate(findings, accepted, today=date(2026, 11, 2))
 
 
 def test_mvp_113_acceptances_expire_within_90_days() -> None:
@@ -169,10 +179,10 @@ def test_mvp_355_compose_images_are_digest_pinned_and_app_images_tagged() -> Non
 # --- the gate's pure functions ------------------------------------------------------------------------------
 
 
-def _accept(vid: str, target: str, days: int = 30):
+def _accept(vid: str, target: str, days: int = 30, severity: str = "", packages: tuple[str, ...] = ()):
     from scripts.ci.supply_chain import Acceptance
 
-    return Acceptance(vid, target, "reason", "owner", TODAY + timedelta(days=days))
+    return Acceptance(vid, target, "reason", "owner", TODAY + timedelta(days=days), severity, packages)
 
 
 def test_mvp_113_gate_matches_by_alias_and_canonical_package_name() -> None:
@@ -186,10 +196,13 @@ def test_mvp_113_gate_matches_by_alias_and_canonical_package_name() -> None:
 def test_mvp_113_gate_wildcard_accepts_images_only() -> None:
     from scripts.ci.supply_chain import Finding, gate
 
-    accepted = [_accept("CVE-1", "solace/*")]
-    images = [Finding("CVE-1", "solace/user-service", "HIGH"), Finding("CVE-1", "solace/migrate", "CRITICAL")]
+    accepted = [_accept("CVE-1", "solace/*", severity=s, packages=("debian:libc6",)) for s in ("HIGH", "CRITICAL")]
+    images = [Finding("CVE-1", "solace/user-service", "HIGH", package="debian:libc6"),
+              Finding("CVE-1", "solace/migrate", "CRITICAL", package="debian:libc6")]
     assert gate(images, accepted, TODAY) == []
     assert gate([Finding("CVE-1", "openssl", "UNKNOWN")], accepted, TODAY) == ["CVE-1 openssl UNKNOWN"]
+    one = [_accept("CVE-1", "solace/user-service", severity=s, packages=("debian:libc6",)) for s in ("HIGH", "CRITICAL")]
+    assert gate(images, one, TODAY) == ["CVE-1 solace/migrate CRITICAL (debian:libc6)"]
 
 
 def test_mvp_113_gate_rejects_an_entry_more_than_90_days_ahead() -> None:
@@ -211,6 +224,13 @@ def test_mvp_113_an_entry_is_dead_on_its_expiry_day() -> None:
     "accepted:\n  - {id: CVE-1, target: pyjwt, owner: o, expires: 2026-11-01}\n",
     "accepted:\n  - {id: CVE-1, target: pyjwt, reason: ' ', owner: o, expires: 2026-11-01}\n",
     "accepted:\n  - {id: CVE-1, target: pyjwt, reason: r, owner: o, expires: soon}\n",
+    # an entry for an image names the rating that was judged and the packages, each with its kind (WS-01.F6)
+    *(f"accepted:\n  - {{id: CVE-1, target: {target}, reason: r, owner: o, expires: 2026-11-01{more}}}\n"
+      for target, more in (("solace/*", ""), ("solace/migrate", ", packages: ['debian:libc6']"),
+                           ("solace/*", ", severity: HIGH"), ("solace/*", ", severity: HIGH, packages: []"),
+                           ("solace/*", ", severity: HIGH, packages: 'debian:libc6'"),
+                           ("solace/*", ", severity: HIGH, packages: [libc6]"),
+                           ("solace/*", ", severity: SEVERE, packages: ['debian:libc6']"))),
 ])
 def test_mvp_113_unreadable_acceptances_fail_closed(tmp_path: Path, text: str) -> None:
     from scripts.ci.supply_chain import SupplyChainError, load_acceptances
@@ -230,8 +250,8 @@ AUDIT_OK = {"dependencies": [
     {"name": "httpx", "version": "1.0", "vulns": []}]}
 TRIVY_SEVERITIES = {"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
 TRIVY_OK = {"SchemaVersion": 2, "Results": [
-    {"Target": "img (debian 12)", "Class": "os-pkgs", "Vulnerabilities": [
-        {"VulnerabilityID": "CVE-2", "PkgName": "openssl", "Severity": "CRITICAL"}]},
+    {"Target": "img (debian 12)", "Class": "os-pkgs", "Type": "debian", "Vulnerabilities": [
+        {"VulnerabilityID": "CVE-2", "PkgName": "openssl", "Severity": "CRITICAL", "Status": "affected"}]},
     {"Target": "Python", "Class": "lang-pkgs"}]}
 
 
@@ -239,7 +259,8 @@ def test_mvp_113_report_parsers_read_findings() -> None:
     from scripts.ci.supply_chain import Finding, parse_pip_audit, parse_trivy
 
     assert parse_pip_audit(json.dumps(AUDIT_OK)) == [Finding("PYSEC-1", "pyjwt", "UNKNOWN", ("CVE-9",))]
-    assert parse_trivy(json.dumps(TRIVY_OK), "solace/x") == [Finding("CVE-2", "solace/x", "CRITICAL")]
+    assert parse_trivy(json.dumps(TRIVY_OK), "solace/x") == [
+        Finding("CVE-2", "solace/x", "CRITICAL", package="debian:openssl")]
 
 
 @pytest.mark.parametrize("text", [
@@ -258,6 +279,7 @@ def test_mvp_113_unreadable_audit_reports_fail(text: str) -> None:
     "", "not json", "[]", "{}", '{"SchemaVersion": 2}', '{"SchemaVersion": 2, "Results": []}',
     '{"SchemaVersion": 2, "Results": [{"Target": "Python", "Class": "lang-pkgs"}]}',
     '{"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": [{"PkgName": "a"}]}]}',
+    '{"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": [{"VulnerabilityID": "a", "Severity": "HIGH"}]}]}',
 ])
 def test_mvp_113_unreadable_scan_reports_fail(text: str) -> None:
     from scripts.ci.supply_chain import SupplyChainError, parse_trivy
@@ -380,7 +402,7 @@ def test_mvp_113_scan_uses_a_pinned_trivy_without_the_docker_socket(tmp_path: Pa
                       ["docker", "build", "-f", "deploy/sops/Dockerfile", "-t", "solace/sops-tools:ci", "."]]
     saves = [c[-1] for c in calls if c[:2] == ["docker", "save"]]
     assert saves == [f"solace/{n}:ci" for n in sc.scanned_images()]
-    runs = [c for c in calls if c[:2] == ["docker", "run"]]
+    runs = [c for c in calls if c[:2] == ["docker", "run"] and "--input" in c]
     assert len(runs) == len(sc.scanned_images())
     for run in runs:
         assert sc.TRIVY_IMAGE in run and not any("docker.sock" in a for a in run)
@@ -403,8 +425,8 @@ def test_mvp_113_a_finding_that_gates_survives_the_scan(
         # as Trivy's pkg/result/filter.go: no severity becomes UNKNOWN, then what --severity does not name is dropped
         rated = severity or "UNKNOWN"
         wanted = cmd[cmd.index("--severity") + 1].split(",") if "--severity" in cmd else TRIVY_SEVERITIES
-        vulns = [{"VulnerabilityID": "CVE-9", "Severity": rated}] if rated in wanted else []
-        report = {"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Vulnerabilities": vulns}]}
+        vulns = [{"VulnerabilityID": "CVE-9", "PkgName": "zlib1g", "Severity": rated}] if rated in wanted else []
+        report = {"SchemaVersion": 2, "Results": [{"Class": "os-pkgs", "Type": "debian", "Vulnerabilities": vulns}]}
         return subprocess.CompletedProcess(cmd, 0, json.dumps(report), "")
 
     _clean_reports(tmp_path)
@@ -437,6 +459,7 @@ def test_mvp_113_sbom_is_cyclonedx_for_each_lock_and_image(tmp_path: Path, monke
     assert sc.main(["sbom", "--out", str(tmp_path), "--tag", "ci"]) == 0
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
         [f"{lock}.cdx.json" for lock in sc.LOCKS] + [f"image-{n}.cdx.json" for n in sc.scanned_images()])
+    assert not any("--download-db-only" in c for c in calls)  # an SBOM needs no vulnerability database
     audits = [c for c in calls if c[1:3] == ["-m", "pip_audit"]]
     assert [c[c.index("-f") + 1] for c in audits] == ["cyclonedx-json"] * len(sc.LOCKS)
     assert all(c[c.index("-f") + 1] == "cyclonedx" for c in calls if c[:2] == ["docker", "run"])
@@ -448,6 +471,103 @@ def test_mvp_113_an_sbom_that_is_not_cyclonedx_fails(tmp_path: Path, monkeypatch
     monkeypatch.setattr(sc.subprocess, "run", _fake_run([], 0, "{}"))
     assert sc.main(["sbom", "--out", str(tmp_path), "--locks-only"]) == 1
     assert list(tmp_path.iterdir()) == []
+
+
+# --- one download of the database, and a proxy with its own certificate (WS-01.F6) ----------------------------
+
+
+def test_ws01f6_the_database_is_downloaded_once_and_no_scan_has_a_network(tmp_path: Path, monkeypatch) -> None:
+    from scripts.ci import supply_chain as sc
+
+    calls: list = []
+    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
+    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 0
+    runs = [c for c in calls if c[:2] == ["docker", "run"]]
+    assert ["--download-db-only" in r for r in runs] == [True] + [False] * len(sc.scanned_images())
+    cache = next(a for a in runs[0] if a.endswith(":/cache"))
+    for run in runs[1:]:
+        assert cache in run and "--skip-db-update" in run
+        assert run[run.index("--network") + 1] == "none"
+    assert "--network" not in runs[0]
+
+
+def test_ws01f6_a_failed_download_of_the_database_stops_the_scan(tmp_path: Path, monkeypatch) -> None:
+    from scripts.ci import supply_chain as sc
+
+    calls: list = []
+
+    def run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, int("--download-db-only" in cmd), json.dumps(TRIVY_OK), "x509")
+
+    _clean_reports(tmp_path)
+    monkeypatch.setattr(sc.subprocess, "run", run)
+    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 1
+    assert not any("--input" in c for c in calls)
+    assert not any(sc.scan_report(tmp_path, n).exists() for n in sc.scanned_images())
+
+
+@pytest.mark.parametrize("how", ["option", "variable", "both"])
+def test_ws01f6_the_named_ca_bundle_reaches_what_goes_out(tmp_path: Path, monkeypatch, how: str) -> None:
+    from scripts.ci import supply_chain as sc
+
+    calls: list = []
+
+    def run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs.get("env") or {}))
+        text = {"bomFormat": "CycloneDX"} if "cyclonedx" in str(cmd) else AUDIT_OK if "pip_audit" in cmd else TRIVY_OK
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(text), "")
+
+    bundle, other = tmp_path / "proxy-ca.pem", tmp_path / "other.pem"
+    bundle.write_text("synthetic", encoding="utf-8")
+    other.write_text("synthetic", encoding="utf-8")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    if how != "option":
+        monkeypatch.setenv("SSL_CERT_FILE", str(bundle if how == "variable" else other))
+    option = [] if how == "variable" else ["--ca-bundle", str(bundle)]
+    monkeypatch.setattr(sc.subprocess, "run", run)
+    sc.main(["all", "--tag", "ci", "--reports", str(tmp_path / "r"), *option])
+    audits = [env for cmd, env in calls if "pip_audit" in cmd]
+    assert audits and all(env["REQUESTS_CA_BUNDLE"] == str(bundle) for env in audits)
+    downloads = [cmd for cmd, _ in calls if "--download-db-only" in cmd]
+    assert len(downloads) == 1
+    mount = next(a for a in downloads[0] if a.startswith(f"{bundle}:"))
+    inside = mount.removeprefix(f"{bundle}:").removesuffix(":ro")
+    assert mount.endswith(":ro") and f"SSL_CERT_FILE={inside}" in downloads[0]
+    # only the bundle changes: no check is off, and what has no network does not get it
+    assert not any(re.search("insecure|skip.tls|no.verify", a, re.I) for cmd, _ in calls for a in cmd)
+    assert not any(str(bundle) in a for cmd, _ in calls if "--input" in cmd for a in cmd)
+
+
+def test_ws01f6_without_a_bundle_nothing_is_mounted(tmp_path: Path, monkeypatch) -> None:
+    from scripts.ci import supply_chain as sc
+
+    calls: list = []
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
+    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path)]) == 0
+    assert not any("SSL_CERT_FILE" in a for c in calls for a in c)
+
+
+def test_ws01f6_a_bundle_that_is_not_there_is_a_failure(tmp_path: Path, monkeypatch, capsys) -> None:
+    from scripts.ci import supply_chain as sc
+
+    calls: list = []
+    monkeypatch.setattr(sc.subprocess, "run", _fake_run(calls, 0, json.dumps(TRIVY_OK)))
+    # docker would make a directory of that name on the host, and Trivy would then trust nothing
+    assert sc.main(["scan", "--tag", "ci", "--reports", str(tmp_path), "--ca-bundle", str(tmp_path / "no.pem")]) == 1
+    assert calls == [] and "no.pem" in capsys.readouterr().err
+
+
+def test_ws01f6_the_help_says_that_the_bundle_does_not_reach_docker(capsys) -> None:
+    from scripts.ci import supply_chain as sc
+
+    with pytest.raises(SystemExit):
+        sc.main(["--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert text.count("Docker itself") == 2  # in the description and at the option
+    assert all(name in text.split("Docker itself")[1] for name in sc.EXTRA_IMAGES)
 
 
 # --- the cryptography upgrade (ledger ruling: part of this task) ---------------------------------------------

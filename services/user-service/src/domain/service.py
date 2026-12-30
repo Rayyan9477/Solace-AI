@@ -53,7 +53,7 @@ from .erasure import (
     repeat_due_erasures,
     unfinished,
 )
-from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
+from .value_objects import AccountStatus, CareAssignment, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
 
 if TYPE_CHECKING:
     from solace_events.service_plane import ServiceEventPlane
@@ -84,12 +84,15 @@ PASSWORD_CHANGE_FAILED = "Password change failed"  # noqa: S105 - a message, not
 EMAIL_VERIFICATION_FAILED = "Email verification failed"
 VERIFICATION_EMAIL_FAILED = "Verification email could not be sent"
 PROVISIONING_FAILED = "The account could not be created"
+NOT_ADMITTED = "NOT_ADMITTED"  # the code of a registration that no operator admitted; no answer has it
 ACCOUNT_SETUP_FAILED = "Account setup failed"
 PREFERENCES_UPDATE_FAILED = "Preferences update failed"
 CONSENT_RECORD_FAILED = "Consent could not be recorded"
 CONSENT_VERSION_MISMATCH = "This is not the current version of the document"
 ON_CALL_UPDATE_FAILED = "On-call update failed"
 CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
+PHONE_SET_BY_OPERATOR = "The phone number of a clinician or admin is set by an operator"
+STILL_ON_CALL = "You are on call. Ask an admin to take you off call first"
 
 # The roles only an operator can create (D-13), and how long their one-time set-password link works.
 PRIVILEGED_ROLES = frozenset({UserRole.CLINICIAN, UserRole.ADMIN})
@@ -317,6 +320,7 @@ class UserService:
         password_reset_store: PasswordResetTokenStore | None = None,
         strict: bool = False,
         consent_policy: ConsentPolicySettings | None = None,
+        admitted_only: bool = False,
     ) -> None:
         """
         Initialize user service.
@@ -343,6 +347,7 @@ class UserService:
             password_reset_store: The password reset links, which are erased with the account
             strict: Refuse an erasure that the other services would not hear of
             consent_policy: The document version that the required consents must have
+            admitted_only: Give an account only to an address that an operator admitted (REGISTRATION_ADMISSION=list)
         """
         self._user_repo = user_repository
         self._prefs_repo = preferences_repository
@@ -363,6 +368,7 @@ class UserService:
         self._password_resets = password_reset_store
         self._strict = strict
         self._consent_policy = consent_policy or ConsentPolicySettings()
+        self._admitted_only = admitted_only
 
         # GDPR right-to-erasure orchestrator (REV-17), built lazily on first use.
         self._user_data_erasure: UserDataErasure | None = None
@@ -398,6 +404,8 @@ class UserService:
           stored row, gives a known address the same result as a new one (MVP-217)
         - The user, the default preferences and the link to an external identity are saved together or not at all
           (MVP-106, WS-14.F4)
+        - With ``admitted_only`` an address that no operator admitted is NOT_ADMITTED, known or not, and nothing is stored
+          (WS-14.F7). A withdrawn admission does not close an account that exists
         - Password must already be hashed by caller
         - Initial status is PENDING_VERIFICATION
         - A one-time verification token is issued and emailed once the account is saved
@@ -419,7 +427,7 @@ class UserService:
         """
         # Imported here: infrastructure.repository imports this package.
         from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
-        from ..infrastructure.repository import DuplicateEntityError
+        from ..infrastructure.repository import AddressNotAdmitted, DuplicateEntityError
 
         new_id: UUID | None = None
         try:
@@ -439,15 +447,17 @@ class UserService:
             # Persist the user with default preferences and the link, in one transaction. Registration has
             # no authenticated request, and user_preferences is under per-user RLS, so the rows are
             # written as the new user (MVP-034, MVP-106).
-            link = {} if external_identity is None else {
+            extra: dict[str, Any] = {} if external_identity is None else {
                 "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
+            if self._admitted_only:
+                extra["admitted_only"] = True
             new_id = user.user_id  # set before the insert: a lost reply can follow a commit
             with acting_as_user(user.user_id):
                 saved_user = await self._user_repo.save_with_preferences(
                     user,
                     UserPreferences(user_id=user.user_id),
                     preferences_repository=self._prefs_repo,
-                    **link,
+                    **extra,
                 )
 
             # Update statistics
@@ -472,6 +482,12 @@ class UserService:
 
             return CreateUserResult(success=True, user=saved_user)
 
+        except AddressNotAdmitted:
+            logger.info("registration_not_admitted")
+            return CreateUserResult(
+                error=REGISTRATION_FAILED,
+                error_code=NOT_ADMITTED,
+            )
         except DuplicateEntityError:
             # The unique index refused the address: it is known, or a signup at the same moment took it.
             return CreateUserResult(
@@ -661,6 +677,8 @@ class UserService:
         - Only allowed fields can be updated
         - Immutable fields (user_id, email, created_at) rejected
         - Status changes must follow state machine rules
+        - An empty ``phone_number`` removes the number. That of a clinician or admin is the operator's to set (WS-14.F7):
+          crisis pages go to it, and whoever asks for a reset of their second factor is called back on it
 
         Args:
             user_id: User identifier
@@ -681,7 +699,7 @@ class UserService:
                 )
 
             # Filter to allowed fields
-            allowed_fields = {"display_name", "timezone", "locale", "avatar_url", "bio"}
+            allowed_fields = {"display_name", "timezone", "locale", "avatar_url", "bio", "phone_number"}
             filtered_updates = {
                 k: v for k, v in updates.items()
                 if k in allowed_fields and v is not None
@@ -690,9 +708,13 @@ class UserService:
             if not filtered_updates:
                 return UpdateUserResult(success=True, user=user)
 
-            # Validate the updates using entity method, and store them as the entity normalizes them
+            if "phone_number" in filtered_updates and user.role in PRIVILEGED_ROLES:
+                return UpdateUserResult(error=PHONE_SET_BY_OPERATOR, error_code="PHONE_SET_BY_OPERATOR")
+
+            # Validate the updates using entity method, and store them as the entity normalizes them. A phone number that
+            # is removed is "" for the store: None would leave it alone.
             user.update_profile(**filtered_updates)
-            filtered_updates = {k: getattr(user, k) for k in filtered_updates}
+            filtered_updates = {k: "" if k == "phone_number" and not v else getattr(user, k) for k, v in filtered_updates.items()}
 
             # Persist only these fields
             updated_user = await self._user_repo.update_profile(user_id, **filtered_updates)
@@ -721,6 +743,33 @@ class UserService:
                 error=PROFILE_UPDATE_FAILED,
                 error_code="UPDATE_FAILED",
             )
+
+    async def set_staff_phone(self, user_id: UUID, phone_e164: str) -> UpdateUserResult:
+        """
+        Change the phone number of a clinician or admin.
+
+        Only the operator CLI calls this (``scripts.provision_clinician set-phone``); no route may, for the reason that
+        :meth:`update_user` gives (WS-14.F7). The number of anybody else is theirs to set.
+
+        Args:
+            user_id: The clinician or admin
+            phone_e164: Phone number, already validated as E.164
+
+        Returns:
+            UpdateUserResult with the updated user, or USER_NOT_FOUND or INVALID_ROLE
+
+        Raises:
+            Exception: The store failed or did not answer; the number may be changed
+        """
+        user = await self._user_repo.get_by_id(user_id)
+        if user is None:
+            return UpdateUserResult(error="User not found", error_code="USER_NOT_FOUND")
+        if user.role not in PRIVILEGED_ROLES:
+            return UpdateUserResult(error="This is no clinician or admin", error_code="INVALID_ROLE")
+        updated_user = await self._user_repo.update_profile(user_id, phone_number=phone_e164)
+        self._stats["users_updated"] += 1
+        logger.info("staff_phone_changed", user_id=str(user_id))
+        return UpdateUserResult(success=True, user=updated_user)
 
     def _get_user_data_erasure(self) -> "UserDataErasure":
         """Lazily build the service's GDPR right-to-erasure orchestrator (REV-17).
@@ -751,6 +800,14 @@ class UserService:
             logger.warning("account_unreadable", user_id=str(user_id))
             return True
 
+    async def _is_on_call(self, user_id: UUID) -> bool:
+        """Whether the pager would reach them. It skips a row that cannot be decrypted, so nobody is lost with that one."""
+        try:
+            user = await self._user_repo.get_by_id(user_id)
+        except PHIDecryptError:
+            return False
+        return user is not None and user.is_on_call
+
     async def delete_user(
         self,
         user_id: UUID,
@@ -773,6 +830,8 @@ class UserService:
           other services to erase, commit together or not at all (MVP-029).
         - Without a request repository or an event plane no other service would hear
           of it: refused in strict, before anything is erased; local only elsewhere.
+        - Nobody who is on call deletes their own account: the crisis pages would go to nobody, and nobody would know. An
+          admin takes them off call first (WS-14.F7). An operator's ``admin_request`` is not asked that.
         - An account whose PII cannot be decrypted is erased like any other.
         - All sessions should be revoked by caller.
         - An erasure that began and did not finish leaves an audit row too, never one of success (WS-13.F5). That goes
@@ -797,6 +856,10 @@ class UserService:
                     error="User not found",
                     error_code="USER_NOT_FOUND",
                 )
+
+            if reason == "user_request" and await self._is_on_call(user_id):
+                logger.warning("account_deletion_refused_on_call", user_id=str(user_id))
+                return DeleteUserResult(error=STILL_ON_CALL, error_code="ON_CALL")
 
             fanout = self._erasure_requests is not None and self._event_plane is not None
             if not fanout and self._strict:
@@ -1677,6 +1740,10 @@ class UserService:
         """
         return await self._user_repo.list_on_call_roster()
 
+    async def count_on_call_primaries(self) -> int:
+        """How many people the crisis pager would call first (WS-14.F7). A failed read raises: 0 means that there is nobody."""
+        return sum(not clinician.is_backup for clinician in await self.get_on_call_roster())
+
     async def get_care_team(self, user_id: UUID) -> CareTeam | None:
         """
         A patient's assigned, ACTIVE clinicians for the crisis pager (IF-08).
@@ -1826,10 +1893,17 @@ class UserService:
 
         success = await self._user_repo.unassign_patient_from_clinician(clinician_id, patient_id)
         if not success:
-            return UpdateUserResult(error="Assignment not found", error_code="NOT_FOUND")
+            return UpdateUserResult(error="Assignment not found", error_code="ASSIGNMENT_NOT_FOUND")
 
         logger.info("patient_unassigned", clinician_id=str(clinician_id), patient_id=str(patient_id))
         return UpdateUserResult(success=True)
+
+    async def list_assignments(
+        self, *, clinician_id: UUID | None = None, patient_id: UUID | None = None, limit: int, offset: int = 0,
+    ) -> list[CareAssignment]:
+        """The assignments of a clinician or of a patient, the oldest first (WS-14.F7). A failed read raises."""
+        return await self._user_repo.list_assignments(
+            clinician_id=clinician_id, patient_id=patient_id, limit=limit, offset=offset)
 
     async def verify_clinician_patient_access(
         self, clinician_id: UUID, patient_id: UUID,

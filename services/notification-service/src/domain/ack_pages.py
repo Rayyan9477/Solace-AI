@@ -2,15 +2,19 @@
 Solace-AI Notification Service - The pages behind the one-time acknowledgement link (MVP-082, IF-09).
 
 Plain HTML without script, style or any request to another resource. The pages name the alert by its short reference and
-level only: who the patient is and the link token never appear on them.
+level only: who the patient is and the link token never appear on them. After an acknowledgement they lead to the page of
+``alert_page``, with the alert id in the fragment of the address: no server, proxy or log sees it there.
 
 Architecture Layer: Domain
 """
 from __future__ import annotations
 
 from html import escape
+from uuid import UUID
 
 from .episodes import AckOutcome, CrisisEpisode
+
+SIGN_IN_PATH = "/api/v1/notifications/crisis-alerts/sign-in"
 
 # On every response of the link routes. The referrer is also switched off in the page itself, because the edge replaces
 # the Referrer-Policy header and the token is part of the URL.
@@ -39,6 +43,11 @@ _RESULTS = {
     AckOutcome.RESOLVED: _RESOLVED,
     AckOutcome.ALREADY_RESOLVED: _RESOLVED,
 }
+
+
+def sign_in_url(alert_id: UUID, *, base_url: str = "") -> str:
+    """Where a clinician signs in and acknowledges this alert by its id."""
+    return f"{base_url.rstrip('/')}{SIGN_IN_PATH}#{alert_id}"
 
 
 def _page(title: str, *body: str) -> str:
@@ -83,10 +92,16 @@ def render_confirm_page(episode: CrisisEpisode, *, refused: bool = False) -> str
     )
 
 
-def render_result_page(outcome: AckOutcome) -> str:
-    """What an opened or confirmed link did. Every outcome that is not a success reads as not acknowledged."""
+def render_result_page(outcome: AckOutcome, *, alert_id: UUID | None = None) -> str:
+    """What an opened or confirmed link did. Every outcome that is not a success reads as not acknowledged.
+
+    An acknowledged alert is still to be acknowledged by its id, so with ``alert_id`` the page leads there.
+    """
     title, text = _RESULTS.get(outcome, _REFUSED)
-    return _page(escape(title), f"<p>{escape(text)}</p>")
+    acknowledged = outcome in (AckOutcome.ACKNOWLEDGED, AckOutcome.ALREADY_ACKNOWLEDGED)
+    return _page(escape(title), f"<p>{escape(text)}</p>", *(
+        [f'<p><a href="{escape(sign_in_url(alert_id))}">Sign in and acknowledge in your name</a></p>']
+        if acknowledged and alert_id is not None else []))
 
 
 def render_unavailable_page() -> str:

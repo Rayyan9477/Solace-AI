@@ -32,7 +32,8 @@ session state to this store on every mutation and reads-through on a cache miss
   4. encryption at rest (MVP-320): with the IF-13 codec the stored value is the envelope
      ``{"user_id", "version", "enc"}``. The session itself is in ``enc``, bound to its user. A
      strict environment has no store without the codec. A stored session that cannot be decrypted
-     raises ``PHIDecryptError`` and is never overwritten: nobody knows the risk that it holds;
+     raises ``PHIDecryptError`` and is never overwritten: nobody knows the risk that it holds. One that
+     decrypts but has a value that this release does not understand is a ``ValueError``;
   5. only the newest ``max_messages`` messages are kept, so the blob does not grow with every turn;
   6. every write also sets ``session_version:{id}`` to ``"<version>:<stamp of the write>"``, in the same
      transaction. A worker whose copy has that version AND that stamp has no need of the blob
@@ -56,6 +57,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
+from types import NoneType
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -68,7 +70,14 @@ from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.entities import TherapySessionEntity
 from ..domain.models import SessionState
-from ..domain.service import CRISIS_WINDOWS, known_risk, open_windows, risk_runs, watch_has_time
+from ..domain.service import (
+    CRISIS_WINDOWS,
+    known_risk,
+    open_windows,
+    risk_runs,
+    watch_has_time,
+    window_end,
+)
 from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
 from ..schemas import (
     HomeworkDTO,
@@ -164,6 +173,15 @@ def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]
     }
 
 
+def _time_of(text: str) -> datetime:
+    """A stored time. ``ValueError`` without its zone: it cannot be compared with the clock, and nobody can say which one
+    was meant."""
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        raise ValueError("a stored time has no zone")
+    return moment
+
+
 def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
     """The crisis watch and the time of the check-in in a stored value, and whether its risk was seen in that session. One
     of an older version has neither time, and does not say where: then it was there, which keeps the strict side."""
@@ -171,35 +189,76 @@ def _windows_of(data: dict[str, Any]) -> dict[str, Any]:
     for name in CRISIS_WINDOWS:
         until = data.get(f"{name}_until")
         fields[f"{name}_turns_left"] = data.get(f"{name}_turns_left", 0)
-        fields[f"{name}_until"] = datetime.fromisoformat(until) if until else None
+        fields[f"{name}_until"] = _time_of(until) if until else None
     return fields
 
 
 def _risk_chats_of(data: dict[str, Any]) -> dict[UUID, datetime]:
     """In which chats the risk of a stored value was seen, and when. One of an older version names none."""
-    return {UUID(chat): datetime.fromisoformat(at) for chat, at in data.get("risk_chats", {}).items()}
+    return {UUID(chat): _time_of(at) for chat, at in data.get("risk_chats", {}).items()}
+
+
+# What the code needs of the fields that are taken over as they are. A field that is missing has its default.
+_KINDS: tuple[tuple[Any, tuple[str, ...]], ...] = (
+    (int, ("session_number", "crisis_watch_turns_left", "checkin_turns_left", "version")),
+    ((int, float), ("engagement_score",)),
+    ((int, NoneType), ("mood_rating",)),
+    ((int, float, NoneType), ("session_rating",)),
+)
+# The same for the lists: what each entry has to be.
+_ENTRIES: tuple[tuple[type, tuple[str, ...]], ...] = (
+    (str, ("agenda_items", "topics_covered", "skills_practiced", "insights_gained", "safety_flags")),
+    (dict, ("messages", "phase_history")),
+)
+
+
+def _list_of(data: dict[str, Any], name: str, kind: type) -> list[Any]:
+    """A list of a stored value; ``TypeError`` when it is none, or has an entry of another ``kind``."""
+    entries = data.get(name, [])
+    if not isinstance(entries, list) or not all(isinstance(entry, kind) for entry in entries):
+        raise TypeError(name)
+    return entries
+
+
+def _flags_of(data: dict[str, Any]) -> list[str]:
+    """The flags of a stored value; ``TypeError`` when they are no list of codes."""
+    return _list_of(data, "safety_flags", str)
 
 
 def _dict_to_session(data: dict[str, Any]) -> SessionState:
-    """Reconstruct a ``SessionState`` from its serialized form."""
+    """Reconstruct a ``SessionState`` from its serialized form. ``ValueError``, and nothing else, when this release cannot
+    read it: another one has written it (WS-15.F7)."""
+    try:
+        return _to_session(data)
+    except (AttributeError, KeyError, TypeError) as e:
+        kind = type(e).__name__
+    raise ValueError(f"the stored therapy session cannot be understood: {kind}")  # not chained: it can quote the session
+
+
+def _to_session(data: dict[str, Any]) -> SessionState:
+    for kind, names in _KINDS:
+        for name in names:
+            if name in data and not isinstance(data[name], kind):
+                raise TypeError(name)
+    lists = {name: _list_of(data, name, kind) for kind, names in _ENTRIES for name in names}
+    # Every turn counts the messages and their length, and how long the session has worked since its user went on.
+    if not all(isinstance(message[part], str) for message in lists["messages"] for part in ("role", "content")):
+        raise TypeError("messages")
+    for step in lists["phase_history"]:
+        if step.get("trigger") == "user_goes_on":
+            _time_of(step["timestamp"])
     return SessionState(
         session_id=UUID(data["session_id"]),
         user_id=UUID(data["user_id"]),
         treatment_plan_id=UUID(data["treatment_plan_id"]),
         session_number=data.get("session_number", 1),
         current_phase=SessionPhase(data["current_phase"]),
-        started_at=datetime.fromisoformat(data["started_at"]),
+        started_at=_time_of(data["started_at"]),
         mood_rating=data.get("mood_rating"),
-        agenda_items=data.get("agenda_items", []),
-        topics_covered=data.get("topics_covered", []),
-        skills_practiced=data.get("skills_practiced", []),
-        insights_gained=data.get("insights_gained", []),
+        **lists,
         techniques_used=[TechniqueDTO(**t) for t in data.get("techniques_used", [])],
         homework_assigned=[HomeworkDTO(**h) for h in data.get("homework_assigned", [])],
-        messages=data.get("messages", []),
-        phase_history=data.get("phase_history", []),
         current_risk=known_risk(data.get("current_risk")),
-        safety_flags=data.get("safety_flags", []),
         **_windows_of(data),
         chat_session_id=UUID(data["chat_session_id"]) if data.get("chat_session_id") else None,
         risk_chats=_risk_chats_of(data),
@@ -207,7 +266,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
         session_rating=data.get("session_rating"),
         version=data.get("version", 0),
         updated_at=(
-            datetime.fromisoformat(data["updated_at"])
+            _time_of(data["updated_at"])
             if data.get("updated_at")
             else datetime.now(timezone.utc)
         ),
@@ -229,6 +288,25 @@ def max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
     so a concurrent write must never silently DOWNGRADE the current risk. A value
     that is not a known level counts as HIGH."""
     return max(known_risk(a), known_risk(b), key=lambda level: _RISK_ORDER[level.value])
+
+
+def _watch_end_of(data: dict[str, Any]) -> datetime | None:
+    """The end of the crisis watch in a stored value, for the marker of a removed session. One that nobody can read runs
+    from now on: that is strict, and it ends, because the marker keeps the new time."""
+    until = data.get("crisis_watch_until")
+    try:
+        return _time_of(until) if until else None
+    except (TypeError, ValueError):
+        return window_end()
+
+
+def _strict_risk_of(data: Any) -> tuple[RiskLevel, list[str]]:
+    """The level and the category codes of a stored value of which another part cannot be read, so the level is HIGH at
+    least. ``data`` is empty when nobody can read any of it."""
+    data = data if isinstance(data, dict) else {}
+    flags = data.get("safety_flags")
+    codes = [flag for flag in flags if isinstance(flag, str) and flag in CATEGORIES] if isinstance(flags, list) else []
+    return max_risk(RiskLevel.HIGH, data.get("current_risk")), codes
 
 
 def merge_risk(target: SessionState, known: SessionState | TherapySessionEntity) -> None:
@@ -255,17 +333,31 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
     target.risk_seen_here = target.risk_seen_here or committed.risk_seen_here
 
 
+def has_all_of(stored: SessionState, copy: SessionState) -> bool:
+    """Whether a worker loses nothing with its ``copy`` of a session: ``stored`` has its risk, its flags and its windows, and
+    is either a later write of another worker or equal to it."""
+    merged = replace(stored, safety_flags=list(stored.safety_flags))
+    merge_safety_fields(merged, copy)
+    return merged == stored and (
+        stored.version > copy.version or replace(copy, version=stored.version, updated_at=stored.updated_at) == stored)
+
+
 def take_risk(target: SessionState, known: SessionState) -> None:
     """Bring the risk, the flags and the windows of ``known``, another session of the same person, into ``target``, and the
     chats in which the risk was seen."""
     merge_risk(target, known)
-    for name in CRISIS_WINDOWS:
-        _merge_window(target, known, name)
+    merge_windows(target, known)
     if known.risk_chats:
         chats = {**known.risk_chats, **target.risk_chats}
         for chat, at in known.risk_chats.items():
             chats[chat] = max(chats[chat], at)
         target.risk_chats = dict(sorted(chats.items(), key=lambda seen: seen[1])[-MAX_RISK_CHATS:])
+
+
+def merge_windows(target: SessionState, known: SessionState, names: Iterable[str] = CRISIS_WINDOWS) -> None:
+    """Bring the windows ``names`` of ``known`` into ``target``, without its risk."""
+    for name in names:
+        _merge_window(target, known, name)
 
 
 def _merge_window(target: SessionState, committed: SessionState, name: str) -> None:
@@ -306,7 +398,7 @@ def _marker_value(
     """The value of the marker ``known``, raised to ``risk`` and ``flags``; only category codes, never the user's words.
     With the latest end of a crisis watch that it or one of the ``copies`` of the session has."""
     marked = json.loads(known) if known else {"risk": RiskLevel.NONE.value, "flags": [], "owner": owner}
-    ends = [s.crisis_watch_until for s in (SessionState(**_windows_of(marked)), *copies) if s.crisis_watch_until]
+    ends = [end for end in (_watch_end_of(marked), *(copy.crisis_watch_until for copy in copies)) if end]
     return json.dumps({
         **marked,
         "owner": marked["owner"] or owner,
@@ -601,7 +693,8 @@ class RedisSessionRepository(SessionRepository):
             return None
 
     async def get_active_sessions(self, user_id: UUID | None = None) -> list[SessionState]:
-        """Return stored sessions, optionally scoped to a single user."""
+        """Return stored sessions, optionally scoped to a single user. One that cannot be read is left out: it stays for up
+        to 14 days, and may not hide the others, which can have a risk (WS-15.F7)."""
         if not self._initialized:
             return []
         if user_id is not None:
@@ -619,8 +712,13 @@ class RedisSessionRepository(SessionRepository):
         sessions: list[SessionState] = []
         for key in keys:
             data = await self._client.get(key)
-            if data:
-                sessions.append(_dict_to_session(self._open(data, UUID(key.rpartition(":")[2]))))
+            if not data:
+                continue
+            session_id = UUID(key.rpartition(":")[2])
+            try:
+                sessions.append(_dict_to_session(self._open(data, session_id)))
+            except (PHIDecryptError, TypeError, ValueError) as e:
+                logger.warning("therapy_stored_session_unreadable", session_id=str(session_id), error_type=type(e).__name__)
         return sessions
 
     async def remove_session(
@@ -631,8 +729,8 @@ class RedisSessionRepository(SessionRepository):
         ``None`` when the session is removed, also when it was removed before or its key had expired. When the
         stored copy is not the write that the caller has read (``expected_version``, and ``written_at``, its
         ``updated_at``: a re-created key starts its versions again), that copy is returned and nothing changes.
-        Without ``expected_version`` any copy is removed, also one that cannot be read, which counts as HIGH; with it
-        such a copy raises ``PHIDecryptError``. The marker holds the risk,
+        Without ``expected_version`` any copy is removed, also one that cannot be read, which counts as HIGH, or as the
+        higher level that can still be read in it; with it such a copy raises ``PHIDecryptError`` or ``ValueError``. The marker holds the risk,
         the category flags and the crisis watch of the removed copy, and tells whose it was (:meth:`is_owner`). Does not
         roll back the counter."""
         if not self._initialized or self._client is None:
@@ -644,12 +742,16 @@ class RedisSessionRepository(SessionRepository):
             async with self._client.pipeline() as pipe:
                 try:
                     stored, marker, _ = await self._watch(pipe, session_id)
+                    data: dict[str, Any] = {}
                     try:
                         data = self._open(stored, session_id) if stored else {}
-                    except PHIDecryptError:
+                        flags, windows = _flags_of(data), SessionState(**_windows_of(data))
+                    except (AttributeError, PHIDecryptError, TypeError, ValueError):
                         if expected_version is not None:
                             raise
-                        data = {"user_id": self._owner_of(stored)}
+                        level, flags = _strict_risk_of(data)
+                        windows = SessionState(crisis_watch_until=_watch_end_of(data) if isinstance(data, dict) else None)
+                        data = {"user_id": self._owner_of(stored), "current_risk": level}
                     if stored and expected_version is not None and (
                             data.get("version", 0) != expected_version
                             or (written_at is not None and data.get("updated_at") != written_at.isoformat())):
@@ -660,9 +762,7 @@ class RedisSessionRepository(SessionRepository):
                     owner = _owner(session_id, data["user_id"]) if data.get("user_id") else None
                     pipe.multi()
                     if marker != _ERASED:
-                        pipe.set(key, _marker_value(risk, data.get("safety_flags", []), marker, owner,
-                                                    [SessionState(**_windows_of(data))]),
-                                 ex=REMOVED_MARKER_TTL_SECONDS)
+                        pipe.set(key, _marker_value(risk, flags, marker, owner, [windows]), ex=REMOVED_MARKER_TTL_SECONDS)
                     pipe.delete(self._session_key(session_id), self._version_key(session_id))
                     if data.get("user_id"):
                         pipe.srem(self._user_index_key(data["user_id"]), str(session_id))
@@ -755,21 +855,26 @@ class RedisSessionRepository(SessionRepository):
         return text if self._codec is None else self._codec.encrypt(text, field=RISK_FIELD, owner_id=risk.user_id)
 
     def _open_risk(self, stored: str | None, user_id: UUID) -> tuple[SessionState | None, bool]:
-        """What is stored of the person's risk, and whether anybody can read it. A value that nobody can read counts as
-        HIGH from now on: that is strict, but it ends, because the caller replaces the value."""
+        """What is stored of the person's risk, and whether anybody can read all of it. A value that nobody can read counts
+        as HIGH from now on: that is strict, but it ends, because the caller replaces the value. What can still be read
+        stays: a higher level and the category codes."""
         if stored is None:
             return None, True
-        risk, readable = SessionState(user_id=user_id), True
+        risk, readable, data = SessionState(user_id=user_id), True, None
         try:
             data = json.loads(stored if self._codec is None else
                               self._codec.decrypt(stored, field=RISK_FIELD, owner_id=user_id))
+            _flags_of(data)  # every reader of them expects codes
+            if not all(isinstance(data.get(f"{name}_turns_left", 0), int) for name in CRISIS_WINDOWS):
+                raise TypeError("turns_left")
             for name, value in _windows_of(data).items():
                 setattr(risk, name, value)
             risk.current_risk, risk.safety_flags = known_risk(data["current_risk"]), list(data["safety_flags"])
             risk.risk_chats = _risk_chats_of(data)
         except (KeyError, TypeError, ValueError, AttributeError, PHIDecryptError) as e:
             logger.error("therapy_user_risk_unreadable", error_type=type(e).__name__)
-            risk, readable = SessionState(user_id=user_id, current_risk=RiskLevel.HIGH), False
+            level, flags = _strict_risk_of(data)
+            risk, readable = SessionState(user_id=user_id, current_risk=level, safety_flags=flags), False
             open_windows(risk, CRISIS_WINDOWS)
         risk.risk_seen_here = False
         return risk, readable

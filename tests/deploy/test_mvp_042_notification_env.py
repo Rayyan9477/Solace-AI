@@ -39,8 +39,23 @@ def test_env_example_names_what_the_code_reads():
 
 def test_caddyfile_routes_crisis_acknowledgements_to_notification():
     text = (REPO / "Caddyfile").read_text(encoding="utf-8")
-    block = re.search(r"handle /api/v1/notifications/crisis-alerts/\*\s*\{(.*?)\n\s*\}\s*\n", text, re.S).group(1)
+    assert "@crisis_alerts path /api/v1/notifications/crisis-alerts /api/v1/notifications/crisis-alerts/*\n" in text
+    block = re.search(r"route @crisis_alerts\s*\{(.*?)\n    \}\s*\n", text, re.S).group(1)
     assert "reverse_proxy notification-service:8003" in block and "health_uri /live" in block
+    # the matcher takes any case and a path that is not clean, the limiter of the service only this spelling (WS-13.F11)
+    assert block.index("respond @other_spelling 404") < block.index("reverse_proxy")
+    assert "@other_spelling not vars_regexp {path} ^/api/v1/notifications/crisis-alerts(/|$)\n" in block
+
+def test_the_edge_can_carry_the_refusals_that_the_limiter_holds(render):
+    """Caddy keeps each of them open until the service answers, also when the client has left (WS-13.F11)."""
+    from solace_security.rate_limit import _MAX_HELD_BODY_BYTES, MAX_HELD_ANSWERS
+
+    caddy = render("strict").services["caddy"]
+    limit, soft = int(caddy["deploy"]["resources"]["limits"]["memory"]), caddy["environment"]["GOMEMLIMIT"]
+    assert soft.endswith("MiB") and MAX_HELD_ANSWERS * 250_000 < int(soft[:-3]) * 1024**2 < 0.85 * limit
+    # a longer body is not held, so none may reach the service
+    text = (REPO / "Caddyfile").read_text(encoding="utf-8").split("route @crisis_alerts {", 1)[1]
+    assert re.search(r"request_body \{\s+max_size (\d+)KiB\s+\}\n.*reverse_proxy notification", text, re.S)[1] == str(_MAX_HELD_BODY_BYTES // 1024)
 
 def test_prometheus_mounts_the_rules_directory(render):
     vols = render("dev").services["prometheus"]["volumes"]
@@ -301,7 +316,7 @@ def test_the_e2e_mail_sink_accepts_the_strict_login_only_over_starttls():
 @pytest.mark.integration
 @pytest.mark.realinfra
 @pytest.mark.parametrize("host,upstreams", [
-    ("api.example.test", ["notification-service:8003", "orchestrator-service:8000"]),
+    ("api.example.test", ["notification-service:8003", "user-service:8001", "orchestrator-service:8000"]),   # WS-13.F12: its sign-in
     ("auth.example.test", ["user-service:8001"])])
 def test_adapted_sites_proxy_to_exactly_these_upstreams(caddy_adapt, host, upstreams):
     # Fix round 1 (SPEC-1): the whole ordered list, so an extra, missing or reordered upstream fails
@@ -357,17 +372,32 @@ def test_running_edge_sends_only_crisis_alert_paths_to_notification():
             assert time.monotonic() < deadline, "the edge did not start"
             time.sleep(0.5)
         base = "/api/v1/notifications/crisis-alerts"
-        for method, path in (("GET", f"{base}/ack/synthetic-token"), ("POST", f"{base}/ack/synthetic-token"),
+        for method, path in (("GET", base), ("GET", f"{base}/sign-in"), ("GET", f"{base}?status=open"), ("GET", f"{base}/ack/synthetic-token"), ("POST", f"{base}/ack/synthetic-token"),
                              ("POST", f"{base}/1/acknowledge"), ("POST", f"{base}/1/resolve")):
             assert ask("api.localhost", path, method) == (200, "notification-service"), (method, path)
         # the rest of the notification API (send mail, templates) is internal: the edge never sends it there
-        for path in ("/api/v1/notifications/email", "/api/v1/notifications", f"{base}-x/1", f"{base}/../email",
+        for path in ("/api/v1/notifications/email", "/api/v1/notifications", f"{base}-x/1", f"{base}-x", f"{base}/../email",
                      f"{base}/%2e%2e/email", "/api/v1/orchestrator/chat"):
             assert ask("api.localhost", path) == (200, "orchestrator-service"), path
         assert ask("auth.localhost", f"{base}/ack/synthetic-token") == (200, "user-service")
+        # the page of the clinicians signs in on its own site (WS-13.F12): these three, as POST and spelled like this
+        auth = "/api/v1/auth"
+        for path in (f"{auth}/login", f"{auth}/mfa/verify", f"{auth}/logout"):
+            assert ask("api.localhost", path, "POST") == (200, "user-service"), path
+            for method in ("GET", "PUT", "OPTIONS", "DELETE"):
+                assert ask("api.localhost", path, method) == (200, "orchestrator-service"), (method, path)
+            for other in (f"{path}/", f"{path}/x", f"{path}x", path.upper(), path.replace("auth", "Auth"), f"/{path}", f"/x/..{path}",
+                          path.replace("auth/", "auth//")):
+                assert ask("api.localhost", other, "POST") in ((200, "orchestrator-service"), (404, "")), other
+            assert ask("api.localhost", f"{path}%0A", "POST")[0] == 400
+        for path in ("register", "refresh", "revoke-token", "reauth", "password/forgot", "password/reset", "mfa/enroll/start",
+                     "mfa/enroll/confirm", "mfa/recovery-codes", "oauth/google/exchange"):
+            assert ask("api.localhost", f"{auth}/{path}", "POST") == (200, "orchestrator-service"), path
+        assert ask("api.localhost", "/api/v1/users/me", "POST") == (200, "orchestrator-service")
         # the never-routed rules still come first on the acknowledgement route
-        assert ask("api.localhost", f"{base}/ack/x%0A")[0] == 400
-        for path in ("/metrics", f"{base}/../../internal/x", f"{base}/%2e%2e/%2e%2e/internal/x"):
+        assert ask("api.localhost", f"{base}/ack/x%0A")[0] == ask("api.localhost", f"{base}%0A")[0] == 400
+        for path in ("/metrics", f"{base}/../../internal/x", f"{base}/%2e%2e/%2e%2e/internal/x",
+                     f"{base.upper()}/ack/x", base.replace("alerts", "Alerts"), f"/{base}/ack/x", f"/x/..{base}/ack/x"):
             assert ask("api.localhost", path)[0] == 404, path
     finally:
         for name in names:

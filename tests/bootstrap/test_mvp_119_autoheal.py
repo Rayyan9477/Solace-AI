@@ -36,7 +36,7 @@ def test_autoheal_watches_labelled_containers_through_the_proxy():
     env = svc["environment"]
     assert svc["image"] == AUTOHEAL_IMAGE and svc["restart"] == "unless-stopped"
     assert env["AUTOHEAL_CONTAINER_LABEL"] == "solace.autoheal"
-    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "90")
+    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "215")
     # a unix socket, so it needs no network
     assert env["DOCKER_SOCK"] == "/sock/proxy.sock" and svc["network_mode"] == "none" and "networks" not in svc
     # our loop and not the one of the image, which restarts on an old list, one container after the other
@@ -50,14 +50,18 @@ def test_autoheal_watches_labelled_containers_through_the_proxy():
 def test_a_restart_leaves_a_service_its_whole_grace_period():
     # safety-service and orchestrator-service hold crisis events in memory and write them while they stop. The API call
     # carries its own timeout, which replaces stop_grace_period; autoheal's default is 10 s, and curl gives up after 30 s.
+    # Ours sends that of the container (WS-11.F6), and AUTOHEAL_DEFAULT_STOP_TIMEOUT for one that has none.
     env = _service(AUTOHEAL)["environment"]
     grace = [int(svc["stop_grace_period"].removesuffix("s")) for svc in _compose("docker-compose.yml")["services"].values()
              if "solace.autoheal" in (svc.get("labels") or {})]
     assert len(grace) == 9
-    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= max(grace)
-    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
-    # a signal counts for 90 s, and autoheal follows the events for as long before its first restart
-    assert int(env["AUTOHEAL_START_PERIOD"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
+    assert ".Config.StopTimeout" in LOOP.read_text(encoding="utf-8")
+    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= min(grace)
+    assert int(env["AUTOHEAL_LONGEST_STOP_TIMEOUT"]) >= max(grace)
+    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_LONGEST_STOP_TIMEOUT"]) + 30
+    # a signal counts for the grace of its container and 30 s, and autoheal follows the events for as long before its
+    # first restart
+    assert int(env["AUTOHEAL_START_PERIOD"]) >= int(env["AUTOHEAL_LONGEST_STOP_TIMEOUT"]) + 30
     # `docker compose stop autoheal` waits for the restarts that Docker has already begun
     assert int(_service(AUTOHEAL)["stop_grace_period"].removesuffix("s")) > int(env["CURL_TIMEOUT"])
 
@@ -273,8 +277,11 @@ def test_no_door_forwards_an_upgrade_or_a_body(doors):
 
 # Each container is on the list as unhealthy, and this is what Docker says about it a moment later.
 SAYS = {"hung": ("running", "unhealthy"), "reloaded": ("running", "unhealthy"), "recovered": ("running", "healthy"), "restarted": ("running", "starting"),
-        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy")}
-SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9}
+        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy"),
+        "patient": ("running", "unhealthy")}
+SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9, "patient": 15}
+# The grace of a container that has one of its own, as compose gives it to each (WS-11.F6). The others have none here.
+GRACE = {"patient": 185}
 
 # What Docker answers when it is asked for the events of the last seconds (polls), and what it sends to one who follows them.
 EVENTS = {
@@ -282,12 +289,14 @@ EVENTS = {
     "later": "only a later poll has them: a stop can begin after the list was read",
     "followed": "no poll has them: 256 other events came in between",
     "never": "nobody ever sees them",
-    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over)",
+    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over), and one "
+            "200 s ago, of a container with 185 s of grace",
     "failed": "nobody ever sees them, and the first restart of each container fails (Docker or the proxy answers 500)",
     "error": "Docker does not answer",
 }
-LEFT_ALONE = {"first": {"terminated", "killed"}, "later": {"terminated", "killed"}, "followed": {"terminated", "killed"},
-              "never": set(), "aged": {"terminated"}, "failed": set()}
+SIGNALLED = {"terminated", "killed", "patient"}
+LEFT_ALONE = {"first": SIGNALLED, "later": SIGNALLED, "followed": SIGNALLED, "never": set(), "aged": {"terminated", "patient"},
+              "failed": set()}
 
 def _answers(events):
     ids = {name: f"{i:x}" * 64 for i, name in enumerate(SAYS, start=1)}
@@ -302,7 +311,7 @@ def _answers(events):
     if events == "error":
         rules += answer("{}", "path_beg /events", 500)
     elif events == "aged":
-        rules += answer(signals(terminated=75, killed=100), "path /events", kind="lf-string")
+        rules += answer(signals(terminated=75, killed=100, patient=200), "path /events", kind="lf-string")
     elif events == "followed":
         rules += answer(signals(), "path /events/followed", kind="lf-string")
     elif events == "failed":
@@ -311,7 +320,8 @@ def _answers(events):
         rules += answer(signals(), f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1", kind="lf-string")
     rules += answer("{}", "path_beg /events")
     for name, (status, health) in SAYS.items():
-        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}}}), f"path /containers/{ids[name]}/json")
+        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}},
+                                    "Config": {"StopTimeout": GRACE[name]} if name in GRACE else {}}), f"path /containers/{ids[name]}/json")
     return ids, ("global\n    log stdout format raw daemon\n    tune.bufsize 65536\ndefaults\n    mode http\n    log global\n    timeout client 10s\n"
                  '    timeout connect 10s\n    timeout server 10s\nfrontend docker\n    log-format "%HM %HU"\n    bind /sock/proxy.sock mode 660\n'
                  "    bind :2375\n    stick-table type string len 80 size 100 expire 1h store http_req_cnt\n"
@@ -330,15 +340,16 @@ def test_autoheal_asks_docker_again_before_each_restart(tmp_path, events):
         # followed: some time to follow before the first restart, as in the compose file
         AUTOHEAL: {"environment": {"AUTOHEAL_START_PERIOD": "8" if events == "followed" else "0", "AUTOHEAL_INTERVAL": "1"}}}}, "ws0413-says")
     def restarted():
-        asked = re.findall(r"POST /containers/(\w+)/restart\?t=60", project._call(["logs", "--no-color", PROXY]).stdout)
-        return Counter(name for name, i in ids.items() for a in asked if a == i)
+        asked = re.findall(r"POST /containers/(\w+)/restart\?t=(\d+)", project._call(["logs", "--no-color", PROXY]).stdout)
+        assert all(int(t) == GRACE.get(name, 60) for name, i in ids.items() for a, t in asked if a == i)
+        return Counter(name for name, i in ids.items() for a, _ in asked if a == i)
     def log():
         proc = project._call(["logs", "--no-color", AUTOHEAL])
         return proc.stdout + proc.stderr
     try:
         project.up([AUTOHEAL])
         if events != "error":
-            hung = {"hung", "reloaded", "terminated", "killed"} - LEFT_ALONE[events]
+            hung = {"hung", "reloaded", *SIGNALLED} - LEFT_ALONE[events]
             times = 2 if events == "failed" else 1      # one that failed is asked for again in the next round, not after 90 s
             _wait("autoheal did not restart the hung containers", lambda: all(restarted()[name] >= times for name in hung), 45)
             time.sleep(6)

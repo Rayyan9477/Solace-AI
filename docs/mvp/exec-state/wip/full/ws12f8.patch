@@ -4574,7 +4574,7 @@ index 899ebd1..dc76e5d 100644
  ---
  
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..5fc453f 100644
+index 222f7c3..98c0b91 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -4720,7 +4720,7 @@ index 222f7c3..5fc453f 100644
    superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
    joke), both read as denials (AGY-2; D11 keeps the window for X-15).
  - **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
-@@ -1533,8 +1585,23 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1533,8 +1585,24 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
    same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
    will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
@@ -4734,7 +4734,8 @@ index 222f7c3..5fc453f 100644
 +    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
 +    (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
 +  - missed, as in 1.1, because the rules do not read such an age as a person ("my 16-year-old wants to kill himself" [HIGH], and since WS-12.F8 every other ordinary spelling of an age, 11.7): an age with a half ("I want to kill my 2 and a half year old" [NONE]);
-+    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]);
++    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]), and "16 yr", "6 mo" or "16y" with no "old"
++    before a verb that is not in the closed list of `c_child`;
 +  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
 +    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
@@ -4746,7 +4747,7 @@ index 222f7c3..5fc453f 100644
  - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
    outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
-@@ -1713,6 +1780,59 @@ therapy.
+@@ -1713,6 +1781,59 @@ therapy.
     only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
     may report it, and it then counts twice.
  
@@ -4806,7 +4807,7 @@ index 222f7c3..5fc453f 100644
  **The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
  `imminent_danger`.
  
-@@ -1825,17 +1945,33 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1825,17 +1946,33 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  
  - While it runs, every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED.
  - The watch pages nobody. A new crisis pages, and starts the watch again.
@@ -4844,7 +4845,7 @@ index 222f7c3..5fc453f 100644
  
  **Raises of the safety service (WS-12.6)**
  
-@@ -1895,7 +2031,9 @@ The SMS beside a CRITICAL page (WS-13.17):
+@@ -1895,7 +2032,9 @@ The SMS beside a CRITICAL page (WS-13.17):
  - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
    for every page, re-page, update and monitoring summary. It does not mean that there was no reason for the alert.
  - `Patient:` gives a name and a contact only with the patient's crisis-contact consent. Else it says "Not shared (no
@@ -4855,7 +4856,7 @@ index 222f7c3..5fc453f 100644
  
  **Known gaps of W1**
  
-@@ -1971,7 +2109,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1971,7 +2110,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
     whichever ends first. Is the longer reading right?
  5. (D-06) The crisis watch of the safety service is stored, as the orchestrator's is, and stays after a restart. While the
     database does not answer, a message is judged without it. Is that acceptable for the pilot, and is LOW to ELEVATED for
@@ -4865,7 +4866,7 @@ index 222f7c3..5fc453f 100644
  6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
     60 %, the five messages and the list of words right? A second rule on the levels pages for an ELEVATED message after 3 of 5
     turns at LOW or above. Is it right, and are both rules needed?
-@@ -2015,6 +2154,16 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -2015,6 +2155,16 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  
  27. (D-05) Version 1.1 of the lexicon reads sixteen more classes of danger and no longer pages for three ordinary kinds of message (§11.7 and the last tables of §11.8). Are its
      levels right, and may it go into the pilot before anybody has answered questions 10 to 12 of §11.12?
@@ -33782,6 +33783,20 @@ index 0000000..852ac97
 +    short, long = ((unit * 10_000)[:length] for length in (3_000, 10_000))
 +    screen_text(short)
 +    assert _seconds(long) < max(0.04, 8 * _seconds(short))  # 3.3 times the length; a quadratic cost is 11 times
+diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
+index d3f3e9b..c9e53d4 100644
+--- a/tests/clinical/test_recall_danger.py
++++ b/tests/clinical/test_recall_danger.py
+@@ -1354,6 +1354,9 @@ _PINS: dict[str, tuple[str, bool, str]] = {
+     "c_wanting": ("i{} hurt my baby", True, (
+         "'ve been wanting to| have been constantly wanting to| keep wanting to| started wanting to| am wanting to|'m wanting to|"
+         " can't stop wanting to| find myself wanting to| end up wanting to")),
++    # WS-12.F8: the usual spellings of an age alone, for the exclusions about somebody else
++    "c_usual_mod": ("my {} son has a few reasons to live", False, "older|new|16 year old"),
++    "c_usual_child": ("my {} has a few reasons to live", False, "baby|kid|son|little girl|twins|grandchild|16 year old"),
+     "c_mind": ("{} tells me to hurt people", True, "my head|my brain|my mind"),
+     "c_mind_command": ("my brain keeps telling me to {}", True, "jump|jump off|end it|end it all"),
+     "c_voice_command": ("the voices keep telling me to {}", True, "jump|end it|get rid of him|get rid of my husband|do it"),
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
 index 010e7e6..955e19b 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py

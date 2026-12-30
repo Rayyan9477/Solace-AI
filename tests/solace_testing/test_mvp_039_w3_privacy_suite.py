@@ -314,9 +314,6 @@ class _World:
             return [{"account": dict(self.account(params[0]))}]
         if "FROM pg_rules" in query:
             return [{"definition": "CREATE RULE audit_events_no_update AS ..."}] if self.rule else []
-        if query.startswith("UPDATE users SET phone_number"):
-            self.account(params[0])["phone_number"] = params[1]
-            return [{"id": params[0]}]
         if query == suite._AUDIT_ROWS:
             return [row for row in reversed(self.audit) if params[0] in (row["subject"], row["actor"])]
         if query == suite._EVENT_TEXTS:
@@ -372,8 +369,6 @@ class _World:
             return str(self.keys.get(argv[-1], -2))
         assert service == "user-service" and "get_phi_codec" in argv[3]
         user_id, *values = argv[4:]
-        if ".encrypt(" in argv[3]:
-            return "a line of the log\n" + self._sealed(*values)
         wrong = [name for name, value, scrubbed in zip(("email", "display_name"), values, (
             f"deleted_{user_id}@deleted.solace-ai.com", "Deleted User"), strict=True) if value.split(" ", 2)[2] != scrubbed]
         return "a line of the log\n" + _json.dumps(wrong)
@@ -447,8 +442,9 @@ class _World:
             self._audited(who, "phi_write", action="PUT /me/preferences")
             return httpx.Response(200, json={})
         if path == "/api/v1/users/me" and method == "PUT":
-            assert set(json) == {"avatar_url", "bio"}
-            self.account(who.id).update({name: value for name, value in json.items() if self.defect != f"{name}_not_saved"})
+            assert set(json) == {"avatar_url", "bio", "phone_e164"}
+            saved = {("phone_number" if name == "phone_e164" else name): value for name, value in json.items()}
+            self.account(who.id).update({name: value for name, value in saved.items() if self.defect != f"{name}_not_saved"})
             return httpx.Response(200, json={})
         if path == "/api/v1/users/me" and who.id in self.requests:
             return httpx.Response(200 if self.defect == "token_works" else 401, json={})

@@ -18,6 +18,7 @@ from ..schemas import (
     PersonalityTrait, AssessmentSource, OceanScoresDTO, TraitScoreDTO,
 )
 from ..ml.liwc_features import LIWCDictionary, LIWCProcessor
+from ..ml.llm_detector import TEXT_NOTE, TEXT_RULE, count_lost_answer
 from ..ml.roberta_model import RoBERTaPersonalityDetector
 
 logger = structlog.get_logger(__name__)
@@ -216,7 +217,7 @@ class TextBasedDetector:
 
 class LLMBasedDetector:
     """Detects OCEAN traits using LLM zero-shot analysis."""
-    _DETECTION_PROMPT = """Analyze the following text and estimate Big Five (OCEAN) personality traits.
+    _DETECTION_PROMPT = f"""Analyze the following text and estimate Big Five (OCEAN) personality traits.
 Return a JSON object with scores from 0.0 to 1.0 for each trait:
 - openness: intellectual curiosity, creativity, preference for novelty
 - conscientiousness: organization, dependability, self-discipline
@@ -226,11 +227,12 @@ Return a JSON object with scores from 0.0 to 1.0 for each trait:
 
 Also provide brief evidence for each score.
 
-Text to analyze:
-{text}
-
 Respond ONLY with valid JSON in this format:
-{{"openness": 0.0, "conscientiousness": 0.0, "extraversion": 0.0, "agreeableness": 0.0, "neuroticism": 0.0, "evidence": ["marker1", "marker2"]}}"""
+{{{{"openness": 0.0, "conscientiousness": 0.0, "extraversion": 0.0, "agreeableness": 0.0, "neuroticism": 0.0, "evidence": ["marker1", "marker2"]}}}}
+
+{TEXT_NOTE}
+
+{{text}}"""
 
     def __init__(self, llm_client: Any) -> None:
         self._llm_client = llm_client
@@ -240,7 +242,7 @@ Respond ONLY with valid JSON in this format:
         prompt = self._DETECTION_PROMPT.format(text=text[:2000])
         try:
             response = await self._llm_client.generate(
-                system_prompt="You are a psychology expert analyzing personality traits from text.",
+                system_prompt=f"You are a psychology expert analyzing personality traits from text. {TEXT_RULE}",
                 user_message=prompt,
                 service_name="personality_detection",
                 temperature=0.3,
@@ -248,11 +250,13 @@ Respond ONLY with valid JSON in this format:
             parsed = self._parse_response(response)
             if parsed is None:
                 logger.warning("llm_response_parse_failed")
+                count_lost_answer(None)
                 return None
             scores, evidence = parsed
             return TraitDetectionResult(source=AssessmentSource.LLM_ZERO_SHOT, scores=scores, confidence=0.65, evidence=evidence)
         except Exception as e:
             logger.warning("llm_detection_failed", error_type=type(e).__name__)
+            count_lost_answer(e)
             return None
 
     def _parse_response(self, response: str) -> tuple[dict[PersonalityTrait, float], list[str]] | None:

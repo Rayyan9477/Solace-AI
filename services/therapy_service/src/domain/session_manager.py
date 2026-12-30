@@ -3,6 +3,7 @@ Solace-AI Therapy Service - Session State Management.
 Manages therapy session lifecycle, phase transitions, and state tracking.
 """
 from __future__ import annotations
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -88,6 +89,8 @@ class SessionManager:
     def __init__(self, settings: SessionManagerSettings | None = None) -> None:
         self._settings = settings or SessionManagerSettings()
         self._active_sessions: dict[UUID, SessionState] = {}
+        # When a request last asked for each of them (monotonic): by that they leave the memory (WS-15.F7).
+        self._last_used: dict[UUID, float] = {}
         self._user_session_counts: dict[UUID, int] = {}
         logger.info("session_manager_initialized", settings_applied=True)
 
@@ -120,7 +123,7 @@ class SessionManager:
             current_phase=SessionPhase.PRE_SESSION,
         )
 
-        self._active_sessions[session.session_id] = session
+        self.put_session(session)
 
         logger.info(
             "session_created",
@@ -151,7 +154,10 @@ class SessionManager:
         Returns:
             Session state or None if not found
         """
-        return self._active_sessions.get(session_id)
+        session = self._active_sessions.get(session_id)
+        if session is not None:
+            self._last_used[session_id] = time.monotonic()
+        return session
 
     def put_session(self, session: SessionState) -> None:
         """Insert/replace a session in the in-process working cache.
@@ -161,6 +167,7 @@ class SessionManager:
         the same object.
         """
         self._active_sessions[session.session_id] = session
+        self._last_used[session.session_id] = time.monotonic()
 
     def update_state(
         self,
@@ -434,10 +441,23 @@ class SessionManager:
         """
         if session_id in self._active_sessions:
             session = self._active_sessions[session_id]
-            del self._active_sessions[session_id]
+            self.drop_session(session_id)
             logger.info("session_deleted", session_id=str(session_id), user_id=str(session.user_id))
             return True
         return False
+
+    def drop_session(self, session_id: UUID) -> None:
+        """Take a session out of the memory. It goes on where it is stored."""
+        self._active_sessions.pop(session_id, None)
+        self._last_used.pop(session_id, None)
+
+    def last_used(self, session_id: UUID) -> float | None:
+        """When a request last asked for a cached session, on the monotonic clock; None when it is not cached."""
+        return self._last_used.get(session_id, 0.0) if session_id in self._active_sessions else None
+
+    def least_used_first(self) -> list[SessionState]:
+        """The cached sessions, the one that was unused for the longest time first. This is no use of them."""
+        return sorted(self._active_sessions.values(), key=lambda session: self._last_used.get(session.session_id, 0.0))
 
     def purge_user(self, user_id: UUID, before: datetime | None = None) -> int:
         """Forget the user's sessions, or only those that started ``before``, and count on from what stays. Returns the
@@ -445,7 +465,7 @@ class SessionManager:
         sessions = self.get_user_sessions(user_id)
         purged = [s.session_id for s in sessions if before is None or s.started_at < before]
         for session_id in purged:
-            del self._active_sessions[session_id]
+            self.drop_session(session_id)
         if len(purged) < len(sessions):
             self._user_session_counts[user_id] = len(sessions) - len(purged)
         else:

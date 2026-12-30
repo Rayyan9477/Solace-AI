@@ -22,7 +22,7 @@ def _client(create=None, *, key="pk-test", timeout=1):
 
 
 def _reply(text):
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text), finish_reason="stop")])
 
 
 async def test_mvp_139_unavailable_client_never_returns_a_sentinel():

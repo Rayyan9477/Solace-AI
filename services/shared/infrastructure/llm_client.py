@@ -30,13 +30,18 @@ class LLMConfigurationError(Exception):
 class LLMUnavailableError(Exception):
     """Raised by generate() when no usable LLM completion can be produced (IF-15).
 
-    ``reason`` is one of not_configured, disabled, timeout, provider_error, empty_response.
+    ``reason`` is one of not_configured, disabled, timeout, provider_error, setting_refused, empty_response,
+    truncated (the reply was cut) and stopped (a filter, a refusal or an unknown reason ended it).
     The message never carries prompt, response or provider error text.
+
+    ``partial_text`` is what the model had written when its reply was truncated or stopped. It is no answer: never show,
+    store or log it. It is there for a caller that looks for a risk, because a risk that it names already counts.
     """
 
-    def __init__(self, reason: str, service: str = "unknown") -> None:
+    def __init__(self, reason: str, service: str = "unknown", partial_text: str = "") -> None:
         self.reason = reason
         self.service = service
+        self.partial_text = partial_text
         super().__init__(f"LLM unavailable ({reason})")
 
 
@@ -133,11 +138,19 @@ class BedrockSettings(BaseSettings):
 
     ``BEDROCK_MODEL_ID`` has no default: it is chosen at deploy time. ``BEDROCK_ENDPOINT_URL``
     points at the fake LLM in test and E2E only and is refused in strict environments.
+
+    The defaults send what every present Anthropic model takes: no sampling setting and no effort (WS-09.F7).
+    ``BEDROCK_SEND_TEMPERATURE`` is for a model that still takes a temperature, ``BEDROCK_EFFORT`` for one that takes
+    an effort level. A model that thinks spends ``maxTokens`` on its reasoning too, so each request gets
+    ``BEDROCK_REASONING_TOKENS`` more than the caller allows for the answer.
     """
     region: str = Field(default="us-east-1")
     model_id: str = Field(default="")
     endpoint_url: str = Field(default="")
     timeout_seconds: float = Field(default=20.0, gt=0)
+    send_temperature: bool = Field(default=False)
+    effort: Literal["", "low", "medium", "high", "xhigh", "max"] = Field(default="")
+    reasoning_tokens: int = Field(default=2000, ge=0, le=32000)
     model_config = SettingsConfigDict(env_prefix="BEDROCK_", extra="ignore")
 
 
@@ -172,15 +185,17 @@ def _to_converse_request(
     *,
     model_id: str,
     max_tokens: int,
-    temperature: float,
+    temperature: float | None = None,
+    effort: str = "",
 ) -> dict[str, Any]:
     """Convert chat messages to a Converse request.
 
     System messages are hoisted, in order, into ``system``; ``assistant`` stays assistant and
     every other role becomes user; blank texts and assistant turns before the first user turn
     are dropped; consecutive same-role turns merge into one message. Only modelId, system,
-    messages and inferenceConfig (maxTokens, temperature; never topP) are sent: no cachePoint,
-    requestMetadata, additionalModelRequestFields, promptVariables or guardrailConfig.
+    messages and inferenceConfig (maxTokens; a temperature only when one is given; never topP) are
+    sent, and additionalModelRequestFields only for an ``effort``: no cachePoint, requestMetadata,
+    promptVariables or guardrailConfig.
     """
     system: list[dict[str, str]] = []
     turns: list[dict[str, Any]] = []
@@ -204,7 +219,11 @@ def _to_converse_request(
     if system:
         request["system"] = system
     request["messages"] = turns
-    request["inferenceConfig"] = {"maxTokens": max_tokens, "temperature": temperature}
+    request["inferenceConfig"] = {"maxTokens": max_tokens}
+    if temperature is not None:
+        request["inferenceConfig"]["temperature"] = temperature
+    if effort:
+        request["additionalModelRequestFields"] = {"output_config": {"effort": effort}}
     return request
 
 
@@ -221,6 +240,55 @@ def _converse_text(response: Mapping[str, Any]) -> str:
         block["text"] for block in content
         if isinstance(block, Mapping) and isinstance(block.get("text"), str)
     )
+
+
+# How a reply can end: the stopReason of Converse and the finish_reason of the Portkey gateway. Converse reports the
+# refusal of a model as content_filtered. Every reason that stands in neither set stopped the reply, an unknown and a
+# missing one too: we offer no tools, and what nobody knows is no whole answer.
+_ENDED = frozenset({"end_turn", "stop_sequence", "stop"})
+_CONTEXT_FULL = "model_context_window_exceeded"
+_CUT = frozenset({"max_tokens", "length", _CONTEXT_FULL})
+_STOPPED = frozenset({"content_filtered", "content_filter", "guardrail_intervened", "refusal", "malformed_model_output",
+                      "malformed_tool_use", "tool_use", "tool_calls", "function_call"})
+
+
+def _finish_reason(response: Any) -> Any:
+    """The finish_reason of a gateway reply, or None."""
+    choices = getattr(response, "choices", None)
+    return getattr(choices[0], "finish_reason", None) if choices else None
+
+
+def _stop_code(reason: Any) -> str:
+    """The stop reason as a code that may be logged: a known one, ``missing`` or ``unrecognized``."""
+    if reason is None:
+        return "missing"
+    return reason if isinstance(reason, str) and reason in _ENDED | _CUT | _STOPPED else "unrecognized"
+
+
+# What the operator reads when the model refuses a setting of the request: the words of the provider that tell it, the
+# variable, and what to do. The words are only looked for, never logged: they can quote the request.
+_REFUSED_SETTINGS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"temperature", re.IGNORECASE), "BEDROCK_SEND_TEMPERATURE",
+     "The model takes no temperature. Set BEDROCK_SEND_TEMPERATURE=false; until then no request to it succeeds."),
+    (re.compile(r"effort|output_config", re.IGNORECASE), "BEDROCK_EFFORT",
+     "The model does not take this effort level. Leave BEDROCK_EFFORT empty or choose a level that it takes; until then "
+     "no request to it succeeds."),
+    (re.compile(r"maximum tokens you requested|maximum allowed number of output tokens", re.IGNORECASE),
+     "BEDROCK_REASONING_TOKENS",
+     "The model does not write that many tokens. Lower BEDROCK_REASONING_TOKENS or choose another model."),
+)
+
+
+def _refused_setting(exc: BaseException, bedrock: BedrockSettings) -> tuple[str, str] | None:
+    """The variable of the setting that a 400 of the model is about, and what to do; None for every other error."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, Mapping) else None
+    if not isinstance(error, Mapping) or error.get("Code") != "ValidationException":
+        return None
+    sent = {"BEDROCK_SEND_TEMPERATURE": bedrock.send_temperature, "BEDROCK_EFFORT": bool(bedrock.effort)}
+    message = str(error.get("Message") or "")
+    return next(((variable, hint) for words, variable, hint in _REFUSED_SETTINGS
+                 if sent.get(variable, True) and words.search(message)), None)
 
 
 _ERROR_CODE_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -320,6 +388,8 @@ class UnifiedLLMClient:
         self._namespaced_clients: OrderedDict[str, Any] = OrderedDict()
         self._initialized = False
         self._disabled_reason = ""
+        self._refused_setting = ""  # the variable of the setting that the model refused last; empty once it answers
+        self._told_settings: set[str] = set()
         self._request_count = 0
         self._error_count = 0
         self._cache_hits = 0
@@ -478,6 +548,8 @@ class UnifiedLLMClient:
     async def readiness(self) -> tuple[bool, str]:
         """Readiness probe for ``runtime.register_readiness_check("llm", client.readiness, critical=False)``."""
         if self.is_available:
+            if self._refused_setting:
+                return False, f"the model refuses the setting {self._refused_setting}"
             return True, "ok"
         reason = self._disabled_reason
         if not reason:
@@ -584,6 +656,7 @@ class UnifiedLLMClient:
         temperature: float | None = None,
         task_type: str | None = None,
         pinned_context: list[dict[str, str]] | None = None,
+        repeat_if_cut: bool = False,
     ) -> str:
         """
         Generate a response using the configured LLM.
@@ -594,23 +667,26 @@ class UnifiedLLMClient:
             conversation_history: Previous conversation messages. The system messages that lead it
                 are kept; of the rest only the last MAX_HISTORY_MESSAGES are sent, and a system
                 message among them is sent as a user message
-            context: Additional context to append to system prompt
+            context: Our own text to append to the system prompt, with its authority. Never the words of a person
+                or stored text: those go into the messages, or into ``pinned_context`` with the role user
             service_name: Name of the calling service for tracing
             metadata: Additional metadata for tracing
-            max_tokens: Override default max tokens
-            temperature: Override default temperature
+            max_tokens: Override default max tokens, for the answer alone: Bedrock adds the room for reasoning
+            temperature: Override default temperature; Bedrock sends it only with BEDROCK_SEND_TEMPERATURE
             task_type: Auto-adjust parameters by task type.
                 Options: ``crisis``, ``therapy``, ``diagnosis``, ``creative``, ``structured``.
                 Explicit ``temperature`` overrides the preset.
             pinned_context: Messages placed right after the system prompt and never trimmed
-                (for example memory context). Trusted text only: its system messages keep their role
+                (for example memory context). Its system messages keep their role, so only our own text may be one
+            repeat_if_cut: Ask once more, with twice the room, when the reply was cut at its limit. For prose, and
+                only for a caller that limits the time itself
 
         Returns:
-            Generated response text
+            Generated response text; always a reply that the model ended itself
 
         Raises:
-            LLMUnavailableError: no usable completion (not_configured, timeout,
-                provider_error or empty_response).
+            LLMUnavailableError: no usable completion (not_configured, disabled, timeout, provider_error,
+                setting_refused, empty_response, truncated or stopped).
         """
         bedrock = self._settings.provider == "bedrock"
         if self._initialized and self._client is None and self._disabled_reason.startswith("LLM_PHI_EGRESS"):
@@ -647,35 +723,64 @@ class UnifiedLLMClient:
             system_prompt, user_message, conversation_history, context, pinned_context=pinned_context
         )
 
-        try:
-            response = await self._execute_completion(
-                messages=messages,
-                service_name=service_name,
-                metadata=metadata,
-                max_tokens=max_tokens,
-                temperature=effective_temperature,
-                top_p=effective_top_p,
-            )
-            text = _converse_text(response) if bedrock else self._extract_response_text(response)
-        except asyncio.TimeoutError as exc:
+        room = 1
+        while True:
+            try:
+                response = await self._execute_completion(
+                    messages=messages,
+                    service_name=service_name,
+                    metadata=metadata,
+                    max_tokens=max_tokens,
+                    temperature=effective_temperature,
+                    top_p=effective_top_p,
+                    room=room,
+                )
+                text = _converse_text(response) if bedrock else self._extract_response_text(response)
+                if bedrock:
+                    stopped_by = _stop_code(response.get("stopReason") if isinstance(response, Mapping) else None)
+                else:
+                    stopped_by = _stop_code(_finish_reason(response))
+            except asyncio.TimeoutError as exc:
+                self._error_count += 1
+                logger.error("llm_generation_failed", reason="timeout", service=service_name,
+                             error_type=type(exc).__name__)
+                raise LLMUnavailableError("timeout", service_name) from None
+            except Exception as exc:
+                self._error_count += 1
+                reason, error_code = _bedrock_error_details(exc) if bedrock else ("provider_error", None)
+                if bedrock and (refused := _refused_setting(exc, self._bedrock)):
+                    reason = "setting_refused"
+                    self._tell_refused_setting(*refused)
+                details: dict[str, Any] = {"error_type": type(exc).__name__}
+                if error_code is not None:
+                    details["error_code"] = error_code
+                logger.error("llm_generation_failed", reason=reason, service=service_name, **details)
+                raise LLMUnavailableError(reason, service_name) from None
+            self._refused_setting = ""
+            if stopped_by in _ENDED or (stopped_by == "missing" and not text.strip()):
+                break
+            cut = stopped_by in _CUT
+            if cut and repeat_if_cut and room == 1 and stopped_by != _CONTEXT_FULL:
+                logger.warning("llm_reply_cut_asked_again", service=service_name, stopped_by=stopped_by)
+                room = 2
+                continue
             self._error_count += 1
-            logger.error("llm_generation_failed", reason="timeout", service=service_name,
-                         error_type=type(exc).__name__)
-            raise LLMUnavailableError("timeout", service_name) from None
-        except Exception as exc:
-            self._error_count += 1
-            reason, error_code = _bedrock_error_details(exc) if bedrock else ("provider_error", None)
-            details: dict[str, Any] = {"error_type": type(exc).__name__}
-            if error_code is not None:
-                details["error_code"] = error_code
-            logger.error("llm_generation_failed", reason=reason, service=service_name, **details)
-            raise LLMUnavailableError(reason, service_name) from None
+            logger.error("llm_generation_failed", service=service_name,
+                         error_type="TruncatedReply" if cut else "StoppedReply", stopped_by=stopped_by)
+            raise LLMUnavailableError("truncated" if cut else "stopped", service_name, partial_text=text)
         if not text or not text.strip():
             self._error_count += 1
             logger.error("llm_generation_failed", reason="empty_response", service=service_name,
                          error_type="EmptyResponse")
             raise LLMUnavailableError("empty_response", service_name)
         return text
+
+    def _tell_refused_setting(self, variable: str, hint: str) -> None:
+        """Tell the operator once which setting the model refuses, and keep it for the readiness."""
+        self._refused_setting = variable
+        if variable not in self._told_settings:
+            self._told_settings.add(variable)
+            logger.error("llm_setting_refused_by_model", variable=variable, hint=hint)
 
     def _build_messages(
         self,
@@ -718,15 +823,19 @@ class UnifiedLLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
+        room: int = 1,
     ) -> Any:
-        """Execute the completion: Bedrock Converse (off the event loop) or AsyncPortkey."""
+        """Execute the completion: Bedrock Converse (off the event loop) or AsyncPortkey. ``room`` multiplies the limit."""
+        limit = max_tokens or self._settings.max_tokens
+        effective_temperature = temperature if temperature is not None else self._settings.temperature
         if self._settings.provider == "bedrock":
             # D-04: metadata (user and request ids) and top_p are never sent to Bedrock.
             request = _to_converse_request(
                 messages,
                 model_id=self._bedrock.model_id,
-                max_tokens=max_tokens or self._settings.max_tokens,
-                temperature=temperature if temperature is not None else self._settings.temperature,
+                max_tokens=(limit + self._bedrock.reasoning_tokens) * room,
+                temperature=effective_temperature if self._bedrock.send_temperature else None,
+                effort=self._bedrock.effort,
             )
             executor = self._bedrock_executor
             if executor is None:
@@ -751,8 +860,8 @@ class UnifiedLLMClient:
         request_params: dict[str, Any] = {
             "model": self._settings.primary_model,
             "messages": messages,
-            "max_tokens": max_tokens or self._settings.max_tokens,
-            "temperature": temperature if temperature is not None else self._settings.temperature,
+            "max_tokens": limit * room,
+            "temperature": effective_temperature,
         }
         if top_p is not None:
             request_params["top_p"] = top_p

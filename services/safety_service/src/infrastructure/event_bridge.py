@@ -15,7 +15,6 @@ from ..events import (
     SafetyEvent,
     SafetyEventHandler,
     EventType,
-    get_event_publisher,
     to_kafka_event,
 )
 
@@ -26,7 +25,7 @@ from solace_events.service_plane import get_or_create_service_event_plane, get_s
 
 logger = structlog.get_logger(__name__)
 
-# Event types that should be forwarded to Kafka
+# The event types that reach Kafka. Nothing is registered by this list any more (WS-06.F10): see SafetyCrisisNotificationBridge.
 _BRIDGED_EVENT_TYPES = frozenset({
     EventType.CRISIS_DETECTED,
     EventType.CRISIS_RESOLVED,
@@ -136,9 +135,8 @@ class SafetyCrisisNotificationBridge:
     """
     High-level bridge for crisis notifications.
 
-    Integrates with the safety service's event publisher to automatically
-    send crisis and escalation events to Kafka for notification service
-    consumption.
+    Runs the event plane through which the safety service's event publisher
+    sends crisis and escalation events to the notification service.
     """
 
     def __init__(
@@ -152,23 +150,14 @@ class SafetyCrisisNotificationBridge:
             use_mock=use_mock,
             postgres_pool=postgres_pool,
         )
-        self._registered = False
 
     async def start(self) -> None:
-        """Start the bridge and register with the event publisher. A failure releases what was started."""
-        await self._bridge.start()
+        """Make sure that the event plane runs. A failure releases what was started.
 
-        if not self._registered:
-            try:
-                publisher = get_event_publisher()
-                for event_type in _BRIDGED_EVENT_TYPES:
-                    publisher.register_handler(event_type, self._bridge)
-            except BaseException:
-                await self._bridge.stop()
-                raise
-            self._registered = True
-            # The publisher writes to the outbox itself and ignores the handlers (WS-12.8): the bridge runs the plane.
-            logger.info("safety_notification_bridge_started")
+        Nothing is registered with the event publisher: it writes to the outbox by itself (WS-12.8).
+        """
+        await self._bridge.start()
+        logger.info("safety_notification_bridge_started")
 
     async def stop(self) -> None:
         """Stop the bridge."""

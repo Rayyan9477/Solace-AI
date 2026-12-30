@@ -1,10 +1,14 @@
 # Accepted dependency advisories (MVP-359). Created by WS-01.F1 on 2026-11-02; WS-01.10's supply-chain gate reads it.
 #
 # The gate (scripts/ci/supply_chain.py gate) also reads the Trivy scan of our images: every HIGH, CRITICAL or UNKNOWN
-# (not rated yet) finding there, fixed upstream or not, needs an entry of its own. Its target is the image without a tag (for example
-# solace/user-service), or solace/* for a finding of a base image that several of them share. solace/* never covers a
-# package of a lock, and an entry for a lock package never covers that package inside an image. Nothing is accepted
-# by code: a person adds each entry.
+# (not rated yet) finding there needs an entry of its own, and one that has a fix fails with an entry too: take the fix. Its
+# target is the image without a tag (for example solace/user-service), or solace/* for a finding of a base image that
+# several of them share. solace/* never covers a package of a lock, and an entry for a lock package never covers that
+# package inside an image. An entry for an image has two more fields, and covers nothing else:
+#   severity  the rating that was judged; a new rating needs a new look
+#   packages  the packages it is found in, each as <type of Trivy's result>:<package>, so that an entry for debian:libuuid1
+#             says nothing about the libuuid of Alpine in pg-backup
+# Nothing is accepted by code: a person adds each entry.
 #
 # Every pip-audit finding against requirements.lock or requirements-dev.lock must be either fixed (a pin bump in
 # requirements.in / requirements-dev.in) or listed here. One entry per advisory:
@@ -21,7 +25,10 @@
 # WS-01.F5 (2026-12-22) fixed every filelock advisory (4.3.0, dev-only) and orjson PYSEC-2026-4404 (3.11.9).
 # WS-13.F2 (2026-12-22, R-30) fixed both aiosmtplib advisories (5.1.3).
 # WS-01.10 (2026-12-26) upgraded cryptography 46.0.7 -> 50.0.2 and removed its four entries.
-# The 15 entries below stay open: 6 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only.
+# WS-01.F6 (2026-12-29) took orjson and langgraph-sdk out of both locks and every image ([tool.uv] in pyproject.toml) and
+# removed their four entries; a CRITICAL that can be reached is never accepted.
+# Of the 26 entries below, 2 are in the runtime lock (and therefore also in the dev lock), 9 are dev-only and 15 are of the
+# images (last section).
 # tests/build/test_mvp_005_dependency_lock.py::test_mvp_358_checkpoint_path_has_no_accepted_advisories forbids any
 # entry for langgraph, langgraph-checkpoint or langchain-core: those advisories must be fixed, not accepted.
 accepted:
@@ -41,42 +48,6 @@ accepted:
       2026-11-03). The fix, 3.1.3, requires langgraph-checkpoint>=4.3.0; WS-01.F2 pins langgraph-checkpoint 4.1.1,
       the lowest fix for PYSEC-2026-2573, and checkpoint-postgres 3.1.1. Moves with a langgraph-checkpoint 4.3 bump
       and the slot-017 follow-up (WS-10).
-    owner: controller
-    expires: 2027-01-31
-  - id: PYSEC-2026-4240
-    target: langgraph-sdk
-    reason: >-
-      actions= mis-applied on resource-scoped auth decorators (LangGraph server auth; no repo code imports
-      langgraph_sdk, grep 2026-11-03). Fixed in 0.4.4, but langgraph 1.0.10 requires langgraph-sdk>=0.3.0,<0.4.0;
-      WS-01.F2 pins 0.3.15, which fixes PYSEC-2026-2575. Moves with a langgraph upgrade that admits langgraph-sdk
-      0.4.x (1.1.0 still requires <0.4.0).
-    owner: controller
-    expires: 2027-01-31
-  - id: PYSEC-2026-4403
-    target: orjson
-    reason: >-
-      loads() key-cache hash collision can assign a value to the wrong field. No fixed release exists (2.0.10 through
-      3.13.0, the latest on 2026-12-22, are affected). No repo code imports orjson (grep 2026-12-22); it arrives via
-      langsmith, langgraph-sdk, langgraph-checkpoint-postgres and optionally bm25s, whose orjson paths (LangSmith
-      tracing, RemoteGraph, PostgresStore, BM25 save/load) the repo does not use. Bump once orjson publishes a fix.
-    owner: controller
-    expires: 2027-01-31
-  - id: PYSEC-2026-4405
-    target: orjson
-    reason: >-
-      loads() reads a released memoryview. No fixed release exists (3.5.0 through 3.13.0 are affected). Needs a caller
-      that passes a released memoryview; no repo code imports orjson (grep 2026-12-22). Bump once orjson
-      publishes a fix.
-    owner: controller
-    expires: 2027-01-31
-  - id: PYSEC-2026-4406
-    target: orjson
-    reason: >-
-      dumps() writes closing brackets of nested arrays past the output buffer (heap overflow). No fixed release exists
-      (3.10.6 through 3.13.0 are affected), and langgraph-checkpoint-postgres 3.1.1 needs orjson>=3.11.5. No repo code
-      imports orjson (grep 2026-12-22); the library paths that call dumps (LangSmith tracing, RemoteGraph,
-      PostgresStore, BM25 save) are not used. Do not turn on LangSmith tracing while this is open. Bump once orjson
-      publishes a fix.
     owner: controller
     expires: 2027-01-31
   # --- dev lock only (requirements-dev.lock) ------------------------------------------------------------------
@@ -143,3 +114,158 @@ accepted:
       test-only for the frozen Kong auth_plugin tests (D-19); never in requirements.lock (test_mvp_359_312_security_floor).
     owner: controller
     expires: 2027-01-31
+  # --- images: the Debian 13 base (python:3.12-slim) ----------------------------------------------------------
+  # What is left of the first real scan (Trivy database of 2026-12-29, images of WS-01.F6): 15 findings, the same in the nine
+  # services, migrate and sops-tools. Debian has no fix for any of them. When Debian fixes one, take a newer digest of the
+  # base and remove the entry; the gate fails until then. "Our containers" below: uid 1000,
+  # every capability dropped, no-new-privileges (docker-compose.yml, tests/deploy/test_mvp_354_confinement.py);
+  # sops-tools runs without a network and with one person in it, as root on the host and as the operator on a workstation:
+  # sops, age, our Python tools, and in a shell cp, install and chmod for that person's own files (docs/runbooks/secrets.md).
+  - id: CVE-2026-76642
+    target: solace/*
+    severity: HIGH
+    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
+               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
+    reason: >-
+      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) runs its X-mount
+      hooks after a failed mount helper. Our containers start none of its programs, no-new-privileges takes the
+      setuid bit from them, and /etc/fstab is empty.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-78408
+    target: solace/*
+    severity: HIGH
+    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
+               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
+    reason: >-
+      No fix in Debian 13. util-linux, but not a library function that Python calls: nsenter --join-cgroup, run
+      by root, leaks a file descriptor. Our containers start none of its programs, no-new-privileges takes the
+      setuid bit from them, and /etc/fstab is empty.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-78409
+    target: solace/*
+    severity: HIGH
+    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
+               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
+    reason: >-
+      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) with an
+      X-mount.subdir entry in fstab follows a symlink. Our containers start none of its programs,
+      no-new-privileges takes the setuid bit from them, and /etc/fstab is empty.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-78410
+    target: solace/*
+    severity: HIGH
+    packages: [debian:bsdutils, debian:libblkid1, debian:libmount1, debian:libsmartcols1,
+               debian:libuuid1, debian:login, debian:mount, debian:util-linux]
+    reason: >-
+      No fix in Debian 13. util-linux, but not a library function that Python calls: mount(8) does not pin the
+      source of a restricted bind mount in fstab. Our containers start none of its programs, no-new-privileges
+      takes the setuid bit from them, and /etc/fstab is empty.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-91094
+    target: solace/*
+    severity: HIGH
+    packages: [debian:dpkg]
+    reason: >-
+      No fix in Debian 13. dpkg follows symlinks when it unpacks a source package (3.0 quilt). dpkg-source is
+      not in the images, and nothing installs or unpacks a package after the build.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-54369
+    target: solace/*
+    severity: HIGH
+    packages: [debian:libacl1]
+    reason: >-
+      No fix in Debian 13. libacl follows a symlink in a path that a privileged caller hands it. Its callers in
+      the images are cp, install, mv, sed, tar, useradd and usermod; Python does not link it. useradd runs as root
+      only in the build, on fixed paths of the base. Our containers have no privilege to lend. In sops-tools an
+      operator runs cp and install on their own folders, where nobody else can put a symlink.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-146838
+    target: solace/*
+    severity: HIGH
+    packages: [debian:libc-bin, debian:libc6]
+    reason: >-
+      No fix in Debian 13. glibc writes past a buffer in wcrtomb and wcsrtombs under the character set CP1255,
+      which only the locale yi_US has. The images hold the locales C, C.utf8 and POSIX only, LANG is C.UTF-8,
+      and no code of ours sets a locale.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2025-69720
+    target: solace/*
+    severity: HIGH
+    packages: [debian:libncursesw6, debian:libtinfo6, debian:ncurses-base, debian:ncurses-bin]
+    reason: >-
+      No fix in Debian 13. Stack overflow in the program infocmp of ncurses when it prints a crafted terminal
+      description. Nothing of ours starts it.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-16742
+    target: solace/*
+    severity: HIGH
+    packages: [debian:libsystemd0, debian:libudev1]
+    reason: >-
+      No fix in Debian 13. systemd-homed lets a local user add groups. The images hold only libsystemd0 and
+      libudev1, which coreutils, util-linux and PAM need, and no systemd-homed.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-9538
+    target: solace/*
+    severity: HIGH
+    packages: [debian:perl-base]
+    reason: >-
+      No fix in Debian 13 (deferred). The Perl module Archive::Tar takes any size from a tar header. perl-base,
+      which Debian needs, does not contain that module, and nothing of ours starts Perl.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-147836
+    target: solace/*
+    severity: UNKNOWN
+    packages: [debian:perl-base]
+    reason: >-
+      No fix in Debian 13, not rated and not described yet. perl-base, which Debian needs; nothing of ours
+      starts Perl. Read the description when it is published.
+    owner: controller
+    expires: 2027-02-28
+  - id: CVE-2026-147837
+    target: solace/*
+    severity: UNKNOWN
+    packages: [debian:perl-base]
+    reason: >-
+      No fix in Debian 13, not rated and not described yet. perl-base, which Debian needs; nothing of ours
+      starts Perl. Read the description when it is published.
+    owner: controller
+    expires: 2027-02-28
+  - id: TEMP-0000000-071C74
+    target: solace/*
+    severity: UNKNOWN
+    packages: [debian:liblzma5]
+    reason: >-
+      No fix in Debian 13, not rated yet. The LZMA2 encoder of liblzma can write wrong data. We compress one
+      file, the compiled crisis lexicon, at the build: write_compiled_lexicon reads it back and compares it with
+      the full load, or the build fails. A service that finds it damaged loads the lexicon in full.
+    owner: controller
+    expires: 2027-02-28
+  - id: TEMP-0000000-6EAC3E
+    target: solace/*
+    severity: UNKNOWN
+    packages: [debian:liblzma5]
+    reason: >-
+      No fix in Debian 13, not rated yet. The x86 filter of liblzma can hang or write wrong data. We use the
+      default filter chain (LZMA2 only) and unpack only our own file, the compiled crisis lexicon, whose SHA-256
+      is checked first.
+    owner: controller
+    expires: 2027-02-28
+  - id: TEMP-0000000-BA0480
+    target: solace/*
+    severity: UNKNOWN
+    packages: [debian:liblzma5]
+    reason: >-
+      No fix in Debian 13, not rated yet. The threaded encoder of liblzma, when it is started again. Python's
+      lzma module has only the encoder with one thread.
+    owner: controller
+    expires: 2027-02-28

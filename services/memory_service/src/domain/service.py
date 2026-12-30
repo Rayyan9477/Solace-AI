@@ -129,6 +129,20 @@ def _durable_read(source: str) -> Iterator[None]:
         raise MemoryPersistenceError from exc
 
 
+# The sweep that screens again what could not be screened: users and records in one step, and the rest between steps
+_RESCREEN_USERS = 100
+_RESCREEN_RECORDS = 50
+_RESCREEN_PAUSE_SECONDS = 0.05
+# A fact written by staff stands among what is known of the user, so it says who wrote it
+_STAFF_NOTE = "Staff note: "
+
+
+def _fact_text(row: dict[str, Any]) -> str:
+    """The text of a stored fact, as the context and the profile give it."""
+    staff = (row.get("record_metadata") or {}).get("author") == "staff"
+    return _STAFF_NOTE + row["content"] if staff else row["content"]
+
+
 class _ConsolidationIncompleteError(Exception):
     """A step of the pipeline failed. The pipeline has logged its type."""
 
@@ -190,6 +204,7 @@ class MemoryService(ServiceBase):
         self._contexts_begun: dict[tuple[UUID, UUID], None] = {}  # the oldest first
         self._looked_at: dict[tuple[UUID, UUID], UnsummarizedSession] = {}  # by user and session, the oldest first
         self._background_consolidations: set[asyncio.Task[None]] = set()
+        self._rescreen: asyncio.Task[None] | None = None
         self._tier_lock = asyncio.Lock()
         # A gate lives only as long as a call holds it, so no trace of an erased user stays here
         self._user_gates: WeakValueDictionary[UUID, _UserGate] = WeakValueDictionary()
@@ -228,6 +243,9 @@ class MemoryService(ServiceBase):
     async def shutdown(self) -> None:
         """Shutdown the memory service."""
         logger.info("memory_service_shutting_down", stats=self._stats)
+        if self._rescreen is not None:  # the next start screens what is left
+            self._rescreen.cancel()
+            await asyncio.wait({self._rescreen})
         if self._background_consolidations:
             await asyncio.wait(self._background_consolidations, timeout=_STOP_SECONDS)
         for session in list(self._active_sessions.values()):
@@ -320,6 +338,98 @@ class MemoryService(ServiceBase):
             )
             logger.info(event, **log_ids, lexicon_version=lexicon_version)
         return is_crisis
+
+    def start_crisis_rescreen(self) -> None:
+        """Screen again, in the background and once, the stored records that could not be screened.
+
+        A fault of the screen is fixed by a new start of the service, so each start makes one pass over all
+        users. It ends by itself and logs ``crisis_rescreen_finished`` with its counts.
+        """
+        if self._postgres_repo and (self._rescreen is None or self._rescreen.done()):
+            self._rescreen = asyncio.create_task(self._rescreen_unscreened())
+
+    async def _rescreen_unscreened(self) -> None:
+        """The sweep itself. It never raises, except when it is cancelled.
+
+        It lists the users and acts as each of them, so row level security bounds every read and write. A user
+        whose records cannot be read holds up no other one, and a record that fails holds up no later one.
+        """
+        counts = {name: 0 for name in ("users", "unscreened", "marked", "cleared", "left", "unreadable",
+                                       "failed_records", "failed_users")}
+        after: UUID | None = None
+        try:
+            while users := await self._postgres_repo.get_user_ids(after=after, limit=_RESCREEN_USERS):
+                for user_id in users:
+                    counts["users"] += 1
+                    try:
+                        await self._rescreen_user(user_id, counts)
+                    except Exception as exc:
+                        counts["failed_users"] += 1
+                        logger.warning("crisis_rescreen_user_failed", user_id=str(user_id),
+                                       error_type=type(exc).__name__)
+                after = users[-1]
+                await asyncio.sleep(_RESCREEN_PAUSE_SECONDS)
+        except Exception as exc:
+            logger.error("crisis_rescreen_stopped", error_type=type(exc).__name__, **counts)
+            return
+        logger.info("crisis_rescreen_finished", **counts)
+
+    async def _rescreen_user(self, user_id: UUID, counts: dict[str, int]) -> None:
+        after: UUID | None = None
+        with acting_as_user(user_id):
+            while True:
+                rows, unreadable, after = await self._postgres_repo.get_safety_critical_records(
+                    user_id, after=after, limit=_RESCREEN_RECORDS)
+                counts["unreadable"] += unreadable
+                for row in rows:
+                    if row["record_metadata"].get("crisis_source") != "screen_error":
+                        continue
+                    counts["unscreened"] += 1
+                    try:
+                        async with self._writing(user_id) as current:
+                            if not current:  # erased meanwhile
+                                return
+                            record = self._row_to_memory_record(row)
+                            is_crisis = await self._screen_again(record)
+                            if is_crisis is None:
+                                counts["left"] += 1
+                            elif await self._postgres_repo.rewrite_crisis_mark(record):
+                                counts["marked" if is_crisis else "cleared"] += 1
+                    except Exception as exc:  # every start takes the records in the same order: go on with the next
+                        counts["failed_records"] += 1
+                        logger.warning("crisis_rescreen_record_failed", user_id=str(user_id),
+                                       record_id=str(row["id"]), error_type=type(exc).__name__)
+                    await asyncio.sleep(0)
+                if after is None:
+                    return
+                await asyncio.sleep(_RESCREEN_PAUSE_SECONDS)
+
+    async def _screen_again(self, record: MemoryRecord) -> bool | None:
+        """Screen a record that could not be screened and set its mark: whether it is crisis content.
+
+        None when it cannot be said, and the stored record is then left as it is: the screen still fails, or
+        the record is a fact whose message is gone. A fact is a piece of a message, and the piece alone may not
+        show that the message is crisis content, so only its message can clear it. A record that is cleared
+        keeps its retention.
+        """
+        texts = [record.content]
+        source = record.metadata.get("source_session_id")
+        if record.content_type == "fact" and source:
+            try:
+                session_id = UUID(str(source))
+            except ValueError:  # a caller's own value: it names no session
+                return None
+            piece = record.content.lower()
+            messages = [r.content for r in await self._session_records(record.user_id, session_id)
+                        if r.metadata.get("role") not in ("assistant", "system") and piece in r.content.lower()]
+            if not messages:
+                return None
+            texts += messages
+        record.is_safety_critical = False
+        for text in texts:
+            if self._apply_crisis_retention(record, "crisis_safety_override_rescreen", text=text):
+                return None if record.metadata["crisis_source"] == "screen_error" else True
+        return False
 
     async def store_memory(self, user_id: UUID, session_id: UUID | None, content: str,
                            content_type: str, tier: str, retention_category: str,
@@ -613,7 +723,7 @@ class MemoryService(ServiceBase):
         with _durable_read("context_facts"):
             rows = await self._postgres_repo.get_user_facts(
                 user_id, limit=_CONTEXT_FACTS, exclude_safety_critical=True)
-            return previous_summary, [row["content"] for row in rows]
+            return previous_summary, [_fact_text(row) for row in rows]
 
     async def _crisis_history(self, user_id: UUID) -> str | None:
         """What the context says about earlier crises: category codes and a date, never crisis text."""
@@ -986,6 +1096,9 @@ class MemoryService(ServiceBase):
                     dates = [s["session_date"] for s in summaries if s.get("session_date")]
                     first_date = min(dates) if dates else None
                     last_date = max(dates) if dates else None
+                if len(summaries) >= session_limit:  # there can be more than were read
+                    count, first_date = await self._postgres_repo.get_summary_totals(user_id)
+                    total_sessions = max(total_sessions, count)
                 if include_session_history:
                     for s in summaries:
                         recent_sessions.append({
@@ -995,7 +1108,7 @@ class MemoryService(ServiceBase):
                         })
                 if include_knowledge_graph:
                     facts = await self._postgres_repo.get_user_facts(user_id)
-                    knowledge_graph = {"nodes": len(facts), "facts": [f["content"] for f in facts]}
+                    knowledge_graph = {"nodes": len(facts), "facts": [_fact_text(f) for f in facts]}
         else:
             # Fallback to in-memory
             sessions = self._tier_4_episodic.get(user_id, [])

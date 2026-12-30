@@ -6,9 +6,11 @@ Phone numbers and links come only from the resources of the user's locale (D-29)
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Iterable, Mapping, Sequence
 
-from solace_clinical import crisis_resources
+from solace_clinical import UNDETERMINED_LOCALE, crisis_resources, served_locale
+from solace_clinical.resources import FALLBACK_RESOURCES
 from solace_common.enums import CrisisLevel
 
 # The reply of a turn that is no crisis and has no answer.
@@ -69,11 +71,38 @@ def with_safety_footer(reply: str, resources: Iterable[Mapping[str, str]]) -> st
     return reply if _resource_lines(resources) in reply else f"{reply}\n\n{safety_footer(resources)}"
 
 
+def listed_resources(locale: str | None) -> Sequence[Mapping[str, str]]:
+    """The resources that a reply for ``locale`` lists. Nothing is served, so the counter of fallbacks does not move."""
+    served = served_locale(locale)
+    return FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
+
+
+def without_resource_list(reply: str, resources: Iterable[Mapping[str, str]]) -> str:
+    """``reply`` without its list of these resources and the line that leads to it. A reply of nothing else stays."""
+    before, listed, after = reply.partition(_resource_lines(resources))
+    if not listed:
+        return reply
+    text, _, lead = before.rstrip().rpartition("\n")
+    rest = [part.strip() for part in (text if lead.endswith(":") else before, after)]
+    return "\n\n".join(part for part in rest if part) or reply
+
+
+def names_resource(text: str, resource: Mapping[str, str]) -> bool:
+    """Whether ``text`` gives a way to reach ``resource``: its number, or its web address."""
+    numbers = re.findall(r"\d+", resource["contact"])
+    if numbers:
+        return any(re.search(rf"(?<![\d-]){number}(?![\d-])", text) for number in numbers)
+    return resource["contact"].removeprefix("https://").lower() in text.lower()
+
+
 __all__ = [
     "HARMFUL_REPLY_REPLACEMENT",
     "SAFE_FALLBACK_TEXT",
     "crisis_reply_text",
     "harmful_reply_replacement",
+    "listed_resources",
+    "names_resource",
     "safety_footer",
     "with_safety_footer",
+    "without_resource_list",
 ]

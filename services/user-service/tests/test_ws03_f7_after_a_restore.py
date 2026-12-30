@@ -477,6 +477,13 @@ def test_what_was_changed_after_the_first_restore_wins() -> None:
         A: ("acknowledged", "CRITICAL"), B: ("acknowledged", "CRITICAL"), C: ("open", "CRITICAL")}
 
 
+def test_an_assignment_that_was_ended_after_the_first_restore_stays_ended() -> None:
+    """WS-14.F7: the first list still has it, and would have somebody give the patient's data back to that clinician."""
+    old = _list(care_teams=[{"clinician_id": A, "user_id": P}, {"clinician_id": B, "user_id": P}])
+    new = _list(written_at="2026-12-25T18:00:00+00:00", care_teams=[{"clinician_id": B, "user_id": P}])
+    assert _merged(old, new, pairs={(A, P)})["care_teams"] == [{"clinician_id": B, "user_id": P}]
+
+
 def test_an_event_that_was_paged_in_either_list_was_paged() -> None:
     def event(paged: bool) -> list[dict]:
         return [{"event_id": A, "user_id": P, "paged": paged}]

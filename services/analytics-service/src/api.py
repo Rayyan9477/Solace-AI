@@ -203,7 +203,9 @@ class DashboardResponse(BaseModel):
     sessions_last_hour: int
     safety_checks_last_hour: int
     crisis_events_last_24h: int
-    event_totals: dict[str, int]
+    event_totals: dict[str, int] = Field(description=(
+        "Session, memory and personality events by type, counted as they arrived since this process started: not of the last "
+        "hour or day, and not from coverage_start on"))
     generated_at: str
     coverage_start: str
     crisis_events_counted_from: str

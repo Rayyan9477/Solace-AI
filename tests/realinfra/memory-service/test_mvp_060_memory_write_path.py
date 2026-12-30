@@ -147,11 +147,15 @@ async def test_mvp_060_a_summary_never_replaces_another_users_session(
     summary = {"session_id": uuid4(), "session_number": 1, "summary_text": "synthetic", "message_count": 4}
     with acting_as_user(owner):
         await repo.store_session_summary({**summary, "user_id": owner})
-    query = "SELECT * FROM session_summaries WHERE session_id = $1"
-    before = await superuser_conn.fetch(query, summary["session_id"])
+    query = "SELECT * FROM session_summaries WHERE session_id = $1 AND user_id = $2"
+    before = await superuser_conn.fetch(query, summary["session_id"], owner)
     with acting_as_user(intruder), pytest.raises(Exception, match="row-level security"):
-        await repo.store_session_summary({**summary, "user_id": intruder})
-    assert await superuser_conn.fetch(query, summary["session_id"]) == before
+        await repo.store_session_summary({**summary, "user_id": owner})
+    # WS-17.F3: the same id as the intruder's own session is a row of its own, and replaces nothing
+    with acting_as_user(intruder):
+        await repo.store_session_summary({**summary, "user_id": intruder, "summary_text": "synthetic other"})
+    assert await superuser_conn.fetch(query, summary["session_id"], owner) == before
+    assert len(await superuser_conn.fetch(query, summary["session_id"], intruder)) == 1
 
 
 @pytest.mark.parametrize("table", ["memory_records", "session_summaries"])

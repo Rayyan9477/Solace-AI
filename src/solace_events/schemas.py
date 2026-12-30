@@ -66,7 +66,7 @@ class SessionEndedEvent(BaseEvent):
     """Emitted when a therapy session ends."""
     event_type: Literal["session.ended"] = "session.ended"
     duration_seconds: int = Field(ge=0)
-    message_count: int = Field(ge=0)
+    message_count: int | None = Field(default=None, ge=0)  # None: nobody has counted them
     end_reason: Literal["user_initiated", "timeout", "error", "system"] = "user_initiated"
 
 
@@ -86,7 +86,7 @@ class ResponseGeneratedEvent(BaseEvent):
     response_length: int = Field(ge=0)
     generation_time_ms: int = Field(ge=0)
     model_used: str
-    tokens_used: int = Field(ge=0)
+    tokens_used: int | None = Field(default=None, ge=0)  # None: nobody has counted them
 
 
 # Safety Events — CrisisLevel imported from canonical source

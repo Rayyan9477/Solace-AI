@@ -20,6 +20,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 from solace_clinical import RiskSignal, fuse_risk, level_rank, screen_text
 from solace_common.enums import CrisisLevel
+from solace_infrastructure.runtime.metrics import LLM_FALLBACK
 
 logger = structlog.get_logger(__name__)
 
@@ -42,6 +43,9 @@ _SOURCE_LAYERS = {"lexicon": 1, "history": 1, "context": 2, "llm": 4, "trajector
 # The trajectory of the levels (MVP-175): this many of the last turns before this one were LOW or above.
 _TRAJECTORY_TURNS = 5
 _TRAJECTORY_TURNS_AT_RISK = 3
+
+# The code of a check whose LLM layer gave no answer (WS-09.F7). The orchestrator passes it on under this name.
+LLM_LAYER_LOST = "safety_llm_unavailable"
 
 # LLM risk dimensions that have a category code. The others carry no code and add none.
 _LLM_CATEGORIES = {
@@ -115,6 +119,7 @@ class DetectionResult(BaseModel):
     unreliable_sources: list[str] = Field(
         default_factory=list, description="Signals that may raise the level but do not vouch for it"
     )
+    degraded: list[str] = Field(default_factory=list, description="Codes of the layers that this detection lost")
 
 
 class CrisisDetectorSettings(BaseSettings):
@@ -408,8 +413,11 @@ class CrisisDetector:
         if screen.level != CrisisLevel.NONE:
             risk_factors.append(self._risk_factor(signals[0], "lexicon", screen.categories))
 
+        degraded: list[str] = []
         if self._llm_assessor is not None and screen.level != CrisisLevel.CRITICAL:
-            signal, codes = await self._llm_signal(content, user_id)
+            signal, codes, lost = await self._llm_signal(content, user_id)
+            if lost:
+                degraded.append(LLM_LAYER_LOST)
             signals.append(signal)
             categories |= codes
             # An unreliable answer is evidence only when it raises the level.
@@ -458,6 +466,7 @@ class CrisisDetector:
             rule_ids=list(screen.rule_ids),
             lexicon_version=screen.lexicon_version,
             unreliable_sources=[s.source for s in signals if not s.reliable],
+            degraded=degraded,
         )
         logger.info(
             "crisis_detection_complete",
@@ -467,11 +476,13 @@ class CrisisDetector:
             rule_ids=result.rule_ids,
             lexicon_version=result.lexicon_version,
             unreliable_sources=result.unreliable_sources,
+            degraded=result.degraded,
         )
         return result
 
-    async def _llm_signal(self, content: str, user_id: UUID | None) -> tuple[RiskSignal, set[str]]:
-        """The LLM's level and category codes: the higher of its level and its score, reliable or not."""
+    async def _llm_signal(self, content: str, user_id: UUID | None) -> tuple[RiskSignal, set[str], bool]:
+        """The LLM's level and category codes: the higher of its level and its score, reliable or not; then whether
+        the LLM layer was lost for this message."""
         try:
             assessment = await self._llm_assessor.assess(content, user_id=user_id)
             level = max(
@@ -488,10 +499,15 @@ class CrisisDetector:
         except Exception as e:
             # The class name only: exception text can quote the message or the reply.
             logger.warning("llm_assessment_failed", error_type=type(e).__name__)
-            return RiskSignal("llm", CrisisLevel.NONE, 0.0, False), set()
-        return signal, codes if level != CrisisLevel.NONE else set()
+            LLM_FALLBACK.labels(service="safety-service", reason="error").inc()
+            return RiskSignal("llm", CrisisLevel.NONE, 0.0, False), set(), True
+        return signal, codes if level != CrisisLevel.NONE else set(), assessment.lost
 
     def _in_crisis_watch(self, history: dict[str, Any]) -> bool:
+        """``watch_runs``, for a message that is being checked."""
+        return self.watch_runs(history)
+
+    def watch_runs(self, history: dict[str, Any]) -> bool:
         """Whether the last crisis was HIGH or CRITICAL and within ``crisis_watch_seconds`` (MVP-090, D-06).
 
         The history can come from a request body, so a time that cannot be used (missing, malformed or in

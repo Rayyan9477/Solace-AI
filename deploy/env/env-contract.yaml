@@ -401,6 +401,7 @@ variables:
     group: accounts
     notes: base of verification and set-password links; never localhost in strict.
   - {name: USER_SERVICE_CONSENT_DOCUMENT_VERSION, services: [user-service], dev_default: "1.0", strict_default: "1.0", group: accounts, notes: "version of the legal documents that chat needs consent to (D-23). Raising it asks every user again"}
+  - {name: REGISTRATION_ADMISSION, services: [user-service], dev_default: open, strict_default: list, group: accounts, notes: "who may register: open = everybody, list = only an address that an operator admitted (python -m scripts.admissions). Strict refuses to start with open"}
 
   # --- LLM (the five LLM services, existing LLM_ prefix; D-04) -------------------------------
   # Strict traffic goes only to Bedrock, with the host's instance role (never static AWS keys:
@@ -442,6 +443,33 @@ variables:
     dev_default: "20"
     strict_default: "20"
     group: llm
+  - name: BEDROCK_SEND_TEMPERATURE
+    source: BEDROCK_SEND_TEMPERATURE
+    services: *llm
+    format: bool
+    dev_default: "false"
+    strict_default: "false"
+    group: llm
+    notes: >-
+      false works with every model; Anthropic models from Claude Opus 4.7 on refuse a temperature with a 400. true only
+      for a model whose card says that it takes one (WS-09.F7)
+  - name: BEDROCK_EFFORT
+    source: BEDROCK_EFFORT
+    services: *llm
+    dev_default: ""
+    strict_default: ""
+    group: llm
+    notes: >-
+      low, medium, high, xhigh or max; empty sends none and works with every model. low keeps the answers of a model that
+      thinks within the time limits of a turn; a model without effort levels refuses it (WS-09.F7)
+  - name: BEDROCK_REASONING_TOKENS
+    source: BEDROCK_REASONING_TOKENS
+    services: *llm
+    format: int
+    dev_default: "2000"
+    strict_default: "2000"
+    group: llm
+    notes: room for the reasoning of a model that thinks, added to the answer limit of every request; 0 to 32000 (WS-09.F7)
   - name: LLM_PORTKEY_API_KEY
     source: LLM_PORTKEY_API_KEY
     services: *llm
@@ -481,6 +509,8 @@ variables:
   - {name: ORCHESTRATOR_TURN_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "20", strict_default: "20", group: orchestrator}
   - {name: ORCHESTRATOR_AGENT_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "8", strict_default: "8", group: orchestrator}
   - {name: ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "2", strict_default: "2", group: orchestrator}
+  - {name: ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS, services: [orchestrator-service], profiles: [], group: orchestrator, notes: "seconds, a decimal; the code default applies (10); more than 0 and at most 10, any other value stops the start (WS-11.F6)"}
+  - {name: ORCHESTRATOR_SUPERVISOR_LLM_TIMEOUT_SECONDS, services: [orchestrator-service], profiles: [], group: orchestrator, notes: "seconds, a decimal, for the LLM that also looks for a crisis; the code default applies (4); more than 0 and at most 10, any other value stops the start (WS-11.F6)"}
   - {name: ORCHESTRATOR_WS_MAX_PER_USER, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator}
   - {name: ORCHESTRATOR_WS_MAX_FRAME_BYTES, services: [orchestrator-service], format: int, dev_default: "8192", strict_default: "8192", group: orchestrator, notes: WS-11.16}
   - {name: ORCHESTRATOR_WS_MESSAGES_PER_MINUTE, services: [orchestrator-service], format: int, dev_default: "30", strict_default: "30", group: orchestrator, notes: per user (WS-11.16)}
@@ -496,6 +526,7 @@ variables:
   # --- safety, therapy and diagnosis tuning (requests R-12-6, WS-15 R4, WS-16 R5) -----------
   - {name: CRISIS_WATCH_SECONDS, services: [safety-service], format: int, dev_default: "1800", strict_default: "1800", group: clinical, notes: WS-12.6}
   - {name: LLM_ASSESSOR_TIMEOUT_SECONDS, services: [safety-service], dev_default: "1.5", strict_default: "1.5", group: clinical, notes: "seconds, a decimal (WS-12)"}
+  - {name: LLM_ASSESSOR_MAX_TOKENS, source: LLM_ASSESSOR_MAX_TOKENS, services: [safety-service], format: int, dev_default: "300", strict_default: "300", group: clinical, notes: "room for the short JSON answer of the safety assessor, 100 to 4096; raise it when solace_llm_fallback_total of safety-service counts truncated (WS-12.5, WS-09.F7)"}
   - {name: SAFETY_SERVICE_MAX_TRACKED_USERS, services: [safety-service], format: int, dev_default: "10000", strict_default: "10000", group: clinical, notes: WS-12.16}
   - {name: SAFETY_SERVICE_STATE_TTL_SECONDS, services: [safety-service], format: int, dev_default: "86400", strict_default: "86400", group: clinical, notes: WS-12.16}
   - {name: SAFETY_ML_EXTRAS_ENABLED, services: [safety-service], profiles: [], format: bool, group: clinical, notes: "development only (WS-12.18); never set in compose, retired with WS-12.13"}
@@ -672,8 +703,8 @@ variables:
   - {name: ALERTMANAGER_SMTP_PASSWORD, source: ALERTMANAGER_SMTP_PASSWORD, services: [alertmanager], secret: true, format: urlsafe24, group: alerting, notes: SMTP password of the alert relay}
   - {name: ALERTMANAGER_SMTP_REQUIRE_TLS, source: ALERTMANAGER_SMTP_REQUIRE_TLS, services: [alertmanager], format: bool, dev_default: "true", strict_default: "true", group: alerting, notes: false only for a local sink without TLS}
 
-  # --- edge (WS-03.5: Caddy runs in both profiles and gets only its five variables; the two edge
-  # services get the CORS origins and the trusted proxy hop count, MVP-225, D-26) ---------------
+  # --- edge (WS-03.5: Caddy runs in both profiles and gets only its five variables; the services that
+  # it publishes get the CORS origins and the trusted proxy hop count, MVP-225, D-26, WS-13.F11) -
   - {name: DOMAIN, source: DOMAIN, services: [compose], required_in_strict: true, dev_default: "", group: edge, notes: "primary domain; strict Caddy serves api.<DOMAIN> and auth.<DOMAIN> with automatic HTTPS. Blank in dev: localhost"}
   - name: DOMAIN
     source: DOMAIN
@@ -704,12 +735,13 @@ variables:
     notes: "bcrypt hash for the ops dashboards (caddy hash-password). In a dev env file put it in single quotes ('$2a$14$...'), because unquoted every $ starts an interpolation and the hash arrives mangled (MVP-117); the strict file holds the bare hash. The dev default is the hash of a discarded random password."
   - {name: CADDY_API_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://api.localhost:8088", group: edge, notes: "the orchestrator site address. Strict: always api.<DOMAIN> (a plain host, so automatic HTTPS applies; the env file cannot change it). Dev: CADDY_API_SITE, default http://api.localhost:8088"}
   - {name: CADDY_AUTH_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://auth.localhost:8088", group: edge, notes: "the user-service site address. Strict: always auth.<DOMAIN>. Dev: CADDY_AUTH_SITE, default http://auth.localhost:8088"}
+  - {name: GOMEMLIMIT, services: [caddy], profiles: [strict], strict_default: 800MiB, group: edge, notes: "read by the Go runtime: Caddy frees memory sooner near this. Keep it below 85% of the memory limit of the container (WS-13.F11)"}
   - {name: CADDY_API_SITE, source: CADDY_API_SITE, services: [compose], profiles: [dev], dev_default: "http://api.localhost:8088", group: edge, notes: "dev and test only: Caddy's orchestrator site address (an explicit http:// address); strict ignores it and uses api.<DOMAIN>"}
   - {name: CADDY_AUTH_SITE, source: CADDY_AUTH_SITE, services: [compose], profiles: [dev], dev_default: "http://auth.localhost:8088", group: edge, notes: "dev and test only: Caddy's user-service site address; strict ignores it and uses auth.<DOMAIN>"}
   - {name: CORS_ALLOWED_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [compose], format: csv, required_in_strict: true, dev_default: "", group: edge, notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null'). Blank in dev: http://localhost:3000"}
   - name: CORS_ALLOWED_ORIGINS
     source: CORS_ALLOWED_ORIGINS
-    services: [orchestrator-service, user-service]
+    services: [orchestrator-service, user-service, notification-service]
     format: csv
     required_in_strict: true
     dev_default: http://localhost:3000
@@ -717,7 +749,7 @@ variables:
     group: edge
     notes: "comma-separated browser origins the edge services allow. Strict requires it (an edge service refuses to start with none, '*' or 'null')."
   - {name: ORCHESTRATOR_CORS_ORIGINS, source: CORS_ALLOWED_ORIGINS, services: [orchestrator-service], format: csv, required_in_strict: true, dev_default: http://localhost:3000, group: legacy, notes: equals CORS_ALLOWED_ORIGINS}
-  - {name: TRUSTED_PROXY_HOPS, services: [orchestrator-service, user-service], format: int, dev_default: "0", strict_default: "1", group: edge, notes: "X-Forwarded-For hops to trust: 0 in dev (no proxy), 1 in strict (Caddy appends exactly one hop; D-26)"}
+  - {name: TRUSTED_PROXY_HOPS, services: [orchestrator-service, user-service, notification-service], format: int, dev_default: "0", strict_default: "1", group: edge, notes: "X-Forwarded-For hops to trust: 0 in dev (no proxy), 1 in strict (Caddy appends exactly one hop; D-26)"}
 
   - {name: RATE_LIMIT_OVERRIDES_JSON, services: *app, profiles: [], format: json, group: edge, notes: "per-route limits; set only by docker-compose.test.yml (WS-05.21), because it can loosen the auth limits"}
 
@@ -774,7 +806,7 @@ variables:
   - {name: SAFETY_KAFKA_ENABLED, services: [safety-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: SAFETY_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: only a start-up warning compares it; the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
   - {name: SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, notes: "Unused: the broker is KAFKA_BOOTSTRAP_SERVERS; removal waits for WS-12.13"}
-  - {name: THERAPY_KAFKA_ENABLED, services: [therapy-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
+  - {name: THERAPY_KAFKA_ENABLED, services: [therapy-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: only a warning of the strict start names it; EVENTS_ENABLED switches the events; removal waits for WS-12.13"}
   - {name: THERAPY_KAFKA_BOOTSTRAP_SERVERS, services: [therapy-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy, retired: true}
   - {name: KAFKA_ENABLED, services: [notification-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: nothing reads it; removal waits for WS-12.13"}
   - {name: USER_KAFKA_ENABLE, services: [user-service], format: bool, dev_default: "true", strict_default: "true", group: legacy, notes: "Unused: its value is only logged; removal waits for WS-12.13"}

@@ -144,6 +144,7 @@ class _PendingPublish:
     next_attempt_at: float
     backoff: float
     attempt: asyncio.Task[bool] | None = None  # the last one of run_once
+    is_erased: bool = False  # by drop_notices: an attempt that still runs writes no line about the user any more
 
 
 def _pages_first(entries: Iterable[_PendingPublish]) -> list[_PendingPublish]:
@@ -163,7 +164,7 @@ class EventPublishRetrier:
     A page, an event of HIGH or CRITICAL or without a known level, never waits for a notice, one of a lower level: it is
     tried first, a slot stays free for it, and a full queue drops its oldest notice for it (``_notice_dropped``).
 
-    An erasure does not take a waiting page with it: it must reach a clinician.
+    An erasure does not take a waiting page with it: it must reach a clinician. A notice goes with ``drop_notices``.
     """
 
     # Limits the running attempts, not the connections: an attempt that is given up leaves its slot at once, but its
@@ -215,6 +216,16 @@ class EventPublishRetrier:
         record_publish_failure(self._service_name)
         logger.error(f"{self._log_prefix}_publish_retry_notice_dropped", pending=len(self._pending), **event_ids(dropped))
         return True
+
+    def drop_notices(self, user_id: UUID) -> int:
+        """Forget the waiting notices about ``user_id``, who is being erased; return how many. A page stays.
+
+        An attempt that runs goes on, unless the caller ends it, but its end is not logged: nothing was lost.
+        """
+        keys = [key for key, entry in self._pending.items() if entry.event.user_id == user_id and not _is_page(entry.event)]
+        for key in keys:
+            self._pending.pop(key).is_erased = True
+        return len(keys)
 
     def pending(self) -> int:
         """How many events still wait to be captured."""
@@ -280,6 +291,8 @@ class EventPublishRetrier:
         ids = event_ids(entry.event)
         error_type = await publish_within(
             self._publish, entry.event, timeout_seconds, service_name=self._service_name)
+        if entry.is_erased:
+            return error_type is None
         if error_type is not None:
             entry.next_attempt_at = monotonic() + entry.backoff
             entry.backoff = min(entry.backoff * 2, self._max_backoff)

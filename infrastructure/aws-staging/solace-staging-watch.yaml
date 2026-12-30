@@ -1,0 +1,123 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  Solace-AI watcher outside the host. The host sends a heartbeat every five minutes. When it says
+  that something is broken, or when it stays away, an alarm mails the person on call through SNS and not
+  through the mail relays that it watches. The stack also holds the monthly budget. The owner deploys it with
+  admin rights as the stack solace-staging-watch, and it stays when the host stack is replaced.
+
+Parameters:
+  OnCallEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s,]+@[^@\\s,]+\\.[^@\\s,]+$"
+    Description: The mailbox that gets these alarms and the budget mails. It must confirm the mail that SNS sends.
+
+  HostStackName:
+    Type: String
+    Default: solace-staging
+    AllowedPattern: "^[A-Za-z][A-Za-z0-9-]{0,127}$"
+    Description: The stack name of the watched host, which is the value of the dimension Stack of its heartbeat.
+
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    MaxValue: 10000
+    Description: >
+      The budget of the whole account for a month, in US dollars. The host around the clock costs
+      about 157 (list prices of December 2026: m5.xlarge, 160 GB of disk, one address).
+
+Resources:
+  # Not the topic of the host stack, which goes when that stack goes.
+  WatchTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Solace watcher
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref OnCallEmail }
+      Tags:
+        - { Key: Project, Value: solace-staging }
+
+  # The names are fixed, because the owner types them to silence the alarms (DEPLOY.md section 3.1).
+  # Minimum: one bad heartbeat makes its five minutes bad. Three such periods in a row raise the alarm. Missing data is
+  # bad too, but CloudWatch first looks further back for real data, so silence can take about 25 minutes to be noticed.
+  AlertPathAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-alert-path"
+      AlarmDescription: >
+        Prometheus or Alertmanager does not work, or the host sends nothing at all. Until it is repaired, no
+        alert about the services reaches anybody (docs/runbooks/alerting.md).
+      Namespace: SolaceStaging
+      MetricName: AlertPathOk
+      Dimensions: [{ Name: Stack, Value: !Ref HostStackName }]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref WatchTopic]
+
+  MailRelayAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-mail-relay"
+      AlarmDescription: >
+        A mail relay refuses the login of the host, or the host sends nothing at all. Crisis pages or alerts may
+        not arrive, so tell the clinicians on call by phone (docs/runbooks/alerting.md).
+      Namespace: SolaceStaging
+      MetricName: MailRelayOk
+      Dimensions: [{ Name: Stack, Value: !Ref HostStackName }]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref WatchTopic]
+
+  EdgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-edge"
+      AlarmDescription: >
+        The public address of the API or of the login does not answer, or the host sends nothing at all. Users
+        cannot reach the service (docs/runbooks/alerting.md).
+      Namespace: SolaceStaging
+      MetricName: EdgeOk
+      Dimensions: [{ Name: Stack, Value: !Ref HostStackName }]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref WatchTopic]
+
+  # No filter: it counts everything in the account. AWS cannot change the mails of a budget, only replace the
+  # budget, and the name is taken. For another mailbox delete this stack and create it again.
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyBudgetUsd, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification:
+            { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref OnCallEmail }
+        - Notification:
+            { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref OnCallEmail }
+
+Outputs:
+  WatchTopicArn:
+    Description: The alarms go here. The mail subscription counts only after it was confirmed.
+    Value: !Ref WatchTopic
+  BudgetName:
+    Value: !Ref MonthlyBudget

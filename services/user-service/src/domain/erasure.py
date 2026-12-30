@@ -115,6 +115,8 @@ FIRST_PASS_SECONDS = 30.0  # after the start of the service
 # For one repeat, of which this service's own stores get the second: a server that hangs must not hold up the others.
 REPEAT_LIMIT_SECONDS = 30.0
 REPEAT_ERASE_SECONDS = 20.0
+# D-24: every service has erased the user within this time of the request. The last repeat comes an hour before.
+CONFIRMED_WITHIN = timedelta(hours=24)
 
 
 @dataclass(frozen=True)
@@ -254,13 +256,14 @@ async def repeat_due_erasures(
 
     ``delays`` count from the request, and a repeat also waits until the last event was sent the first delay ago: after
     an outage of the broker or of this service the events do not go out together. A repeat that fails or hangs is logged
-    and stays due. Two processes can call this at the same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
+    and stays due. A request that some service has not confirmed in time is logged too. Two processes can call this at the
+    same time: both erase, one publishes. The reports of the other services do not change a request that is complete.
 
     Returns:
         Number of repeats published
 
     Raises:
-        Exception: the due requests could not be read
+        Exception: the due requests, or those that are not confirmed, could not be read
     """
     due = await run_within(requests.due_repeats(delays, finished_since=REPEATS_EXIST_SINCE), REPEAT_LIMIT_SECONDS)
     published = 0
@@ -273,6 +276,9 @@ async def repeat_due_erasures(
                 raise asyncio.CancelledError from exc
             # Type only: a database error can quote a row.
             logger.warning("erasure_repeat_failed", request_id=str(repeat.request_id), error_type=type(exc).__name__)
+    # At every pass, so that the alert on the line lasts as long as the request is open (WS-04.F6).
+    for request_id in await run_within(requests.unconfirmed(CONFIRMED_WITHIN), REPEAT_LIMIT_SECONDS):
+        logger.error("erasure_not_confirmed", request_id=str(request_id))
     return published
 
 

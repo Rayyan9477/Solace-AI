@@ -101,6 +101,12 @@ class _FakeAdmin:
         assert self.started and not self.closed
         return {"brokers": [{"node_id": n} for n in range(self.brokers)], "controller_id": 0}
 
+    async def describe_configs(self, resources: list[Any]) -> list[Any]:
+        """Every topic keeps what the registry says (WS-06.F10 has the tests of one that does not)."""
+        assert self.started and not self.closed
+        entries = [("retention.ms", str(SEVEN_DAYS_MS), False, 1, False, []), ("segment.ms", "21600000", False, 1, False, [])]
+        return [SimpleNamespace(API_VERSION=2, resources=[(0, None, 2, r.name, entries) for r in resources])]
+
     async def create_topics(self, new_topics: list[Any]) -> Any:
         assert self.started and not self.closed
         self.asked += new_topics
@@ -129,7 +135,7 @@ async def test_mvp_269_ensure_topics_creates_only_missing_topics():
     users = next(topic for topic in admin.asked if topic.name == "solace.users")
     assert (users.num_partitions, users.replication_factor) == (2, 1)
     assert users.topic_configs == {
-        "retention.ms": str(SEVEN_DAYS_MS), "cleanup.policy": "delete", "min.insync.replicas": "1"}
+        "retention.ms": str(SEVEN_DAYS_MS), "segment.ms": "21600000", "cleanup.policy": "delete", "min.insync.replicas": "1"}
 
 
 async def test_mvp_269_nothing_is_asked_for_when_every_topic_exists():

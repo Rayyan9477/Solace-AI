@@ -232,12 +232,12 @@ The repository features comprehensive automation powered by GitHub Actions:
   - **Dynamic Matrix Planning**: Discovers all 28+ test suites and 10 container images dynamically.
   - **Process-Isolated Execution**: Runs unit tests, real-infrastructure suites, and syntax checks concurrently.
   - **In-Container Module Probing**: Builds images from repository root context and verifies startup and import resolution inside the container.
-  - **Fast Caching & Path Filtering**: Leverages `actions/cache@v4` on `~/.cache/uv` and skips runner dispatch on docs-only changes.
+  - **Fast Caching & Path Filtering**: Leverages `actions/cache@v4` on `~/.cache/uv` and leaves docs-only changes to a workflow of one job, which runs the unit suites and the secret scan ([.github/workflows/docs.yml](../.github/workflows/docs.yml)).
   - **On-Demand E2E**: End-to-end tests run on manual dispatch across `dev` or `strict` profiles.
 
 - **Continuous Delivery** ([.github/workflows/cd.yml](../.github/workflows/cd.yml)):
   - Triggers on release tags (`v*.*.*`) or manual deployment workflow dispatch.
-  - Builds and publishes container images to **GitHub Container Registry (`ghcr.io`)** tagged with semantic release versions, commit SHAs, and `latest`.
+  - Builds and publishes container images to **GitHub Container Registry (`ghcr.io`)** tagged with semantic release versions, commit SHAs, and `latest`, after the unit suites and the supply-chain gate have passed for that commit. It deploys nothing.
 
 ---
 

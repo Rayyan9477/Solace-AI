@@ -113,7 +113,10 @@ async def test_mvp_073_memory_context_stays_apart_from_the_history():
     llm, state = RecordingLLM(), _state()
     state["assembled_context"] = "The user has a dog."
     await ChatAgent(llm_client=llm).process(state)
-    assert llm.calls[0]["context"] == "The user has a dog." and llm.calls[0]["user_message"] == CURRENT
+    [pinned] = llm.calls[0]["pinned_context"]  # data, never a part of our own prompt (WS-09.F7)
+    assert pinned["role"] == "user" and pinned["content"].endswith("\n\nThe user has a dog.")
+    assert "dog." not in str(llm.calls[0]["conversation_history"]) + llm.calls[0]["system_prompt"]
+    assert llm.calls[0]["user_message"] == CURRENT and not llm.calls[0].get("context")
     assert "metadata" not in llm.calls[0]  # D-04: no ids leave the orchestrator
 
 

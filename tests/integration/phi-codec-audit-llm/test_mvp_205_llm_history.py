@@ -33,7 +33,7 @@ async def _portkey_client(monkeypatch, seen):
 
     async def create(**request):
         seen.update(request)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")])
 
     fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     client = UnifiedLLMClient(
@@ -167,7 +167,7 @@ async def test_mvp_205_bedrock_receives_pinned_and_leading_context_in_system(mon
     })
     client = UnifiedLLMClient(
         LLMClientSettings(_env_file=None, provider="bedrock"),
-        bedrock_settings=BedrockSettings(model_id=MODEL_ID),
+        bedrock_settings=BedrockSettings(model_id=MODEL_ID, send_temperature=True, reasoning_tokens=0),
         bedrock_client_factory=lambda **_: runtime,
     )
     await client.initialize()

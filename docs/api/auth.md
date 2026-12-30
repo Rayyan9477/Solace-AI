@@ -31,7 +31,9 @@ These can come from any route here:
 |---|---|---|---|
 | 422 | `VALIDATION_ERROR` | The body does not fit. `error.details` lists `field`, `message` and `type`, never the value sent | Correct the input |
 | 401 | `UNAUTHORIZED` | The access token is missing, expired or invalid, or its session has ended | Refresh once; if that fails, log in |
+| 413 | `REQUEST_TOO_LARGE` | The body has more than 64 KB | Send a shorter body |
 | 429 | `RATE_LIMIT_EXCEEDED` | Too many requests | Wait for `Retry-After` seconds |
+| 429 | `TOO_MANY_OPEN_REQUESTS` | Too many requests from this address without a valid token have not sent their whole body | Wait for `Retry-After` seconds |
 | 503 | `RATE_LIMIT_UNAVAILABLE` | Requests cannot be counted, so sign-in is closed. Paths under `/api/v1/auth/` and the password change only | Wait for `Retry-After` seconds |
 | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The session store cannot be reached. Nothing was signed in or out for certain | Keep the tokens and try again |
 | 503 | `HTTP_503` | The service is starting or stopping | Try again |
@@ -89,6 +91,20 @@ A token pair is always this body:
 
 ## Account
 
+### The signup, screen by screen
+
+1. Name, address and password: `POST /api/v1/auth/register`, then the verification link, then the login.
+2. **The five consents that chat needs**, each a statement of its own that the person ticks: `terms_of_service`, `privacy_policy`,
+   `data_processing`, `ai_companion_disclosure` (the companion is an AI and not a clinician) and `age_18_or_older` (the person is 18 or
+   older). Send each with `POST /api/v1/users/me/consent`. Never tick one in advance. Whoever is not 18 cannot use the product: do not
+   ask for a birth date, and do not send one; none is stored.
+3. **The crisis contact, which is optional.** Ask whether a clinician may contact the person in a crisis: the consent
+   `crisis_contact`. Only with it does a crisis page show the clinician the person's name, address and phone number; without it the page
+   names nobody. Ask on the same screen for a phone number, also optional, and send it as `phone_e164` with
+   [`PUT /api/v1/users/me`](#get-and-put-apiv1usersme). Say what it is for, and that both can be changed at any time. A phone number
+   without the consent reaches nobody.
+4. Refresh once: the new access token has the consents in `cns`, and chat opens.
+
 ### `POST /api/v1/auth/register`
 
 Body: `email`, `password` (8 to 128 characters with an upper-case letter, a lower-case letter and a digit), `display_name`
@@ -100,8 +116,11 @@ Answer: `202`, for a new address and for a known one. It does not wait for any e
 {"status": "accepted"}
 ```
 
+- **Staging and production give an account only to an address that the operator admitted**, with a password or with Google. Every
+  other address gets the same `202`, and then neither an account nor an email. So the text after a 202 says "If this address may
+  register, a link is on its way", and names a way to ask for help.
 - A new address gets an email with a verification link. The owner of a known address gets a notice that they already have an
-  account, at most 3 an hour. Nothing changes in that account.
+  account, at most 3 an hour. Its link opens the web app at `/login`. Nothing changes in that account.
 - There is no user ID in the answer. Log in after the verification and read `sub`.
 - The address is stored in lower case, an international domain in its ASCII form. Reserved domains such as `.test`, and letters
   outside ASCII before the `@`, are a 422.
@@ -150,9 +169,15 @@ Answer: `202`, always the same, whether the address has an account or not:
 {"status": "accepted"}
 ```
 
-An account gets an email with a link that works once, for 30 minutes, at most 3 an hour. Each new link ends the older ones. The link opens
-the web app at `/reset-password?token=...`; the app asks for the new password and sends the next request. Say "If this address has an
-account, a link is on its way", and take the token out of the address bar (`history.replaceState`) before the page loads anything else.
+An account gets an email with a link that works once, for 30 minutes. One client gets at most 3 an hour for one address, and all clients
+together 10 an hour. A client is a network address, or an IPv6 network (/64). A request over these limits is mailed only while no link of the
+account works, so nobody can keep the owner without a way back by asking for links: either the newest mail works, or the next request brings
+one. That makes 12 mails an hour at most, unless the links are used. A mail that the mail service did not take (it could not be reached, or
+turned the request down) does not count, so the next request is mailed. If the service reports a failed delivery, or gives no answer, the
+mail may still arrive, so its link stays: over the limits, the next mail can then take up to 30 minutes, even if the last one never comes.
+Each new link ends the older ones. The link opens the web app at `/reset-password?token=...`; the app asks for the new password and sends
+the next request. Say "If this address has an account, a link is on its way. Use the newest mail", and take the token out of the address
+bar (`history.replaceState`) before the page loads anything else.
 
 Limit: 5 a minute.
 
@@ -172,20 +197,30 @@ Answer: `200`. It gives no tokens, so log in next:
   account and your new password. If your Google account has the same address, you can sign in with Google again and link it with that
   password". Offer the password first: a Google account with [another address](#a-google-account-with-another-address) opens a new
   account. Without the field there was no link, and there is nothing to say.
-- It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended.
-- It does not change the second factor: the next login asks for a code as before.
+- It verifies the address and lifts the lock after wrong passwords. A suspended account stays suspended. Somebody who goes on sending
+  wrong passwords can lock it again before the user has logged in, and the login then answers `401 INVALID_CREDENTIALS` for the right
+  password. So send the [login](#post-apiv1authlogin) with the new password directly after the `200`, without asking for it again. If that
+  is a 401, offer a new link: another reset lifts the lock again. A user who is logged in stays logged in while the account is locked.
+- It does not change the second factor: the next login asks for a code as before. There is one exception, for a user and never for a
+  clinician or an administrator. A second factor that was set up before anybody had proved the mailbox may be somebody else's, so the reset
+  takes it off, with its recovery codes. A proof is an earlier reset by email, or a linked Google account; the verification link alone is
+  none, because the owner can open it for a registration that somebody else made. A proof counts also when the link to Google is gone, after
+  this reset or a password change. The answer then has one more field:
+  `{"status": "password_reset", "second_factor_removed": true}`. Say "Your second factor was removed", and offer to
+  [set it up again](#second-factor) after the login: it then stays at the next reset. Without the field nothing was removed.
 
 | Status | Code | Meaning | What to do |
 |---|---|---|---|
 | 400 | `INVALID_RESET_TOKEN` | The link is unknown, expired or used, or there is a newer one | Offer a new link |
 | 422 | `VALIDATION_ERROR` | The new password is too weak. The link still works | Ask for another password |
-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in. It also says when Google sign-in has to be linked again: show it | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
+| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | `message` tells which: the password could not be stored, or it was changed and some devices may still be logged in. It also says when Google sign-in has to be linked again, or a second factor was removed: show it | Send the same request again. If that is a 400, offer a new link: another reset logs the devices out |
 
 Limit: 10 a minute, together with account-setup.
 
 ### `POST /api/v1/users/account-setup`
 
-Sets the first password of an account that an operator created (clinicians, administrators). Body: `token` of the one-time link
+Sets the first password of an account that an operator created (clinicians, administrators). The link opens the web app at
+`/set-password?token=...`; the app asks for the new password and sends this request. Body: `token` of the one-time link
 and `new_password`. Answer: `204`; log in next.
 
 | Status | Code | Meaning |
@@ -231,6 +266,10 @@ Answer: `202`. The other services delete their data in the background; the ID na
 {"erasure_request_id": "7c1d0a52-0000-4000-8000-000000000001"}
 ```
 
+Not everything goes: crisis records stay under a pseudonym that the audit trail still ties to the account, and the consents, the
+audit trail and the backups stay too
+([what an erased account leaves](../KNOWN-LIMITATIONS.md#28-data-and-accounts)). So the app must not promise that everything is deleted.
+
 After a `202` delete both tokens. A device that could not be logged out loses access at its next refresh. In development the ID can
 be `null`: no other service was told.
 
@@ -239,21 +278,34 @@ be `null`: no other service was told.
 | 401 | `REAUTH_REQUIRED` | The reauth token is missing, expired, used, or of another session. Nothing was deleted by this request | Reauth, then send the request again. If reauth answers `ACCOUNT_UNAVAILABLE` after a lost answer, the earlier request deleted the account |
 | 403 | `REAUTH_PURPOSE_MISMATCH` | The reauth token was issued for another purpose. It is not used up | Correct the client |
 | 404 | `USER_NOT_FOUND` | The account is already deleted | Log out |
+| 409 | `ON_CALL` | A clinician who is on call cannot delete the account. Nothing was deleted, and the session goes on | Show `message`: ask an admin to take you off call first |
 | 503 | `ERASURE_INCOMPLETE` | The deletion did not finish. The account is normally still there | Reauth and try again later. If the session has ended, log in first |
 | 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The tokens could not be checked. Nothing was deleted | Try again later |
 
-The profile itself is `GET` and `PUT /api/v1/users/me`. `PUT` takes the same `locale` forms as register.
+### `GET` and `PUT` /api/v1/users/me
+
+The profile. `PUT` changes only the fields that are sent: `display_name`, `timezone`, `locale` (the forms of register), `avatar_url`,
+`bio` and `phone_e164`. Both answer `200` with the whole profile.
+
+- `phone_e164` is optional: `+`, the country code and the number, digits only, for example `+15555550100`. An empty text removes it; in
+  the answer it is then `null`. It is encrypted, goes with the account, and reaches a clinician only in a crisis page, with the consent
+  `crisis_contact`.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `PHONE_SET_BY_OPERATOR` | The phone number of a clinician or admin is set by an operator. Nothing was changed. Show `message`: they ask an operator, who has a command for it |
+| 422 | `VALIDATION_ERROR` | A field has a wrong form. Nothing was changed |
 
 ### `POST /api/v1/users/me/consent`
 
 Records one consent or its revocation. Needs an access token. Body: `consent_type`, `granted` and `version`, the version of the document
-that the user saw. Chat needs `terms_of_service`, `privacy_policy`, `data_processing` and `ai_companion_disclosure`, each given for the
-current version.
+that the user saw. Chat needs `terms_of_service`, `privacy_policy`, `data_processing`, `ai_companion_disclosure` and `age_18_or_older`,
+each given for the current version. `crisis_contact` is optional: see [the signup](#the-signup-screen-by-screen).
 
 Answer: `201` with the stored record.
 
 - **After a grant** the tokens still say what they said before. Refresh once to get the new `cns`.
-- **Revoking one of these four** logs out **every device, this one included**. The user can log in again, but chat stays closed until the
+- **Revoking one of the five that chat needs** logs out **every device, this one included**. The user can log in again, but chat stays closed until the
   consent is given again.
 
 | Status | Code | Meaning | What to do |
@@ -532,7 +584,7 @@ first sign-in, already verified and linked. An account that only has the same ad
 | `code` | The one-time code | Post it to `/exchange` within 60 seconds |
 | `error` = `account_link_required`, with `link_code` | An account with this address exists and is not linked to this Google account. Its state is not told | Ask for the account's password and post it with the code to `/link` within 5 minutes |
 | `error` = `email_not_verified` | Google has not verified the address of the Google account | Tell the user to verify it at Google, or to register with a password |
-| `error` = `account_unavailable` | The linked account is suspended, locked or deleted | Offer support |
+| `error` = `account_unavailable` | The linked account is suspended, locked or deleted, or there is no account yet and the operator has not admitted this address | Offer support |
 | `error` = `oauth_failed` | The user cancelled, Google or this service did not answer as expected, or no account could be created from the Google identity | Start again once; if it ends the same way, do not retry, and offer registration with another address or support |
 
 Without a valid sign-in there is no address to go back to, so these two are JSON and no redirect:
@@ -577,7 +629,8 @@ a 422 does not use it up.
 A wrong password counts like one at login: five lock the account for 30 minutes.
 
 The password of an account that somebody else registered with the user's address is unknown to the user. Offer `/auth/password/forgot`: the
-mail goes to the user, the reset ends the other person's access, and the new password then links the Google account.
+mail goes to the user, the reset ends the other person's access and a second factor that the other person set up, and the new password then
+links the Google account.
 
 A new password ends every link of the account to a Google account, and every `code` and `link_code` from before it: after
 `/auth/password/reset` and after `/users/me/password`. So does an operator who resets the credentials of an account (a lost second factor,

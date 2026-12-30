@@ -1,7 +1,6 @@
-# syntax=docker/dockerfile:1.7
 # Build context: repository root.  docker build -f services/user-service/Dockerfile .
 # The service's own src/ is merged over the shared src/ (REV-31 dual import root) and runs as src.main:app.
-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS builder
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.8.2@sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1 /uv /usr/local/bin/uv
 WORKDIR /build
 COPY requirements.lock ./requirements.lock
@@ -10,10 +9,11 @@ RUN uv venv /opt/venv --python /usr/local/bin/python3.12 \
 COPY docker/entrypoint.sh /build/entrypoint.sh
 RUN sed -i 's/\r$//' /build/entrypoint.sh && chmod 0755 /build/entrypoint.sh
 
-FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS runtime
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
+# WS-01.F6: nothing in here installs a package or opens an SQLite file, so apt and SQLite do not ship with their holes.
 RUN groupadd --gid 1000 appuser \
  && useradd --uid 1000 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
- && apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+ && dpkg --purge --force-remove-protected --force-depends apt libapt-pkg7.0 libseccomp2 sqv libsqlite3-0 liblastlog2-2
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /build/entrypoint.sh /app/docker/entrypoint.sh
 WORKDIR /app
@@ -28,6 +28,6 @@ ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHON
     SERVICE_NAME=user-service SERVICE_PORT=8001
 USER appuser
 EXPOSE 8001
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD curl -fsS "http://127.0.0.1:${SERVICE_PORT}/live" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD python -I -S -c "import http.client, os, sys; c = http.client.HTTPConnection('127.0.0.1', int(os.environ['SERVICE_PORT']), timeout=4); c.request('GET', '/live'); sys.exit(c.getresponse().status != 200)"
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
 CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75"]

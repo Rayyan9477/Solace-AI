@@ -59,6 +59,19 @@ def test_a_backup_metric_that_nobody_writes_also_fires(alert, store):
     expr = _rules()[alert]["expr"]
     assert f"absent_over_time({selector})" in expr and f"last_over_time({selector})" in expr
 
+def test_the_end_of_the_postgres_certificate_is_announced_30_days_before():
+    """WS-04.F6: the CA and the server certificate end together after a year, and then no service reaches the database."""
+    rule = _rules()["PostgresCertificateExpires"]
+    assert rule["labels"] == {"severity": "page"} and rule["for"] == "5m"
+    assert "< 30 * 86400" in rule["expr"] and "min(" in rule["expr"]      # one alert, whichever of the two ends first
+    metric, = set(re.findall(r"solace_\w+", rule["expr"]))
+    agent = (REPO / "deploy/backup/solace-backup.sh").read_text(encoding="utf-8")
+    assert f"CERT_METRIC={metric}\n" in agent
+    section = _section("PostgresCertificateExpires")
+    assert "secrets.md#renew-the-postgres-certificate" in section and "/textfile/solace_certificates.prom" in section
+    renew = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8").split("\n### Renew the Postgres certificate\n", 1)[1].split("\n### ", 1)[0]
+    assert "PostgresCertificateExpires" in renew and "deploy.md#stop-the-services-in-order" in renew
+
 def test_the_audit_rule_does_not_take_a_nan_for_a_result():
     # every audited service exports the gauge, as NaN: absent() is never true, only "no 1 from user-service" says so
     expr = _rules()["AuditChainVerifyFailed"]["expr"]

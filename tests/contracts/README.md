@@ -23,7 +23,9 @@ path_example, query_example}, response: {status, body_schema}}`. `body_schema` i
   `path_example`, or failing that in `body_example` (for a route that also carries the id in its body). The
   loader refuses a placeholder with no value, and a `path_example` key that names no placeholder.
 - `body_example` is the JSON body. Leave it null for a body-less GET or DELETE: the provider check then sends
-  no body, and the consumer check reads no body.
+  no body, and the consumer check reads no body. A route whose body is a JSON array (`/batch`) takes a non-empty
+  list of objects: the consumer then sends an array whose items each have every key that all example items have,
+  with the JSON type of the first one.
 - `query_example` holds the query parameters. The provider check sends them, and the consumer must send every
   key with a non-empty value. Extra query keys are allowed.
 - On the consumer side a placeholder matches any one non-empty segment, so the consumer may use its own ids.

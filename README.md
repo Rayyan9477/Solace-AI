@@ -38,9 +38,11 @@ Needs Python 3.12 and Docker with Compose v2.
 
    ```bash
    python -m pip install "uv==0.8.2"
-   python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\Activate.ps1
+   python -m venv .venv && source .venv/bin/activate
    uv pip sync --require-hashes requirements-dev.lock
    ```
+
+   In PowerShell `source` and `&&` do not work: type the first block of `infrastructure/aws-staging/DEPLOY.md`, "The order for the owner".
 
 2. The stack boots on public, dev-only secrets, with no `.env`. To use your own secrets instead, do this once first
    ([secrets runbook](docs/runbooks/secrets.md)):

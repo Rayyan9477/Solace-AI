@@ -20,7 +20,13 @@
         "cloudformation:TagResource",
         "cloudformation:UntagResource"
       ],
-      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging*/*"
+      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging/*"
+    },
+    {
+      "Sid": "WatchStackOutputs",
+      "Effect": "Allow",
+      "Action": "cloudformation:DescribeStacks",
+      "Resource": "arn:aws:cloudformation:us-east-1:253025918446:stack/solace-staging-watch/*"
     },
     {
       "Sid": "UnscopedReads",
@@ -261,9 +267,7 @@
       "Effect": "Allow",
       "Action": [
         "budgets:ViewBudget",
-        "budgets:CreateBudget",
-        "budgets:ModifyBudget",
-        "budgets:DeleteBudget"
+        "budgets:ModifyBudget"
       ],
       "Resource": "arn:aws:budgets::253025918446:budget/solace-staging-*"
     }

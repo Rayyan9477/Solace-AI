@@ -206,7 +206,7 @@ class HangingRegistry(InMemoryThreadRegistry):
     async def bind_or_verify(self, **kw):
         await asyncio.Event().wait()
 
-    async def record_turn(self, *args):
+    async def record_turn(self, *args, **took):
         await asyncio.Event().wait()
 
 

@@ -29933,7 +29933,7 @@ index ff5f275..48e4e40 100644
  
      class Builder(FakeBuilder):
 diff --git a/services/orchestrator_service/tests/test_mvp_072_client_contract.py b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
-index b1e8976..db4c7cd 100644
+index b1e8976..ac23f87 100644
 --- a/services/orchestrator_service/tests/test_mvp_072_client_contract.py
 +++ b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
 @@ -6,6 +6,7 @@ import json
@@ -30000,7 +30000,7 @@ index b1e8976..db4c7cd 100644
      codes |= {f"{agent}_unavailable" for agent in ("therapy", "diagnosis", "personality", "assessment", "memory")}
      # Codes of therapy and diagnosis, which a turn passes on. Read from their source, not imported.
      constant = re.compile(r'^[A-Z_]+ = "([a-z_]+_(?:unavailable|unpublished|failed|timeout))"$', re.MULTILINE)
-@@ -536,12 +548,11 @@ def test_mvp_072_the_index_has_every_route_that_the_edge_makes_public():
+@@ -536,13 +548,20 @@ def test_mvp_072_the_index_has_every_route_that_the_edge_makes_public():
                | _routes(f"{users}/oauth.py", "oauth_router", "/api/v1") | _routes(f"{users}/api_auth.py", "jwks_router"))
      # The sign-in routes are one row: api/auth.md has them.
      assert index["User"] == {r for r in public if not r[1].startswith("/api/v1/auth/")} | {("", "/api/v1/auth/*")}
@@ -30010,12 +30010,22 @@ index b1e8976..db4c7cd 100644
 -    assert re.findall(r"^    route (/\S+) ", caddyfile, re.MULTILINE) == [f"{alerts}/*"]
 -    assert index["Notification"] == {route for route in _routes("services/notification-service/src/api.py", "crisis_router", alerts)
 -                                     if route[1] != alerts}
-+    assert re.findall(r"^    route (\S+) \{", caddyfile, re.MULTILINE) == ["@crisis_alerts"]
++    assert re.findall(r"^    route (\S+) \{", caddyfile, re.MULTILINE) == ["@crisis_alerts", "@clinician_sign_in"]
 +    assert re.findall(r"^    @crisis_alerts path (.+)$", caddyfile, re.MULTILINE) == [f"{alerts} {alerts}/*"]
 +    assert index["Notification"] == _routes("services/notification-service/src/api.py", "crisis_router", alerts)
++    # The sign-in of the clinicians' page on the api host (WS-13.F12): exactly the routes that the document names, and only as POST.
++    matcher, = re.findall(r"^    @clinician_sign_in \{\n(.*?)^    \}", caddyfile, re.DOTALL | re.MULTILINE)
++    paths = re.search(r"^ *path (.+)$", matcher, re.MULTILINE)[1].split()
++    assert re.findall(r"^ *method (.+)$", matcher, re.MULTILINE) == ["POST"]
++    document = " ".join((REPO / "docs/API-HANDOFF.md").read_text(encoding="utf-8").split())
++    named = re.search(r"the three sign-in routes named (.+?), spelled exactly like this", document)[1]
++    assert re.findall(r"`POST (/api/v1/auth/[^`]+)`", named) == paths and {("POST", path) for path in paths} <= public | _routes(f"{users}/mfa.py", "mfa_router", "/api/v1")
      assert set(index) == {"Orchestrator", "User", "Notification"}
-     hosts = "".join(re.search(rf"^\{{\${site}\}} \{{.*?^\}}", caddyfile, re.DOTALL | re.MULTILINE)[0]
+-    hosts = "".join(re.search(rf"^\{{\${site}\}} \{{.*?^\}}", caddyfile, re.DOTALL | re.MULTILINE)[0]
++    way_to_users, = re.findall(r"^\(user_service\) \{.*?^\}", caddyfile, re.DOTALL | re.MULTILINE)
++    hosts = way_to_users + "".join(re.search(rf"^\{{\${site}\}} \{{.*?^\}}", caddyfile, re.DOTALL | re.MULTILINE)[0]
                      for site in ("CADDY_API_SITE", "CADDY_AUTH_SITE"))
+     assert set(re.findall(r"reverse_proxy (\S+?)-service:", hosts)) == {service.lower() for service in index}
 diff --git a/services/orchestrator_service/tests/test_mvp_073_chat_history.py b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
 index a3e5af4..f56833c 100644
 --- a/services/orchestrator_service/tests/test_mvp_073_chat_history.py

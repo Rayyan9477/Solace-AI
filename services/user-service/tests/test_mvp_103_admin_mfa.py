@@ -21,10 +21,12 @@ CLIN, PAT, REQ = uuid4(), uuid4(), uuid4()
 # The last column is the answer to an admin with MFA: nobody of these exists, and nobody is on call.
 ROUTES = [("PUT", f"/api/v1/admin/clinicians/{CLIN}/on-call", {"on_call": True, "backup": False}, 404),
           ("POST", "/api/v1/admin/assignments", {"clinician_id": str(CLIN), "user_id": str(PAT)}, 404),
+          ("DELETE", f"/api/v1/admin/assignments?clinician_id={CLIN}&user_id={PAT}", None, 404),
+          ("GET", f"/api/v1/admin/assignments?clinician_id={CLIN}", None, 200),
           ("GET", f"/api/v1/admin/erasure-requests/{REQ}", None, 404),
           ("GET", "/api/v1/users/on-call-clinicians", None, 200),
           ("PUT", f"/api/v1/users/{CLIN}/on-call", {"is_on_call": True}, 404)]
-IDS = ["on-call-and-backup", "assignment", "erasure-request", "on-call-list", "on-call"]
+IDS = ["on-call-and-backup", "assignment", "end-of-assignment", "assignments", "erasure-request", "on-call-list", "on-call"]
 
 
 def _token(mfa: object, role: str = "admin") -> dict[str, str]:

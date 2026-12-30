@@ -73,7 +73,7 @@ In a root shell, in the repository root:
 export COMPOSE_ENV_FILES=/etc/solace/staging.env
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
 docker compose build
-docker compose up -d --force-recreate   # after a render too: a plain `up -d` keeps the old secrets
+docker compose up -d --force-recreate --no-build   # after a render too: a plain `up -d` keeps the old secrets
 ```
 
 For a plain internal test without TLS, the dev compose file works too (`docker compose up -d --build` without the two
@@ -105,7 +105,7 @@ instance role; never put AWS keys into a file.
 ## 4. Migrations
 The `migrate` job applies them at every start, before the services, as `solace_migrator`. By hand:
 ```bash
-docker compose run --rm migrate
+docker compose run --rm --quiet-build migrate
 docker compose logs migrate
 ```
 
@@ -128,9 +128,11 @@ An external uptime monitor asks `/live` at `https://api.<DOMAIN>` and `https://a
 
 ## 6. When the stack is green
 - Alerts: send the test alert and check the mail ([alerting runbook](runbooks/alerting.md)).
-- Backups: `docker compose run --rm backup status`, then a restore drill ([backup runbook](runbooks/backup-restore.md)).
+- Backups: `docker compose run --rm --quiet-build backup status`, then a restore drill ([backup runbook](runbooks/backup-restore.md)).
 - Clinicians and the on-call list: [clinician onboarding](runbooks/clinician-onboarding.md). Without them a crisis page goes to
   the fallback mailbox only.
+- Who may register: admit the addresses of the pilot ([clinician onboarding, step 5](runbooks/clinician-onboarding.md#5-admit-the-people-of-the-pilot)).
+  Without that nobody gets an account.
 - Upgrade, rollback, teardown and the release gate: [deploy runbook](runbooks/deploy.md).
 - Before real users: [readiness review](release/PRR.md).
 

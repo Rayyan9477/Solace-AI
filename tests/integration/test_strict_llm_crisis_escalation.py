@@ -101,7 +101,7 @@ class _FakeBedrock:
         self.requests.append(request)
         if self.fails:
             raise RuntimeError(f"refused: {request['messages']}")
-        return {"output": {"message": {"role": "assistant", "content": [{"text": self.reply}]}}}
+        return {"output": {"message": {"role": "assistant", "content": [{"text": self.reply}]}}, "stopReason": "end_turn"}
 
 
 class _RecordingPlane:

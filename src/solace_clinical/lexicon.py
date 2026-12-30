@@ -85,7 +85,7 @@ from .fusion import CATEGORIES
 from .normalize import REPAIR_WORDS
 
 #: The lexicon version this code expects; the YAML ``metadata.version`` must equal it.
-LEXICON_VERSION: str = "1.1.0"
+LEXICON_VERSION: str = "1.2.0"
 
 #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
 LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")

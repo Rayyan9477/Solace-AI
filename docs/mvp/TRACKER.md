@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 1 | 1 | 1 | 0 | 331 | 0 | 0 | 334 |
+| Tasks | 1 | 1 | 1 | 0 | 334 | 0 | 0 | 337 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -29,7 +29,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-01 | 18 / 18 |
 | WS-02 | 9 / 9 |
 | WS-03 | 20 / 21 |
-| WS-04 | 17 / 17 |
+| WS-04 | 20 / 20 |
 | WS-05 | 22 / 23 |
 | WS-06 | 14 / 14 |
 | WS-07 | 12 / 12 |
@@ -131,7 +131,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-18.1](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-181-personality-adopts-the-if-01-runtime-and-boots-without-the-unused-redis-and-db-passwords) | Personality adopts the IF-01 runtime and boots without the unused Redis and DB passwords | blocker | standard | Sonnet | no | - | MVP-027 | `done` | fix1 e3543f6 (W181-SPE-1 closed) |
 | [WS-18.2](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-182-analytics-adopts-the-if-01-runtime-a-dead-kafka-consumer-shows-in-ready-the-lint-gate-is-clean) | Analytics adopts the IF-01 runtime; a dead Kafka consumer shows in /ready; the lint gate is clean | medium | standard | Sonnet | no | - | MVP-110 | `done` | fix1 99a2e5a (W182-SPE-1, SPE-2 closed) |
 
-### W0 Phase not scheduled yet: 10 tasks
+### W0 Added later, in no phase: 10 tasks
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
@@ -227,7 +227,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-14.7](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-147-retire-the-private-rate-limiter-once-the-runtime-installs-the-shared-one) | Retire the private rate limiter once the runtime installs the shared one | high | security-critical | Opus | no | - | MVP-107 | `done` | tree 13f1d0e; 3 fix round(s); user-service 627, solace_testing 413, bootstrap 383, deploy 229, integration 297 passed |
 | [WS-14.9](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-149-clinician-provisioning-cli-and-the-one-time-account-setup-link) | Clinician provisioning CLI and the one-time account-setup link | high | security-critical | Opus | yes | WS-14.6, WS-14.8 | MVP-105 | `done` | tree f2e25dd; 2 fix round(s); user-service 515, realinfra accounts 32, solace_testing 317 passed; crisis E2E 8 xfailed at the new hops on a dev stack (lane run) |
 
-### W1 Phase not scheduled yet: 1 tasks
+### W1 Added later, in no phase: 1 tasks
 
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
@@ -322,6 +322,12 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-18.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1811-events-are-bucketed-at-their-own-time-naive-query-times-mean-utc-and-back-dated-records-cannot-crash-the-store) | Events are bucketed at their own time, naive query times mean UTC, and back-dated records cannot crash the store | low | standard | Sonnet | no | WS-18.10 | MVP-237, MVP-241 | `done` | landed with the W2 landing of 2026-12-24 (joint run: 27,531 passed) |
 | [WS-18.8](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-188-personality-routes-enforce-receiver-side-permissions-the-acting-user-and-the-orchestrator-contract) | Personality routes enforce receiver-side permissions, the acting user and the orchestrator contract | blocker | security-critical | Opus | no | WS-11.11, WS-18.7 | MVP-022, MVP-314 | `done` | landed with W3 step 1, 2026-12-24 |
 
+### W2 Added later, in no phase: 1 tasks
+
+| Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| [WS-04.F3](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-04f3-ready-answers-while-postgres-is-silent) | /ready answers while Postgres is silent | high | standard | Opus | yes | - | support | `done` | 2026-12-23, by the controller; no report, evidence in progress.md 2026-12-23T22:25:41 |
+
 ## W3: Privacy controls
 
 ### W3 Phase A (platform): 24 tasks
@@ -397,6 +403,13 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1714-audit-phi-access-on-every-memory-route) | Audit PHI access on every memory route | blocker | security-critical | Opus | no | WS-17.13 | MVP-091 | `done` | landed with W3 step 1, 2026-12-24 |
 | [WS-18.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1812-personality-erasure-is-final-tombstone-per-user-lock-and-the-userdeleted-consumer) | Personality erasure is final: tombstone, per-user lock and the user.deleted consumer | medium | security-critical | Opus | yes | - | MVP-029, MVP-172, MVP-301 | `done` | landed with W3 step 1, 2026-12-24 |
 | [WS-18.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1814-analytics-read-apis-are-staff-only) | Analytics read APIs are staff-only | low | security-critical | Opus | no | WS-18.13 | MVP-234 | `done` | landed 2026-12-25 with W2 and W3 step 2 (tree of 4b6fbe8) |
+
+### W3 Added later, in no phase: 2 tasks
+
+| Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| [WS-04.F4](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-04f4-alertmanager-starts-again-after-a-restart-of-its-container) | Alertmanager starts again after a restart of its container | high | standard | Opus | yes | - | support | `done` | 2026-12-25, by the controller; no report, evidence in progress.md 2026-12-25T23:13:25 |
+| [WS-04.F5](../superpowers/plans/2026-10-18-mvp-remediation/WS-04-service-runtime-observability.md#task-ws-04f5-an-alarm-for-failed-therapy-turns-at-risk-and-one-clock-for-the-order-of-the-outbox) | An alarm for failed therapy turns at risk, and one clock for the order of the outbox | high | standard | Sonnet | no | - | support | `done` | clean after one fix round (tree 71b6ae3), merged as 2536c0a |
 
 ## W4: Enterprise basics
 
@@ -479,3 +492,90 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1716-honest-idempotent-decay-safety-categories-never-decay-the-end_session-race-closed) | Honest, idempotent decay; safety categories never decay; the end_session race closed | low | standard | Sonnet | yes | WS-17.15 | MVP-275, MVP-276, MVP-284, MVP-286 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-18.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1817-personality-publishes-profile-updated-events-with-ids-and-counts-only) | Personality publishes profile-updated events with ids and counts only | low | security-critical | Opus | no | WS-18.16 | MVP-302 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-18.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1819-analytics-reports-count-what-they-claim-to-count) | Analytics reports count what they claim to count | low | standard | Sonnet | no | WS-18.18 | MVP-238, MVP-239, MVP-240 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
+
+## Follow-up tasks outside the plans
+
+Tasks that a review, a bug round or the final round added. They count in no number above. The ledger ([progress.md](exec-state/ledger/progress.md)) and [LOG.md](LOG.md) have their state; a title comes from the report.
+
+- [WS-01.F5](exec-state/reports/WS-01.F5-report.md): orjson and filelock advisories in the locks
+- [WS-01.F6](exec-state/reports/WS-01.F6-report.md): the images without holes that have a fix
+- [WS-03.F2](exec-state/reports/WS-03.F2-report.md): P2-15 is checked from committed sources
+- [WS-03.F3](exec-state/reports/WS-03.F3-report.md): Kafka never creates a topic by itself
+- [WS-03.F4](exec-state/reports/WS-03.F4-report.md): edge log, edge credentials, relay port 2465, audit key rotation
+- [WS-03.F5](exec-state/reports/WS-03.F5-report.md): no request is lost because an idle connection closes
+- [WS-03.F6](exec-state/reports/WS-03.F6-report.md): what the review of WS-03.15 left open
+- [WS-03.F7](exec-state/reports/WS-03.F7-report.md): after a restore or a rollback nobody is lost and nothing old comes back
+- [WS-03.F8](exec-state/reports/WS-03.F8-report.md): AWS templates, policies and the guide
+- [WS-03.F9](exec-state/reports/WS-03.F9-report.md): the owner's AWS tool
+- [WS-03.F10](exec-state/reports/WS-03.F10-report.md): the three AWS parts work as one
+- [WS-03.F11](exec-state/reports/WS-03.F11-report.md): a full disk on the one host
+- [WS-04.F6](exec-state/reports/WS-04.F6-report.md): operations, the restore list, the certificate, the alerts nobody gets
+- [WS-05.F2](exec-state/reports/WS-05.F2-report.md): the end-of-W1 clean-up of the E2E manifest and helpers
+- WS-05.F3: no report
+- [WS-05.F4](exec-state/reports/WS-05.F4-report.md): the E2E suites find checkpoints by their stored key
+- [WS-05.F5](exec-state/reports/WS-05.F5-report.md): the host side of the AWS part, and the gate
+- [WS-06.F1](exec-state/reports/WS-06.F1-report.md): a silent database connection cannot hang the poller, the reaper or a publish
+- [WS-06.F2](exec-state/reports/WS-06.F2-report.md): failing sends do not hold up a new crisis event
+- [WS-06.F3](exec-state/reports/WS-06.F3-report.md): crisis events are tried again in every service, and outbox times use one clock
+- [WS-06.F4](exec-state/reports/WS-06.F4-report.md): no database call of any service hangs on a silent connection
+- [WS-06.F9](exec-state/reports/WS-06.F9-report.md): a consumer whose Kafka client died inside starts over by itself
+- [WS-06.F10](exec-state/reports/WS-06.F10-report.md)
+- [WS-08.F1](exec-state/reports/WS-08.F1-report.md): a lost second factor
+- [WS-08.F4](exec-state/reports/WS-08.F4-report.md): an account that was taken over is closed on every side
+- [WS-08.F5](exec-state/reports/WS-08.F5-report.md): a new password ends the Google links as well
+- [WS-08.F6](exec-state/reports/WS-08.F6-report.md): the way back into an account belongs to its owner
+- [WS-09.F2](exec-state/reports/WS-09.F2-report.md): international phone numbers are masked in logs
+- [WS-09.F3](exec-state/reports/WS-09.F3-report.md): PHI in escaped and URL-encoded text is masked in logs
+- [WS-09.F4](exec-state/reports/WS-09.F4-report.md): shared PHI audit dependency
+- [WS-09.F5](exec-state/reports/WS-09.F5-report.md): the alert reference stays readable in the log
+- [WS-09.F6](exec-state/reports/WS-09.F6-report.md): tests that were missing (LLM client, masking, limiter, contracts)
+- [WS-09.F7](exec-state/reports/WS-09.F7-report.md): the LLM on Bedrock
+- [WS-10.F1](exec-state/reports/WS-10.F1-report.md): the checkpoint tables do not show who had a crisis
+- [WS-10.F2](exec-state/reports/WS-10.F2-report.md): orchestrator clocks, switches and the monitoring notice
+- WS-11.F1: no report
+- WS-11.F2: no report
+- WS-11.F3: no report
+- [WS-11.F4](exec-state/reports/WS-11.F4-report.md): audit rows for chat history, chat turns and the WebSocket
+- [WS-11.F5](exec-state/reports/WS-11.F5-report.md): whoever is paged for a message that nobody screened finds the person, and the crisis lines that alerted nobody
+- [WS-11.F6](exec-state/reports/WS-11.F6-report.md): the orchestrator keeps the resources, the watch and the thread of a person together
+- [WS-11.F7](exec-state/reports/WS-11.F7-report.md): the session events that analytics waits for, and its own numbers
+- [WS-12.F2](exec-state/reports/WS-12.F2-report.md): the clinical record says what W1 built in the crisis path
+- [WS-12.F3](exec-state/reports/WS-12.F3-report.md): in strict, a crisis that only the LLM sees is escalated (2026-12-24)
+- [WS-12.F4](exec-state/reports/WS-12.F4-report.md): the crisis word list loads fast
+- [WS-12.F5](exec-state/reports/WS-12.F5-report.md): crisis lexicon v1.1
+- [WS-12.F6](exec-state/reports/WS-12.F6-report.md): the shared crisis screen reads dashes, brackets, new emoji and an announced overdose
+- [WS-12.F7](exec-state/reports/WS-12.F7-report.md): the documents say what the code does
+- WS-12.F8: no report
+- [WS-13.F2](exec-state/reports/WS-13.F2-report.md): aiosmtplib 3.0.2 to 5.1.3
+- [WS-13.F3](exec-state/reports/WS-13.F3-report.md): every registered address gets its verification mail
+- [WS-13.F4](exec-state/reports/WS-13.F4-report.md): an acknowledgement by id confirms the level that the clinician saw
+- [WS-13.F5](exec-state/reports/WS-13.F5-report.md): audit rows for the routes of notification, user and safety that wrote none
+- [WS-13.F6](exec-state/reports/WS-13.F6-report.md): the last small gaps of the audit trail
+- [WS-13.F7](exec-state/reports/WS-13.F7-report.md): no silent connection, outage or link stops a clinician from being told
+- [WS-13.F8](exec-state/reports/WS-13.F8-report.md): pages never wait for a clock or for a notice, and the monitoring counts are right
+- [WS-13.F9](exec-state/reports/WS-13.F9-report.md): no crisis page is lost at an upgrade, and the operator always finds the person
+- [WS-13.F10](exec-state/reports/WS-13.F10-report.md): who is paged, who may close an alert, and what the page says
+- [WS-13.F11](exec-state/reports/WS-13.F11-report.md): the public edge of notification-service
+- [WS-13.F12](exec-state/reports/WS-13.F12-report.md): a page on which a clinician acknowledges an alert by its id
+- [WS-14.F1](exec-state/reports/WS-14.F1-report.md): the first password and its link succeed or fail together
+- [WS-14.F2](exec-state/reports/WS-14.F2-report.md): a user change writes only the columns it means to change
+- [WS-14.F3](exec-state/reports/WS-14.F3-report.md): the erasure of an account is repeated after 1 hour and after 23 hours
+- [WS-14.F4](exec-state/reports/WS-14.F4-report.md): the links to Google begin and end in the transaction of their account
+- [WS-14.F5](exec-state/reports/WS-14.F5-report.md): names, consents and preferences of accounts
+- [WS-14.F6](exec-state/reports/WS-14.F6-report.md): the last rows of sign-ins that end half way
+- [WS-14.F7](exec-state/reports/WS-14.F7-report.md): admission, age, care team, phone, on call
+- [WS-15.F1](exec-state/reports/WS-15.F1-report.md)
+- [WS-15.F2](exec-state/reports/WS-15.F2-report.md): crisis watch and resources in every therapy answer (D-06)
+- [WS-15.F3](exec-state/reports/WS-15.F3-report.md): a therapy session ends and begins again as people really talk
+- [WS-15.F4](exec-state/reports/WS-15.F4-report.md): the names of the techniques of a therapy session are not readable in the database
+- [WS-15.F5](exec-state/reports/WS-15.F5-report.md): a crisis is remembered without a lock for ever; the risk belongs to the person; one chat is one session
+- [WS-15.F6](exec-state/reports/WS-15.F6-report.md): therapy hears of every risk that the orchestrator saw
+- [WS-15.F7](exec-state/reports/WS-15.F7-report.md): score bands, the window over all chats, old sessions in memory
+- [WS-16.F1](exec-state/reports/WS-16.F1-report.md): the diagnosis crisis event carries category codes only
+- [WS-16.F2](exec-state/reports/WS-16.F2-report.md): the diagnosis service decides its crisis flags with the shared screen
+- [WS-16.F3](exec-state/reports/WS-16.F3-report.md): diagnosis and memory keep each session to itself
+- [WS-17.F1](exec-state/reports/WS-17.F1-report.md): the chat text that memory-service keeps in Redis is encrypted
+- WS-17.F2: no report
+- [WS-17.F3](exec-state/reports/WS-17.F3-report.md)
+- [WS-18.F1](exec-state/reports/WS-18.F1-report.md): access audit in personality-service
+- [WS-18.F2](exec-state/reports/WS-18.F2-report.md)

@@ -12,6 +12,8 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+from solace_clinical import score_band
+
 from ..schemas import ConfidenceLevel, DiagnosisPhase, SeverityLevel
 
 
@@ -27,29 +29,16 @@ class SeverityScore:
     @classmethod
     def from_phq9(cls, score: int) -> SeverityScore:
         """Create severity score from PHQ-9."""
-        if score >= 20:
-            level, interp = SeverityLevel.SEVERE, "Severe depression"
-        elif score >= 15:
-            level, interp = SeverityLevel.MODERATELY_SEVERE, "Moderately severe depression"
-        elif score >= 10:
-            level, interp = SeverityLevel.MODERATE, "Moderate depression"
-        elif score >= 5:
-            level, interp = SeverityLevel.MILD, "Mild depression"
-        else:
-            level, interp = SeverityLevel.MINIMAL, "Minimal symptoms"
+        level = SeverityLevel.from_string(score_band("phq9", score))
+        interp = ("Minimal symptoms" if level is SeverityLevel.MINIMAL
+                  else f"{level.value.replace('_', ' ').capitalize()} depression")
         return cls(raw_score=score, max_score=27, level=level, instrument="PHQ-9", interpretation=interp)
 
     @classmethod
     def from_gad7(cls, score: int) -> SeverityScore:
         """Create severity score from GAD-7."""
-        if score >= 15:
-            level, interp = SeverityLevel.SEVERE, "Severe anxiety"
-        elif score >= 10:
-            level, interp = SeverityLevel.MODERATE, "Moderate anxiety"
-        elif score >= 5:
-            level, interp = SeverityLevel.MILD, "Mild anxiety"
-        else:
-            level, interp = SeverityLevel.MINIMAL, "Minimal anxiety"
+        level = SeverityLevel.from_string(score_band("gad7", score))
+        interp = f"{level.value.capitalize()} anxiety"
         return cls(raw_score=score, max_score=21, level=level, instrument="GAD-7", interpretation=interp)
 
     @classmethod

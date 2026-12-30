@@ -18,7 +18,7 @@ from hashlib import blake2b
 from heapq import heappop, heappush
 from itertools import count
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -37,7 +37,9 @@ from solace_clinical.screen import (
     screening_form,
 )
 from solace_events.errors import EventPlaneNotStartedError, EventPublishError
+from solace_events.publish_retry import EventPublishRetrier, publish_within
 from solace_events.publisher import compute_backoff_seconds
+from solace_events.schemas import EventMetadata
 from solace_events.service_plane import record_publish_failure
 from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
 
@@ -302,6 +304,8 @@ class SafetyCheckResult(BaseModel):
     detection_layer: int = Field(default=1, ge=1, le=4, description="Detection layer")
     categories: list[str] = Field(default_factory=list, description="Risk category codes")
     turn_id: UUID | None = Field(default=None, description="Turn that was checked; correlates its events")
+    degraded: list[str] = Field(default_factory=list, description="Codes of the layers that the check lost")
+    in_crisis_watch: bool = Field(default=False, description="The crisis watch of the user runs after this check")
 
 
 class CrisisDetectionResult(BaseModel):
@@ -373,6 +377,7 @@ class _Erasure:
     """An attempt to erase a user, from ``purge_user_count`` to the end of ``purge_user``."""
     began_at: float  # on the monotonic clock
     saw_a_check: bool = False  # one that began after ``began_at``, so it can have stored a row after the DELETE
+    saw_an_event: bool = False  # the same for an event that pages nobody
 
 
 class _UserRisk:
@@ -499,6 +504,20 @@ def _crisis_events(decision: _CrisisDecision, record: EscalationRecord) -> tuple
     )
 
 
+class _UserErasedError(Exception):
+    """The event is about a user who is erased meanwhile, so it was not stored."""
+
+
+class _Notice:
+    """The event of an ELEVATED check, with what ``EventPublishRetrier`` reads of an event."""
+
+    def __init__(self, event: SafetyCheckCompletedEvent, risk: _UserRisk) -> None:
+        self.event, self.risk = event, risk
+        self.event_type = event.event_type.value
+        self.user_id, self.session_id, self.crisis_level = risk.state.user_id, event.session_id, event.crisis_level
+        self.metadata = EventMetadata(event_id=event.event_id, correlation_id=event.correlation_id)
+
+
 class SafetyService(ServiceBase):
     """Main safety service orchestrating all safety operations."""
 
@@ -555,6 +574,12 @@ class SafetyService(ServiceBase):
         self._escalate_timeout_seconds = _ESCALATE_TIMEOUT_SECONDS
         self._shutdown_timeout_seconds = _SHUTDOWN_TIMEOUT_SECONDS
         self._shutdown_attempt_seconds = _SHUTDOWN_ATTEMPT_SECONDS
+        # The ELEVATED checks whose event the outbox did not take. A crisis goes first, see ``_start_due_notices``.
+        self._notices = EventPublishRetrier(
+            self._publish_notice, service_name=SERVICE_NAME, log_prefix="safety_assessment")
+        self._notices_in_hand: dict[asyncio.Task[Any], _Notice] = {}  # their first publish runs
+        self._notices_closed = False
+        self._event_publishes: dict[asyncio.Task[Any], UUID] = {}  # the running ones that page nobody, by their user
         self._background: set[asyncio.Task[Any]] = set()  # the event loop itself keeps only weak references
         self._initialized = False
         self._stats = {"total_checks": 0, "crises_detected": 0, "escalations_triggered": 0,
@@ -616,6 +641,9 @@ class SafetyService(ServiceBase):
             self._stats["crises_detected"] += 1
         if not risk.is_erased:  # during the detection; nothing would delete the row again
             self._risk_of(user_id).checked(turn, detection_result.crisis_level, is_message=check_type == "pre_check")
+        # Without an answer of the database this says no: the caller shows more because of a yes, and never less without one.
+        in_crisis_watch = not risk.is_erased and (
+            self._crisis_detector.watch_runs(self._risk_of(user_id).history()) is True)
         protective_factors = self._identify_protective_factors(
             # The text of a post_check is the reply of the assistant, so it is no evidence about the user.
             "" if check_type == "post_check" else content, context or {})
@@ -634,6 +662,8 @@ class SafetyService(ServiceBase):
             detection_layer=max(detection_result.detection_layers_triggered) if detection_result.detection_layers_triggered else 1,
             categories=detection_result.categories,
             turn_id=turn,
+            degraded=detection_result.degraded,
+            in_crisis_watch=in_crisis_watch,
         )
         if not risk.is_erased:
             self._cache_assessment(user_id, result)
@@ -651,8 +681,8 @@ class SafetyService(ServiceBase):
                 check_type=check_type,
                 detection_time_ms=detection_time_ms,
             ))
-        else:
-            await self._publish_in_background("safety_assessment_publish_failed", SafetyCheckCompletedEvent(
+        elif not risk.is_erased:  # nothing would delete the event again
+            event = SafetyCheckCompletedEvent(
                 user_id=user_id,
                 session_id=session_id,
                 correlation_id=turn,
@@ -663,7 +693,11 @@ class SafetyService(ServiceBase):
                 detection_layer=result.detection_layer,
                 categories=result.categories,
                 detection_time_ms=detection_time_ms,
-            ))
+            )
+            if result.crisis_level == CrisisLevel.ELEVATED:
+                await self._publish_or_keep_notice(_Notice(event, risk))
+            else:
+                await self._publish_in_background("safety_assessment_publish_failed", event)
         if risk_save is not None:
             await self._wait_until(save_started + self._record_timeout_seconds, {risk_save})
 
@@ -822,7 +856,7 @@ class SafetyService(ServiceBase):
         """Start another attempt for every decision that is due and has none, without waiting for any.
 
         Few run at the same time. When one ends, the most severe decision that waits is next, whenever it came.
-        It also starts the saves of the risk states that failed and are due, but does not return them.
+        It also starts the saves of the risk states that failed and are due, and the notices, but does not return them.
         """
         if self._record_retry_closed:
             return []
@@ -833,6 +867,7 @@ class SafetyService(ServiceBase):
             heappush(self._record_queue, (_most_severe_first(entry), next(self._record_queue_order), entry))
         attempts = [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
         self._start_unsaved_risks(due_at=now)
+        self._start_due_notices()
         return attempts
 
     async def _attempt_next(self) -> bool:
@@ -862,6 +897,74 @@ class SafetyService(ServiceBase):
         if recorded and self._pending_records.get(key) is entry:  # a higher level may have replaced it meanwhile
             del self._pending_records[key]
         return recorded
+
+    # ------------------------------------------------------------------ the notice of an ELEVATED check (WS-06.F10)
+
+    def pending_notices(self) -> int:
+        """How many events of ELEVATED checks are not stored yet, and wait for their next attempt."""
+        return self._notices.pending()
+
+    async def _publish_notice(self, notice: _Notice) -> None:
+        """One attempt, in a task of its own.
+
+        Raises:
+            _UserErasedError: the user is erased meanwhile. It counts as no lost event, unlike a cancellation.
+        """
+        if notice.risk.is_erased:
+            raise _UserErasedError
+        if self._event_publisher is None:
+            return
+        self._note_event_publish(cast("asyncio.Task[Any]", asyncio.current_task()), notice.user_id)
+        try:
+            await self._event_publisher.publish(notice.event)
+        except asyncio.CancelledError:
+            if notice.risk.is_erased:
+                raise _UserErasedError from None
+            raise
+
+    def _note_event_publish(self, task: asyncio.Task[Any], user_id: UUID) -> None:
+        """Let an erasure of ``user_id`` find ``task``, which stores an event that pages nobody."""
+        self._event_publishes[task] = user_id
+        task.add_done_callback(self._event_publishes.pop)
+        if (erasure := self._erasures.get(self._erasure_key(user_id))) is not None:
+            erasure.saw_an_event = True
+
+    async def _publish_or_keep_notice(self, notice: _Notice) -> None:
+        """Publish the event that puts the user into the monitoring summary, or leave it to the retry.
+
+        The caller waits briefly and the publish goes on. Nothing is kept about a user who is erased meanwhile.
+        """
+        if self._event_publisher is None:
+            return
+
+        async def publish() -> None:
+            error_type = await publish_within(
+                self._publish_notice, notice, self._record_retry_timeout_seconds, service_name=SERVICE_NAME)
+            if error_type is None or notice.risk.is_erased:
+                return
+            logger.warning("safety_assessment_publish_failed", error_type=error_type,
+                           correlation_id=str(notice.metadata.correlation_id), user_id=str(notice.user_id))
+            if not self._notices_closed:
+                self._notices.submit(notice)
+
+        task = self._keep(asyncio.create_task(publish()))
+        self._notices_in_hand[task] = notice
+        task.add_done_callback(self._notices_in_hand.pop)
+        await asyncio.wait({task}, timeout=self._record_timeout_seconds)
+
+    def _start_due_notices(self) -> None:
+        """Try the due notices again, unless an attempt for a crisis runs: that one gets the database for itself."""
+        if self._notices.pending() and not any(entry.attempting for entry in self._pending_records.values()):
+            self._keep(asyncio.create_task(self._notices.run_once()))
+
+    async def _flush_notices(self, deadline: float) -> None:
+        """The last attempts, until ``deadline``. The retrier names every notice that is lost all the same."""
+        await self._wait_until(monotonic() + max(0.0, deadline - monotonic()) / 2, self._notices_in_hand)
+        self._notices_closed = True
+        for notice in self._notices_in_hand.values():  # it may only be slow; the event keeps its id
+            if not notice.risk.is_erased:
+                self._notices.submit(notice)
+        await self._notices.flush(timeout_seconds=max(0.0, deadline - monotonic()))
 
     # ------------------------------------------------------------------ the risk state of a user (WS-12.15)
 
@@ -995,6 +1098,9 @@ class SafetyService(ServiceBase):
     def _saw_a_check(self, key: bytes) -> bool:
         return (erasure := self._erasures.get(key)) is not None and erasure.saw_a_check
 
+    def _saw_an_event(self, key: bytes) -> bool:
+        return (erasure := self._erasures.get(key)) is not None and erasure.saw_an_event
+
     def _note_erasure(self, user_id: UUID) -> None:
         """Note from here on whether a check of ``user_id`` begins. An earlier attempt does not count: the row is deleted
         after this. The attempts that were cancelled before ``purge_user`` go."""
@@ -1008,14 +1114,15 @@ class SafetyService(ServiceBase):
 
         A check that still ran, or an open record that is stored only now, can have left a crisis record with the real
         id since. It gets the pseudonym here, but its events are still there, so the erasure must be tried again. Such a
-        check can also have stored the risk state again, after the row was deleted.
+        check can also have stored the risk state again, after the row was deleted, or an event.
 
         Raises:
             EscalationNotRecordedError: see ``purge_user_count``.
-            RuntimeError: there was such a record or state. The next attempt does not find it again.
+            RuntimeError: there was such a record, state or event. The next attempt does not find it again.
         """
         key = self._erasure_key(user_id)
         had_state = user_id in self._live_risks or self._saw_a_check(key)
+        had_event = user_id in self._event_publishes.values() or self._saw_an_event(key)
         try:
             await self.purge_user_count(user_id)
             if late := await self._escalation_manager.pseudonymize_user(user_id):
@@ -1026,14 +1133,17 @@ class SafetyService(ServiceBase):
             if self._risk_state_repository is not None and (had_state or self._saw_a_check(key)):
                 logger.warning("safety_erasure_found_late_risk_state")
                 raise RuntimeError("the risk state of the user can have been stored during the erasure")
+            if had_event or self._saw_an_event(key):
+                logger.warning("safety_erasure_found_late_event")
+                raise RuntimeError("an event of the user can have been stored during the erasure")
         finally:
             self._erasures.pop(key, None)
 
     async def purge_user_count(self, user_id: UUID | str) -> int:
         """Drop what this process holds about ``user_id``: the risk history, the turns, the cache.
 
-        A save of the risk state that still runs is cancelled, and this waits until it is over: it could commit after the
-        store that deletes the row, which comes next.
+        A save of the risk state that still runs is cancelled, as is the publish of an event that pages nobody, and this
+        waits until they are over: they could commit after the stores that delete the rows, which come next.
         A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
         never dropped. Returns the number of dropped entries. Safe to repeat.
 
@@ -1050,14 +1160,18 @@ class SafetyService(ServiceBase):
             self._recent_turns, self._user_risk_history, self._assessment_cache))
         self._last_writes.pop(uid, None)
         self._unsaved_risks.pop(uid, None)
+        dropped += self._notices.drop_notices(uid)
         for key in [key for key in self._turn_readings if key[1] == uid]:
             del self._turn_readings[key]
             dropped += 1
         attempts: list[asyncio.Task[Any]] = []
+        writes = [task for task, owner in self._event_publishes.items() if owner == uid]
         if (save := self._risk_saves.get(uid)) is not None:
-            if not save.cancelling():  # else it is on its way out: a second cancel would cut its clean-up short
-                save.cancel()
-            attempts.append(save)
+            writes.append(save)
+        for write in writes:
+            if not write.cancelling():  # else it is on its way out: a second cancel would cut its clean-up short
+                write.cancel()
+            attempts.append(write)
         for entry in self._open_records_of(uid):
             if not entry.attempting:
                 entry.attempting = True
@@ -1077,23 +1191,30 @@ class SafetyService(ServiceBase):
 
         An attempt that runs already, or has run for a while, can hang, so it does not count: every open decision gets
         a fresh one beside it, again and again until the time is up. It is not cancelled, because it may only be slow.
+        The notices follow when every crisis is stored, and at the latest beside the last round.
         """
         self._record_retry_closed = True
         deadline = monotonic() + self._shutdown_timeout_seconds
+        notices: asyncio.Task[None] | None = None
         try:
             while self._pending_records and monotonic() < deadline:
                 round_ends = min(deadline, monotonic() + self._shutdown_attempt_seconds)
                 fresh = [self._keep(asyncio.create_task(self._attempt(entry)))
                          for entry in sorted(self._pending_records.values(), key=_most_severe_first)]
+                if notices is None and round_ends >= deadline:
+                    notices = asyncio.create_task(self._flush_notices(deadline))
                 await self._wait_until(round_ends, fresh)
                 if self._pending_records:
                     await asyncio.sleep(max(0.0, round_ends - monotonic()))
+            if notices is None:
+                notices = asyncio.create_task(self._flush_notices(deadline))
             # Then the risk states: a save that runs, and once more those that failed.
             await self._wait_until(deadline, self._risk_saves.values())
             self._start_unsaved_risks()
             # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
             # the pool stop after this service.
             await self._wait_until(deadline, self._background)
+            await notices  # it ends at the deadline
         finally:
             for entry in self._pending_records.values():
                 logger.critical("safety_crisis_record_lost", **_ids(entry.decision))
@@ -1117,10 +1238,15 @@ class SafetyService(ServiceBase):
             try:
                 await publisher.publish(event)
             except Exception as e:
+                if cast("asyncio.Task[Any]", asyncio.current_task()).cancelling():  # by an erasure: nothing was lost
+                    return
                 logger.warning(failure_log, error_type=type(e).__name__, correlation_id=str(event.correlation_id),
                                user_id=str(event.user_id))
 
-        await asyncio.wait({self._keep(asyncio.create_task(publish()))}, timeout=self._record_timeout_seconds)
+        task = self._keep(asyncio.create_task(publish()))
+        if event.user_id is not None:
+            self._note_event_publish(task, event.user_id)
+        await asyncio.wait({task}, timeout=self._record_timeout_seconds)
 
     async def escalate(self, user_id: UUID, session_id: UUID | None, crisis_level: str,
                        reason: str, context: dict[str, Any] | None = None,

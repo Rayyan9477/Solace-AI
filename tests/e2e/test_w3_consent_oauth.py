@@ -33,6 +33,7 @@ from solace_testing.e2e import (
     Stack,
     TestUser,
     WsClient,
+    admit,
     chat_rest,
     extract_link,
     give_consents,
@@ -128,7 +129,7 @@ async def test_chat_requires_the_required_consents(e2e_stack):
         tokens = await refresh_tokens(e2e_stack, tokens["refresh_token"])
         user = replace(user, access_token=tokens["access_token"])
         await _assert_chat_needs_consent(e2e_stack, user, f"without {missing}")
-        for consent in most:                       # each of the four is the only one missing once
+        for consent in most:                       # each of them is the only one missing once
             await give_consents(e2e_stack, user.access_token, [missing])
             await give_consents(e2e_stack, user.access_token, [consent], granted=False)
             missing, tokens = consent, await sign_in(e2e_stack, user)        # the withdrawal ended the sign-in
@@ -222,9 +223,12 @@ async def test_revoking_a_required_consent_blocks_chat_and_ends_sessions(e2e_sta
 # --------------------------------------------------------------------------------------------------- Google sign-in
 
 
-def _google_person() -> tuple[str, str]:
-    """A new Google subject and its address."""
-    return f"g-{secrets.token_hex(8)}", new_email("user")
+def _google_person(stack: Stack) -> tuple[str, str]:
+    """A new Google subject and its address, which an operator has admitted."""
+    email = new_email("user")
+    with hop("register"):
+        admit(stack, email)
+    return f"g-{secrets.token_hex(8)}", email
 
 
 def _links(stack: Stack, sub: str, user_id: UUID | None = None) -> list[str]:
@@ -256,7 +260,7 @@ def _assert_answer(answer: dict[str, str], *names: str, error: str | None = None
 
 
 async def test_new_verified_google_identity_signs_in_by_one_time_code(e2e_stack):
-    sub, email = _google_person()
+    sub, email = _google_person(e2e_stack)
     with hop("oauth_signin"):
         oidc_identity(e2e_stack, sub, email, True)
         answer = await google_answer(e2e_stack)
@@ -282,6 +286,7 @@ async def test_new_verified_google_identity_signs_in_by_one_time_code(e2e_stack)
 async def _register(stack: Stack) -> TestUser:
     """An account with a password whose address nobody has confirmed. Its id is in the mail; strict gives it no login."""
     email, password = new_email("user"), new_password()
+    await asyncio.to_thread(admit, stack, email)
     registered = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                   json={"email": email, "password": password, "display_name": "E2E User"})
     _check(registered.status_code == 202, f"register: HTTP {registered.status_code}")
@@ -297,7 +302,7 @@ async def _link(stack: Stack, link_code: str, password: str) -> httpx.Response:
 async def test_google_identity_never_links_a_preregistered_unverified_account(e2e_stack):
     with hop("register"):
         account = await _register(e2e_stack)
-    sub, _ = _google_person()
+    sub, _ = _google_person(e2e_stack)
 
     async def met() -> str:
         """The link code of a sign-in that met the account."""
@@ -320,7 +325,7 @@ async def test_google_identity_never_links_a_preregistered_unverified_account(e2
 
 
 async def test_an_unverified_google_address_signs_nobody_in(e2e_stack):
-    sub, email = _google_person()
+    sub, email = _google_person(e2e_stack)
     with hop("oauth_unverified_address"):
         oidc_identity(e2e_stack, sub, email, False)
         _assert_answer(await google_answer(e2e_stack), "error", error="email_not_verified")
@@ -331,7 +336,7 @@ async def test_an_unverified_google_address_signs_nobody_in(e2e_stack):
 
 
 async def test_oauth_rejects_bad_state_and_unlisted_redirects(e2e_stack):
-    sub, email = _google_person()
+    sub, email = _google_person(e2e_stack)
     with hop("oauth_state"):
         oidc_identity(e2e_stack, sub, email, True)
         mine, other = await google_return(e2e_stack), await google_return(e2e_stack)

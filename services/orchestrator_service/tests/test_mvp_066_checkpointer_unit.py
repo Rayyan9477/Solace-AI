@@ -453,12 +453,17 @@ def created(monkeypatch):
 @pytest.mark.asyncio
 async def test_mvp_066_from_runtime_opens_the_durable_checkpointer_and_its_janitor(monkeypatch, pg_env, created):
     _stub_nodes(monkeypatch)
+    monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_TTL_DAYS", "7")  # a shorter time than the default (D-24)
+    kept_for, janitor = [], gb.CheckpointJanitor
+    monkeypatch.setattr(gb, "CheckpointJanitor",
+                        lambda *args, **kwargs: kept_for.append(kwargs["ttl_days"]) or janitor(*args, **kwargs))
     codec, runtime = _codec(), _runtime()
     runtime.phi_codec = codec
     b = await OrchestratorGraphBuilder.from_runtime(runtime)
     try:
         assert created["codec"] is codec and created["environment"] == "test"
         assert conninfo_to_dict(created["conninfo"])["host"] == "pg.internal"
+        assert kept_for == [7]
         names = [name for name, _ in runtime._shutdown_closers]
         assert names[0] == "checkpointer" and names[-1] == "checkpoint_janitor"  # they run in reverse order
         await asyncio.sleep(0.05)

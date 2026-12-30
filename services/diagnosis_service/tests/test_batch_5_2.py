@@ -188,9 +188,18 @@ class TestConfidenceCalibrator:
         results = await self.calibrator.calibrate_multiple(hypotheses, symptoms, {})
         assert len(results) == 2
 
-    def test_confidence_level_determination(self) -> None:
-        """Test confidence level categorical determination."""
+    @pytest.mark.asyncio
+    async def test_confidence_level_determination(self) -> None:
+        """Test confidence level categorical determination (docs/CLINICAL-VALIDATION.md, 4.5)."""
         hypothesis = HypothesisDTO(hypothesis_id=uuid4(), name="Test", confidence=Decimal("0.85"))
+        result = await self.calibrator.calibrate(hypothesis, [], {})
+        value = float(result.calibrated_confidence)
+        assert 0.30 <= value < 0.70  # no symptom supports it, so calibration takes its high claim down
+        assert result.confidence_level is (ConfidenceLevel.MEDIUM if value >= 0.50 else ConfidenceLevel.LOW)
+        tiers = {0.85: ConfidenceLevel.HIGH, 0.70: ConfidenceLevel.HIGH, 0.69: ConfidenceLevel.MEDIUM,
+                 0.50: ConfidenceLevel.MEDIUM, 0.49: ConfidenceLevel.LOW, 0.30: ConfidenceLevel.LOW,
+                 0.29: ConfidenceLevel.ESCALATE}
+        assert {v: self.calibrator._determine_confidence_level(v) for v in tiers} == tiers
 
     def test_base_rate_lookup(self) -> None:
         """Test base rate retrieval."""

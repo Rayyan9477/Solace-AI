@@ -17,6 +17,7 @@ from identity_testkit import (
     PasswordResetService,
     PostgresAccountTokenRepository,
     PostgresErasureRequestRepository,
+    PostgresMFARepository,
     PostgresOAuthAccountRepository,
     PostgresPasswordResetTokenStore,
     PostgresUserPreferencesRepository,
@@ -73,7 +74,7 @@ async def _complete(token_hash: str, new_hash: str = "new-hash"):
     """The user, or None if the token is refused."""
     done = await PostgresPasswordResetTokenStore().complete_reset(
         token_hash, new_hash, user_repository=PostgresUserRepository(),
-        oauth_account_repository=PostgresOAuthAccountRepository())
+        oauth_account_repository=PostgresOAuthAccountRepository(), mfa_repository=PostgresMFARepository())
     return None if done is None else done[0]
 
 

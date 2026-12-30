@@ -11,6 +11,9 @@ import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_clinical import crisis_resources
+
+from ..response.safety_copy import listed_resources, names_resource, with_safety_footer, without_resource_list
 from .state_schema import (
     OrchestratorState,
     AgentType,
@@ -302,7 +305,7 @@ class Aggregator:
             has_personality=bool(personality_style),
         )
         result = self._perform_aggregation(
-            agent_results, safety_flags, personality_style, state.get("intent")
+            agent_results, safety_flags, personality_style, state.get("intent"), state.get("locale")
         )
         agent_result = AgentResult(
             agent_type=AgentType.AGGREGATOR,
@@ -337,6 +340,7 @@ class Aggregator:
         safety_flags: dict[str, Any],
         personality_style: dict[str, Any],
         intent: str | None = None,
+        locale: str | None = None,
     ) -> AggregationResult:
         """Perform the aggregation process."""
         contributions = self._ranker.rank(results)
@@ -388,7 +392,7 @@ class Aggregator:
                 metadata={"fallback_used": True},
             )
         strategy = self._select_strategy(contributions, safety_flags)
-        final_content = self._merger.merge(contributions, strategy)
+        final_content = self._merge(contributions, strategy, locale)
         primary_source = contributions[0].agent_type
         contributing_agents = list({c.agent_type for c in contributions})
         overall_confidence = self._calculate_overall_confidence(contributions)
@@ -401,6 +405,23 @@ class Aggregator:
             contributions=contributions,
             metadata={"result_count": len(results)},
         )
+
+    def _merge(self, contributions: list[AgentContribution], strategy: AggregationStrategy, locale: str | None) -> str:
+        """
+        The merged reply. It gives every crisis resource that one of ``contributions`` gives.
+
+        Therapy lists them below its reply while the person is in a crisis watch, also when nobody else knows of it
+        (D-06). So the lists stay out of the merge, which cuts a long reply at its end, and one list follows it.
+        """
+        if len(contributions) == 1:
+            return self._merger.merge(contributions, strategy)
+        resources = listed_resources(locale)
+        merged = self._merger.merge(
+            [replace(c, content=without_resource_list(c.content, resources)) for c in contributions], strategy
+        )
+        lost = any(names_resource(c.content, resource) and not names_resource(merged, resource)
+                   for resource in resources for c in contributions)
+        return with_safety_footer(merged, crisis_resources(locale)) if lost else merged
 
     @staticmethod
     def _order_progress_replies(contributions: list[AgentContribution]) -> list[AgentContribution]:

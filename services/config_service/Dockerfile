@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Solace-AI Config Service - Production Dockerfile
 # IMPORTANT: build context is the REPOSITORY ROOT:
 #   docker build -f services/config_service/Dockerfile -t solace-config-service .

@@ -1,8 +1,8 @@
-# Unfinished lanes, saved 2026-12-30 00:30 UTC
+# Unfinished lanes, saved 2026-12-30 01:28 UTC
 
 Each patch applies on the base commit named here plus the held patches of its stack (docs/mvp/exec-state/pending/), oldest first.
 
 | Task | Workflow | Run | Worktree | When it is done | Patch | Base commit | Stack below it (oldest first) |
 |---|---|---|---|---|---|---|---|
-| JOIN of the final round | - | - | w4fix | joined: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6, WS-09.F7, WS-06.F10, WS-09.F6, WS-15.F7, WS-13.F11, WS-01.F6, WS-11.F7, WS-12.F6, WS-04.F6, WS-12.F7, WS-03.F10, WS-03.F11, WS-13.F12; lands as a whole | JOIN.patch (0 bytes) | c7917da | none |
-| WS-12.F8 (final round) | task-lane-w3.js | wf_fd27dda8-662 | ws12f8 | running; base d6ba703 | WS-12.F8.patch (203129 bytes) | 9d8b66e | none |
+| JOIN of the final round | - | - | w4fix | joined: WS-13.F10, WS-03.F8, WS-03.F9, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6, WS-09.F7, WS-06.F10, WS-09.F6, WS-15.F7, WS-13.F11, WS-01.F6, WS-11.F7, WS-12.F6, WS-04.F6, WS-12.F7, WS-03.F10, WS-03.F11, WS-13.F12; lands as a whole | JOIN.patch (0 bytes) | c87f12c | none |
+| WS-12.F8 (final round) | task-lane-w3.js | wf_fd27dda8-662 | ws12f8 | running; base d6ba703 | WS-12.F8.patch (204382 bytes) | 9d8b66e | none |

@@ -177,22 +177,26 @@ async def test_mvp_014_safety_events_of_the_publisher_are_sent_once_after_a_rest
 
 
 @pytest.mark.parametrize("runtime_plane", [False, True])
-async def test_mvp_014_safety_a_failed_registration_stops_only_the_bridges_own_plane(monkeypatch, runtime_plane):
+async def test_ws06_f10_the_bridge_registers_nothing_and_a_start_warns_of_nothing(monkeypatch, runtime_plane):
+    """The publisher writes to the outbox itself. A warning at every start would teach an operator to skip warnings."""
     def fail(self, event_type, handler):
         raise RuntimeError("synthetic registration failure")
 
     monkeypatch.setattr(SafetyEventPublisher, "register_handler", fail)
     plane = (await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
              if runtime_plane else None)
-    with pytest.raises(RuntimeError, match="synthetic registration failure"):
-        await _initialize()
-    assert event_bridge._notification_bridge is None
-    if plane is None:
-        with pytest.raises(EventPlaneNotStartedError):
-            get_service_event_plane(SERVICE)
-    else:
-        assert plane.poller is not None
-        await plane.stop()
+    with capture_logs() as logs:
+        bridge = await _initialize()
+    try:
+        assert get_service_event_plane(SERVICE).poller is not None
+        assert "safety_event_handler_ignored" not in {entry["event"] for entry in logs}
+        assert "safety_notification_bridge_started" in {entry["event"] for entry in logs}
+        await get_event_publisher().publish(_event())
+        assert await _messages(bridge._bridge._publisher._producer) == [KAFKA_TYPE]
+    finally:
+        await bridge.stop()
+        if plane is not None:
+            await plane.stop()
 
 
 async def test_mvp_014_safety_a_failed_capture_is_counted_once_and_logged_by_type(monkeypatch):

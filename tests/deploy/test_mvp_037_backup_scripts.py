@@ -11,11 +11,17 @@ import stat
 import subprocess
 import tarfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from deploy.key_ids import KEY_IDS_FILE, KEY_MATERIAL, key_ids, key_ids_text
+from scripts.db import gen_certs
 from tests.deploy.conftest import REPO
 
 pytestmark = pytest.mark.skipif(os.name == "nt" or not shutil.which("gpg"), reason="runs the container's POSIX scripts with gpg")
@@ -32,7 +38,7 @@ STUBS = {
     "chown": "exit 0",
     # server = "<system id>|<timeline>|<archiver ok: t or f>"; no file: Postgres does not answer
     "psql": ('echo "$* PGSSLMODE=$PGSSLMODE" >> "$STATE/psql.log"\n'
-             'case "$*" in *pg_read_file*) cat "$STATE/history"; exit ;; *pg_is_in_recovery*) echo "f|2026-12-25T03:00:00Z"; exit ;; esac\n'
+             'case "$*" in *ssl_cert_file*) [ ! -e "$STATE/no-file-right" ] || exit 3; cat "$STATE/server.crt" 2>/dev/null; exit 0 ;; *pg_read_file*) cat "$STATE/history"; exit ;; *pg_is_in_recovery*) echo "f|2026-12-25T03:00:00Z"; exit ;; esac\n'
              '[ -e "$STATE/server" ] || { echo "psql: error: synthetic reason" >&2; exit 2; }\n'
              # pg_switch_wal: Postgres ends the open segment and archives it, as its archive_command does
              'case "$*" in *pg_switch_wal*) cat "$STATE/open-name"; [ ! -e "$STATE/open" ] || [ -e "$STATE/archiver-hangs" ] ||\n'
@@ -87,7 +93,7 @@ class Host:
         self.ids = root / "solace" / KEY_IDS_FILE
         self.material()
         (self.secrets / "POSTGRES_SUPERUSER_PASSWORD").write_text(PASSWORD + "\n")
-        (self.secrets / "postgres-ca.crt").write_text("synthetic CA\n")
+        (self.secrets / "postgres-ca.crt").write_bytes(_own_certificate(datetime(2040, 1, 1, tzinfo=UTC)))
         self.server()
         self.open_wal(1)
         self.base_image(2)
@@ -273,6 +279,74 @@ def test_the_agent_makes_a_base_and_ships_the_wal_encrypted(host):
     assert host.stop(proc) == 0
     for value in (KEY, PASSWORD):
         assert value not in host.log + (host.state / "base.log").read_text() + (host.state / "psql.log").read_text()
+
+
+def _expiries(host):
+    path = host.textfile / "solace_certificates.prom"
+    return {k: int(v) for k, v in re.findall(r'^solace_certificate_expiry_timestamp_seconds\{file="([\w.-]+)"\} (\d+)$',
+                                             path.read_text(), re.M)} if path.exists() else {}
+
+
+def _end_of(path):
+    return int(x509.load_pem_x509_certificate(path.read_bytes()).not_valid_after_utc.timestamp())
+
+
+@pytest.mark.parametrize("days", [1, 365, 3645])
+def test_the_agent_reports_when_the_certificate_and_its_ca_end(host, days, tmp_path):
+    """WS-04.F6: the server is asked for its own, because a renewed file reaches it only with its next start."""
+    for name, valid in (("one", days), ("two", days + 5)):
+        assert gen_certs.main(["--out", str(tmp_path / name), "--san", "postgres", "--days", str(valid)]) == 0
+    shutil.copy(tmp_path / "one/postgres-ca.crt", host.secrets / "postgres-ca.crt")
+    shutil.copy(tmp_path / "two/server.crt", host.state / "server.crt")
+    host.agent()
+    host.until(lambda: len(_expiries(host)) == 2, "no dates")
+    assert _expiries(host) == {"postgres-ca.crt": _end_of(tmp_path / "one/postgres-ca.crt"),
+                               "server.crt": _end_of(tmp_path / "two/server.crt")}
+    assert stat.S_IMODE((host.textfile / "solace_certificates.prom").stat().st_mode) == 0o644
+
+
+def _own_certificate(end):
+    """A CA that somebody brought along: another name, and an end that needs the longer form of a time."""
+    key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic CA")])
+    return (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(7)
+            .not_valid_before(datetime(2026, 1, 1, tzinfo=UTC)).not_valid_after(end).sign(key, hashes.SHA256())
+            .public_bytes(serialization.Encoding.PEM))
+
+
+@pytest.mark.parametrize("end", [datetime(2049, 12, 31, 23, 59, 59, tzinfo=UTC), datetime(2051, 2, 3, 4, 5, 6, tzinfo=UTC)])
+def test_a_ca_that_ends_after_2049_is_read_too(host, end):
+    (host.secrets / "postgres-ca.crt").write_bytes(_own_certificate(end))
+    host.agent()
+    host.until(lambda: _expiries(host), "no dates")
+    assert _expiries(host)["postgres-ca.crt"] == int(end.timestamp())
+
+
+def test_a_certificate_that_cannot_be_read_counts_as_ended(host):
+    """Nobody would hear of its end: 0 fires the alert, and a missing line would not."""
+    (host.secrets / "postgres-ca.crt").write_text("synthetic CA\n")
+    (host.state / "server.crt").write_text("-----BEGIN CERTIFICATE-----\nbm90IG9uZQ==\n-----END CERTIFICATE-----\n")
+    host.agent()
+    host.until(lambda: len(_expiries(host)) == 2, "no dates")
+    assert _expiries(host) == {"postgres-ca.crt": 0, "server.crt": 0}
+    assert "a certificate cannot be read" in host.log
+
+
+def test_a_server_that_does_not_show_its_certificate_is_no_reason_for_silence(host):
+    (host.secrets / "postgres-ca.crt").write_bytes(_own_certificate(datetime(2030, 1, 1, tzinfo=UTC)))
+    (host.state / "server.crt").write_bytes(_own_certificate(datetime(2029, 1, 1, tzinfo=UTC)))
+    (host.state / "no-file-right").touch()
+    host.agent()
+    host.until(lambda: len(_expiries(host)) == 2, "no dates")
+    assert _expiries(host) == {"postgres-ca.crt": int(datetime(2030, 1, 1, tzinfo=UTC).timestamp()), "server.crt": 0}
+    (host.state / "no-file-right").unlink()      # and it is asked again at once, not an hour later
+    host.until(lambda: _expiries(host)["server.crt"] == int(datetime(2029, 1, 1, tzinfo=UTC).timestamp()), "not asked again")
+
+
+def test_a_server_without_tls_has_no_certificate_to_report(host):
+    host.agent()
+    host.until(lambda: _expiries(host), "no dates")
+    host.cycles()
+    assert set(_expiries(host)) == {"postgres-ca.crt"}
 
 
 @pytest.mark.parametrize("environment,mode", [("development", "prefer"), ("test", "prefer"), ("staging", "verify-full"),

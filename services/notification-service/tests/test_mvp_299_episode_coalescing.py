@@ -385,7 +385,7 @@ async def test_an_owed_update_ends_with_a_resolution_or_a_new_page(ending: str) 
     notifier.reject = {C1.email, C2.email, FALLBACK}
     outcome = await pager.handle_detection(crisis_signal(user))
     if ending == "resolved":
-        await episodes.resolve(outcome.alert_id, clinician_id=C1.user_id, now=clock())
+        await episodes.resolve(outcome.alert_id, clinician_id=C1.user_id, crisis_at=clock(), now=clock())
     else:
         async with episodes.transaction() as tx:
             episode = await episodes.latest_for_user(tx, user)
@@ -401,7 +401,7 @@ async def test_the_sweep_skips_an_update_that_was_settled_after_it_was_listed(mo
     notifier.reject = {C1.email, C2.email, FALLBACK}
     outcome = await pager.handle_detection(crisis_signal(user))
     listed = await episodes.list_episodes(statuses=["acknowledged"])
-    await episodes.resolve(outcome.alert_id, clinician_id=C1.user_id, now=clock())
+    await episodes.resolve(outcome.alert_id, clinician_id=C1.user_id, crisis_at=clock(), now=clock())
     async def stale(**kw):
         return listed
     monkeypatch.setattr(episodes, "owed_updates", stale)

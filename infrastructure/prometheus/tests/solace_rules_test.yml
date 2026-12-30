@@ -420,6 +420,8 @@ tests:
             exp_annotations: *missing
           - exp_labels: {severity: page, path: crisis, metric: solace_dlq_unresolved, group: "outbox:safety-service"}
             exp_annotations: *missing
+          - exp_labels: {severity: page, path: crisis, metric: solace_on_call_primaries, service: user-service}
+            exp_annotations: *missing
 
   - name: gauges at 0 are not missing, and a restart is too short to matter
     interval: 15s
@@ -434,9 +436,41 @@ tests:
         values: '0x40 stale _x8 0x60'
       - series: 'solace_dlq_unresolved{group="outbox:safety-service"}'
         values: '0x120'
+      # NaN: the service could not count
+      - series: 'solace_on_call_primaries{service="user-service"}'
+        values: '1x40 NaN+0x79'
     alert_rule_test:
       - {eval_time: 12m, alertname: CrisisMetricMissing, exp_alerts: []}
       - {eval_time: 25m, alertname: CrisisMetricMissing, exp_alerts: []}
+
+  # --- NoPrimaryOnCall ---------------------------------------------------------------------------------------
+  - name: no primary on call fires after 2 minutes and ends when somebody is on call again
+    interval: 15s
+    input_series:
+      - series: 'solace_on_call_primaries{service="user-service",instance="user-service:8001"}'
+        values: '1x39 0x79 1x120'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: NoPrimaryOnCall, exp_alerts: []}
+      - {eval_time: 11m, alertname: NoPrimaryOnCall, exp_alerts: []}
+      - eval_time: 13m
+        alertname: NoPrimaryOnCall
+        exp_alerts:
+          - &no_primary
+            exp_labels: {severity: page, path: crisis}
+            exp_annotations:
+              summary: "No primary clinician is on call: the next crisis page goes to the care team, the backups or the fallback mailbox only"
+              runbook_url: docs/runbooks/alerting.md#noprimaryoncall
+      - {eval_time: 32m, alertname: NoPrimaryOnCall, exp_alerts: [*no_primary]}
+      - {eval_time: 36m, alertname: NoPrimaryOnCall, exp_alerts: []}
+
+  - name: a shift change within 2 minutes, a count that failed and a second process that knows it are no gap
+    interval: 15s
+    input_series:
+      - series: 'solace_on_call_primaries{service="user-service",instance="user-service:8001"}'
+        values: '1x39 0x5 2x40 NaN+0x79'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: NoPrimaryOnCall, exp_alerts: []}
+      - {eval_time: 40m, alertname: NoPrimaryOnCall, exp_alerts: []}
 
   # --- ServiceNotReady ---------------------------------------------------------------------------------------
   - name: a dead target and a not-ready service fire after 2 minutes; a ready one does not
@@ -565,6 +599,73 @@ tests:
       - {eval_time: 1h10m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held, *ratelimit_orchestrator_held]}
       - {eval_time: 1h17m, alertname: RateLimitBackendErrors, exp_alerts: []}
 
+  # WS-04.F6: the limiter of the WebSocket has a counter of its own, for the same Redis
+  - name: RateLimitBackendErrors, a limiter of the sockets that Redis does not answer, alone and together with the other counter
+    interval: 15s
+    input_series:
+      - series: 'solace_ws_limiter_errors_total{job="solace-services",instance="orchestrator-service:8000",service="orchestrator-service"}'
+        values: '0x40 1x300'
+      - series: 'solace_rate_limit_backend_errors_total{job="solace-services",instance="orchestrator-service:8000",service="orchestrator-service"}'
+        values: '_x44 1x296'
+      - series: 'solace_ws_limiter_errors_total{job="solace-services",instance="other:8000",service="other"}'
+        values: '0x340'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: RateLimitBackendErrors, exp_alerts: []}
+      - {eval_time: 10m30s, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_orchestrator_held, *ratelimit_orchestrator_now]}
+      - {eval_time: 12m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_orchestrator_held, *ratelimit_orchestrator_now]}
+      - {eval_time: 1h17m, alertname: RateLimitBackendErrors, exp_alerts: []}
+
+  # --- MemoryWritesFailing (WS-04.F6) ----------------------------------------------------------------------------
+  - name: turns that do not reach memory are mailed when they last, and a few of them are not
+    interval: 15s
+    input_series:
+      # one every minute from 5m on, for 20 minutes
+      - series: 'solace_orchestrator_memory_write_failures_total{job="solace-services",service="orchestrator-service"}'
+        values: '0x19 0+0.25x80 20x400'
+      - series: 'solace_orchestrator_memory_write_failures_total{job="solace-services",service="other"}'
+        values: '0x19 0 1 2 3 4x500'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: MemoryWritesFailing, exp_alerts: []}
+      - eval_time: 14m
+        alertname: MemoryWritesFailing
+        exp_alerts: &memory_writes
+          - exp_labels: {severity: page, service: orchestrator-service}
+            exp_annotations:
+              summary: "orchestrator-service cannot write what people say to the memory service"
+              runbook_url: docs/runbooks/alerting.md#memorywritesfailing
+      - {eval_time: 1h, alertname: MemoryWritesFailing, exp_alerts: *memory_writes}
+      - {eval_time: 1h50m, alertname: MemoryWritesFailing, exp_alerts: []}
+
+  # --- PostgresCertificateExpires (WS-04.F6) ---------------------------------------------------------------------
+  # the clock of promtool begins at 0, so 30 days are 2592000
+  - name: the first of the two certificates that ends within 30 days fires one alert
+    interval: 1m
+    input_series:
+      - series: 'solace_certificate_expiry_timestamp_seconds{job="node",instance="node-exporter:9100",file="postgres-ca.crt"}'
+        values: '2593200x100'     # 30 days from minute 20 on
+      - series: 'solace_certificate_expiry_timestamp_seconds{job="node",instance="node-exporter:9100",file="server.crt"}'
+        values: '2595600x100'     # and from minute 60 on
+    alert_rule_test:
+      - {eval_time: 19m, alertname: PostgresCertificateExpires, exp_alerts: []}
+      - eval_time: 27m
+        alertname: PostgresCertificateExpires
+        exp_alerts: &certificate
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "The Postgres certificate or its CA ends within 30 days: then no service reaches the database"
+              runbook_url: docs/runbooks/alerting.md#postgrescertificateexpires
+      - {eval_time: 1h10m, alertname: PostgresCertificateExpires, exp_alerts: *certificate}
+
+  - name: a certificate that the agent cannot read counts as ended, and one with time left is silent, also over a restart of node-exporter
+    interval: 1m
+    input_series:
+      - series: 'solace_certificate_expiry_timestamp_seconds{job="node",file="postgres-ca.crt"}'
+        values: '31536000x10 stale _x5 31536000x30 0x60'
+    alert_rule_test:
+      - {eval_time: 14m, alertname: PostgresCertificateExpires, exp_alerts: []}
+      - {eval_time: 45m, alertname: PostgresCertificateExpires, exp_alerts: []}
+      - {eval_time: 56m, alertname: PostgresCertificateExpires, exp_alerts: *certificate}
+
   # Without 5 minutes of history (an empty or stopped Prometheus) every counter above 0 looks new and fires once.
   - name: RateLimitBackendErrors, an old total stays silent once its first hour is over, and only a new failure fires again
     interval: 15s
@@ -593,6 +694,29 @@ tests:
       # a full hour after the last failure, not after the first
       - {eval_time: 1h30m, alertname: RateLimitBackendErrors, exp_alerts: [*ratelimit_user_held]}
       - {eval_time: 1h37m, alertname: RateLimitBackendErrors, exp_alerts: []}
+
+  # --- LlmAnswersLost (WS-09.F7) -----------------------------------------------------------------------------
+  - name: LlmAnswersLost fires when the model refuses every request, not for a few lost answers or an LLM that is off
+    interval: 15s
+    input_series:
+      - series: 'solace_llm_fallback_total{service="orchestrator-service",reason="setting_refused"}'
+        values: '0x40 1+1x20 21x200'
+      - series: 'solace_llm_fallback_total{service="safety-service",reason="timeout"}'
+        values: '0x40 1x20 2x200'
+      - series: 'solace_llm_fallback_total{service="therapy-service",reason="unavailable"}'
+        values: '0+1x260'
+      - series: 'solace_llm_fallback_total{service="diagnosis-service",reason="disabled"}'
+        values: '0+1x260'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: LlmAnswersLost, exp_alerts: []}
+      - eval_time: 16m
+        alertname: LlmAnswersLost
+        exp_alerts:
+          - exp_labels: {severity: page, service: orchestrator-service}
+            exp_annotations:
+              summary: "orchestrator-service got no usable answer from the language model 5 times or more in 30 minutes"
+              runbook_url: docs/runbooks/alerting.md#llmanswerslost
+      - {eval_time: 1h, alertname: LlmAnswersLost, exp_alerts: []}
 
   # --- TokenRevocationCheckErrors ----------------------------------------------------------------------------
   - name: failed revocation checks fire for the target's service, on an existing counter and on one born at 1

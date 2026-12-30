@@ -132,6 +132,12 @@ class TestDashboardEndpoint:
         assert "safety_checks_last_hour" in data
         assert "generated_at" in data
 
+    def test_the_schema_says_that_the_event_totals_cover_no_period(self, client: TestClient) -> None:
+        """WS-12.F7: they stand beside figures of an hour and of a day, and count since the process started."""
+        schema = client.get("/openapi.json").json()["components"]["schemas"]["DashboardResponse"]["properties"]
+        said = schema["event_totals"].get("description", "")
+        assert "since this process started" in said and "not of the last hour or day" in said
+
 
 class TestMetricsEndpoints:
     """Tests for metrics endpoints."""

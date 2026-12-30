@@ -45,6 +45,7 @@ def _isolated(monkeypatch, tmp_path):
         "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
         "LLM_PROVIDER", "LLM_PHI_EGRESS_APPROVED", "LLM_ENABLE_CACHING",
         "BEDROCK_REGION", "BEDROCK_MODEL_ID", "BEDROCK_ENDPOINT_URL", "BEDROCK_TIMEOUT_SECONDS",
+        "BEDROCK_SEND_TEMPERATURE", "BEDROCK_EFFORT", "BEDROCK_REASONING_TOKENS",
         "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -110,7 +111,7 @@ async def test_d04_converse_request_shape_and_reply():
         ],
         "inferenceConfig": {"maxTokens": 1024, "temperature": 0.2},
     })
-    client = _client(runtime)
+    client = _client(runtime, send_temperature=True, reasoning_tokens=0)
     await client.initialize()
     with stubber:
         result = await client.generate_with_fallback(
@@ -132,7 +133,7 @@ async def test_d04_identical_prompts_are_never_served_from_a_cache():
     }
     stubber.add_response("converse", REPLY, expected)
     stubber.add_response("converse", REPLY, expected)
-    client = _client(runtime)
+    client = _client(runtime, send_temperature=True, reasoning_tokens=0)
     await client.initialize()
     with stubber:
         for _ in range(2):

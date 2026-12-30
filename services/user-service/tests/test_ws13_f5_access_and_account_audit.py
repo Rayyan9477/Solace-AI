@@ -65,6 +65,7 @@ AUDITED = {
         f"{V1}/auth/oauth/google/callback")),
     *((("PUT", path)) for path in (
         ME, PREFERENCES, f"{V1}/users/{{user_id}}/on-call", f"{V1}/admin/clinicians/{{user_id}}/on-call")),
+    ("GET", f"{V1}/admin/assignments"), ("DELETE", f"{V1}/admin/assignments"),
     ("DELETE", ME),
     *((("POST", path)) for path in (
         REGISTER, VERIFY, f"{ME}/password", f"{ME}/consent", f"{V1}/users/account-setup", f"{V1}/admin/assignments",
@@ -516,7 +517,15 @@ async def test_a_repeat_that_is_cancelled_in_a_store_names_the_stores_before_it(
 ON_CALL, OWN_ON_CALL = f"{V1}/admin/clinicians/{{user_id}}/on-call", f"{V1}/users/{{user_id}}/on-call"
 ASSIGNMENTS = f"{V1}/admin/assignments"
 CHANGES = [("PUT", ON_CALL, {"on_call": True, "backup": False}), ("PUT", OWN_ON_CALL, {"is_on_call": True}),
-           ("POST", ASSIGNMENTS, {"clinician_id": str(uuid4()), "user_id": str(uuid4())})]
+           ("POST", ASSIGNMENTS, {"clinician_id": str(uuid4()), "user_id": str(uuid4())}),
+           ("DELETE", ASSIGNMENTS, {"clinician_id": str(uuid4()), "user_id": str(uuid4())})]
+CHANGE_IDS = ["on-call", "old-on-call", "assignment", "end-of-assignment"]
+
+
+def _send(world, method, path, body, headers=None):
+    """A DELETE has its values in the query."""
+    values = {"params": body} if method == "DELETE" else {"json": body}
+    return world.client.request(method, path, headers=headers, **values)
 
 
 def _for_some_roles_only(route) -> bool:
@@ -532,11 +541,10 @@ def test_the_cases_here_are_all_the_audited_changes_that_need_a_role() -> None:
 
 @pytest.mark.parametrize(("roles", "mfa"), [(("clinician",), True), (("user",), True), (("admin",), False)],
                          ids=["clinician", "user", "admin-without-mfa"])
-@pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=["on-call", "old-on-call", "assignment"])
+@pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=CHANGE_IDS)
 async def test_a_refused_change_by_staff_leaves_one_denied_row_with_the_actor(world, method, path, body, roles, mfa) -> None:
     caller, clinician = str(uuid4()), str(uuid4())
-    response = await world.client.request(
-        method, path.format(user_id=clinician), json=body, headers=_token(*roles, sub=caller, mfa=mfa))
+    response = await _send(world, method, path.format(user_id=clinician), body, _token(*roles, sub=caller, mfa=mfa))
     assert response.status_code == 403
     [call] = world.spy.calls
     assert (call["event_type"], call["outcome"], call["action"], call["resource_type"], call["resource_id"]) == (
@@ -546,22 +554,22 @@ async def test_a_refused_change_by_staff_leaves_one_denied_row_with_the_actor(wo
     assert body.get("user_id", "no patient") not in repr(call)
 
 
-@pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=["on-call", "old-on-call", "assignment"])
+@pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=CHANGE_IDS)
 async def test_a_refused_change_through_a_service_names_both(world, method, path, body) -> None:
     person = str(uuid4())
-    response = await world.client.request(
-        method, path.format(user_id=uuid4()), json=body, headers=_through("orchestrator-service", sub=person))
+    response = await _send(
+        world, method, path.format(user_id=uuid4()), body, _through("orchestrator-service", sub=person))
     assert response.status_code == 403
     [call] = world.spy.calls
     assert _who(call) == ("service", "orchestrator-service", None)
     assert (call["details"]["via_service"], call["details"]["on_behalf_of"]) == ("orchestrator-service", person)
 
 
-@pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=["on-call", "old-on-call", "assignment"])
+@pytest.mark.parametrize(("method", "path", "body"), CHANGES, ids=CHANGE_IDS)
 async def test_a_change_without_a_token_or_of_nobody_has_no_row(world, method, path, body) -> None:
     where = path.format(user_id=uuid4())
-    assert (await world.client.request(method, where, json=body)).status_code == 401
-    assert (await world.client.request(method, where, json=body, headers=_token("admin", sub=str(uuid4())))).status_code == 404
+    assert (await _send(world, method, where, body)).status_code == 401
+    assert (await _send(world, method, where, body, _token("admin", sub=str(uuid4())))).status_code == 404
     assert world.spy.calls == []
 
 

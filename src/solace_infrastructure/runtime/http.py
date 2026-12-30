@@ -20,12 +20,14 @@
 
 ``RequestBodyLimitMiddleware`` (pure ASGI, inside ``RequestContextMiddleware``) refuses a body
 over ``spec.max_request_body_bytes`` with 413 ``REQUEST_TOO_LARGE``: a ``Content-Length`` over the
-limit before anything is read, a chunked or length-less body as soon as it crosses the limit.
+limit before anything is read, a chunked or length-less body as soon as it crosses the limit. On the
+paths that the edge publishes, ``UnreadBodies`` bounds how many bodies without a valid bearer may be
+unread at once (WS-13.F11).
 
 ``install_exception_handlers`` gives every error the same body, and never the exception text:
 ``{"error": {"code", "message", "request_id"}}`` (422 adds ``details``). That includes
 ``HTTPException`` on edge services; internal services keep FastAPI's ``{"detail"}`` body for it
-(D-11). ``install_cors`` is used for edge services.
+(D-11). ``install_cors`` is used for edge services, and for the published paths of any other one.
 """
 
 from __future__ import annotations
@@ -36,7 +38,9 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlsplit
@@ -71,6 +75,7 @@ from solace_infrastructure.runtime.logging import (
 )
 from solace_infrastructure.runtime.metrics import HTTP_DURATION, HTTP_REQUESTS, METRICS_PATH
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
+from solace_security.rate_limit import carries_messages, has_valid_bearer, hold_preflight, is_below
 
 REQUEST_ID_HEADER = "X-Request-ID"
 CORRELATION_ID_HEADER = "X-Correlation-ID"
@@ -111,6 +116,7 @@ CORS_EXPOSE_HEADERS: tuple[str, ...] = (
     "X-RateLimit-Limit",
     "X-RateLimit-Remaining",
     "X-RateLimit-Reset",
+    "X-Advice",
 )
 _FORBIDDEN_STRICT_ORIGINS: frozenset[str] = frozenset({"*", "null"})
 
@@ -122,10 +128,14 @@ VALIDATION_ERROR_CODE = "VALIDATION_ERROR"
 VALIDATION_ERROR_MESSAGE = "Request validation failed"
 REQUEST_TOO_LARGE_CODE = "REQUEST_TOO_LARGE"
 REQUEST_TOO_LARGE_MESSAGE = "Request body too large"
+TOO_MANY_OPEN_CODE = "TOO_MANY_OPEN_REQUESTS"
+TOO_MANY_OPEN_MESSAGE = "Too many unfinished requests. Please retry shortly."
+UNAUTHORIZED_CODE = "UNAUTHORIZED"
+UNAUTHORIZED_MESSAGE = "Missing or invalid authentication credentials"
 # Edge codes for an HTTPException that names none; any other status is HTTP_<status>.
 _HTTP_STATUS_CODES: Mapping[int, str] = {
     400: BAD_REQUEST_CODE,
-    401: "UNAUTHORIZED",
+    401: UNAUTHORIZED_CODE,
     403: "FORBIDDEN",
     404: "NOT_FOUND",
     409: "CONFLICT",
@@ -135,6 +145,13 @@ _HTTP_STATUS_CODES: Mapping[int, str] = {
 # string raises), so it is read as this many bytes.
 _MAX_LENGTH_DIGITS = 18
 _UNREADABLY_LARGE = 10**_MAX_LENGTH_DIGITS
+
+# FastAPI reads a body before it asks who calls, so a stranger could fill the memory with bodies that never end
+# (WS-13.F11). An honest body is unread for some milliseconds, so the places of one address are enough for a whole clinic.
+MAX_UNREAD_BODIES_PER_ADDRESS = 16
+# Over all addresses: how much memory the unread bodies may take before a stranger gets no place, each counted at its limit.
+MAX_UNREAD_ANONYMOUS_BYTES = 64 * 1024 * 1024
+_TOO_MANY_OPEN_RETRY_SECONDS = 5
 
 # Pydantic error types whose built-in message is built from the schema only, never from the
 # input, so it is safe to show. Every other type (including union_tag_invalid and
@@ -372,7 +389,9 @@ class RequestContextMiddleware:
             service=self.service_name, route=route, method=method, status=str(status)
         ).inc()
         HTTP_DURATION.labels(service=self.service_name, route=route).observe(seconds)
-        write = _log.debug if route in QUIET_ROUTES else _log.info
+        # quiet: the limiter refused it in a flood and writes one line for many
+        quiet = route in QUIET_ROUTES or scope["state"].get("quiet")
+        write = _log.debug if quiet else _log.info
         write(
             "http_request",
             service=self.service_name,
@@ -401,13 +420,59 @@ async def _receive_nothing() -> Message:
     return {"type": "http.disconnect"}
 
 
-async def _send_request_too_large(scope: Scope, send: Send) -> None:
-    """The 413 envelope: a fixed message and the request id, never the body or a header."""
+async def _send_refusal(scope: Scope, send: Send, status: int, code: str, message: str, **headers: str) -> None:
+    """The envelope of a refused body: a fixed message and the request id, never the body or a header."""
     state = scope.get("state") or {}
-    body = _error_body(REQUEST_TOO_LARGE_CODE, REQUEST_TOO_LARGE_MESSAGE, state.get("request_id"))
     # Connection: close, so the server neither reads nor waits for the rest of the body.
-    response = JSONResponse(body, status_code=413, headers={"Connection": "close"})
+    response = JSONResponse(_error_body(code, message, state.get("request_id")), status_code=status,
+                            headers={"Connection": "close", **headers})
     await response(scope, _receive_nothing, send)
+
+
+async def _send_request_too_large(scope: Scope, send: Send) -> None:
+    await _send_refusal(scope, send, 413, REQUEST_TOO_LARGE_CODE, REQUEST_TOO_LARGE_MESSAGE)
+
+
+async def _send_too_many_open(scope: Scope, send: Send) -> None:
+    """429, or the 401 that a chat message without a valid bearer gets anyway: the app then renews the token and sends the
+    message again, while a 429 would tell it to wait with what can be a crisis message."""
+    if carries_messages(scope["path"]):
+        await _send_refusal(scope, send, 401, UNAUTHORIZED_CODE, UNAUTHORIZED_MESSAGE, **{"WWW-Authenticate": "Bearer"})
+        return
+    _log.warning("unread_bodies_refused", route=route_template(scope))
+    await _send_refusal(scope, send, 429, TOO_MANY_OPEN_CODE, TOO_MANY_OPEN_MESSAGE,
+                        **{"Retry-After": str(_TOO_MANY_OPEN_RETRY_SECONDS)})
+
+
+class UnreadBodies:
+    """The places for bodies that have begun and not ended.
+
+    An address has ``MAX_UNREAD_BODIES_PER_ADDRESS`` of them, and all addresses together as many as fit into
+    ``MAX_UNREAD_ANONYMOUS_BYTES``. A caller with a valid bearer gets in without a place when there is none left, so a chat
+    message of a signed-in user is never refused here. The bearer is looked at only then.
+    """
+
+    def __init__(self, address_of: Callable[[Request], str], *, max_body_bytes: int) -> None:
+        self._address_of = address_of
+        self._total = max(1, MAX_UNREAD_ANONYMOUS_BYTES // max_body_bytes)
+        self._open = 0
+        self._held: Counter[str] = Counter()
+
+    def take(self, scope: Scope) -> Callable[[], None] | None:
+        """The function that gives the place back, or None when there is none left."""
+        request = Request(scope)
+        address = self._address_of(request)
+        if self._held[address] >= MAX_UNREAD_BODIES_PER_ADDRESS or self._open >= self._total:
+            return (lambda: None) if has_valid_bearer(request) else None
+        self._open += 1
+        self._held[address] += 1
+        return partial(self._give_back, address)
+
+    def _give_back(self, address: str) -> None:
+        self._open -= 1
+        self._held[address] -= 1
+        if not self._held[address]:
+            del self._held[address]
 
 
 class RequestBodyLimitMiddleware:
@@ -425,42 +490,63 @@ class RequestBodyLimitMiddleware:
 
     So the app never receives more than ``max_body_bytes`` of body. Other scope types (WebSocket,
     lifespan) pass through unchanged.
+
+    ``unread`` is for a service that the edge publishes: a body that does not arrive at once needs a place there until it
+    has ended, and is cut off in the same way when there is none. With ``public_paths`` that, and the limit
+    ``max_public_body_bytes``, are for those paths only.
     """
 
-    def __init__(self, app: ASGIApp, *, max_body_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int, unread: UnreadBodies | None = None,
+                 public_paths: tuple[str, ...] = (), max_public_body_bytes: int | None = None) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
+        self._unread = unread
+        self._public_paths = public_paths
+        self._max_public_body_bytes = max_public_body_bytes or max_body_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        limit = self.max_body_bytes
+        limit, unread = self.max_body_bytes, self._unread
+        if self._public_paths:
+            if is_below(scope["path"], self._public_paths):
+                limit = self._max_public_body_bytes
+            else:
+                unread = None
         declared = _declared_body_length(scope)
         if declared is not None and declared > limit:
             await _send_request_too_large(scope, send)
             return
 
         received = 0
-        cut_off = False
+        cut_off: Callable[[Scope, Send], Awaitable[None]] | None = None  # sends the refusal
         app_started = False
+        give_back: Callable[[], None] | None = None
 
         async def limited_receive() -> Message:
-            nonlocal received, cut_off
+            nonlocal received, cut_off, give_back
             if cut_off:
                 return {"type": "http.disconnect"}
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body") or b"")
                 if received > limit:
-                    cut_off = True
+                    cut_off = _send_request_too_large
+                elif not message.get("more_body"):
+                    if give_back is not None:
+                        give_back()
+                        give_back = None
+                elif unread is not None and give_back is None and (give_back := unread.take(scope)) is None:
+                    cut_off = _send_too_many_open
+                if cut_off:
                     return {"type": "http.disconnect"}
             return message
 
         async def guarded_send(message: Message) -> None:
             nonlocal app_started
             if cut_off and not app_started:
-                return  # the app's answer to a cut-off body: the 413 replaces it
+                return  # the app's answer to a cut-off body: the refusal replaces it
             if message["type"] == "http.response.start":
                 app_started = True
             await send(message)
@@ -470,9 +556,12 @@ class RequestBodyLimitMiddleware:
         except Exception:
             if not cut_off or app_started:
                 raise
-            # The app failed on the cut-off body (a disconnect mid-read): the 413 answers it.
+            # The app failed on the cut-off body (a disconnect mid-read): the refusal answers it.
+        finally:
+            if give_back is not None:
+                give_back()
         if cut_off and not app_started:
-            await _send_request_too_large(scope, send)
+            await cut_off(scope, send)
 
 
 # --------------------------------------------------------------------------- error bodies
@@ -705,15 +794,33 @@ def cors_allowed_origins(spec: ServiceRuntimeSpec) -> list[str]:
     return origins
 
 
-def install_cors(app: FastAPI, origins: list[str]) -> None:
-    """Add Starlette's CORS middleware for ``origins`` (call it last so it is outermost).
+class PublishedPathsCORSMiddleware(CORSMiddleware):
+    """Starlette's CORS on ``paths`` and below them. Every other path answers as if there were none."""
+
+    def __init__(self, app: ASGIApp, *, paths: tuple[str, ...], **options: Any) -> None:
+        super().__init__(app, **options)
+        self._paths = paths
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            if not is_below(scope["path"], self._paths):
+                await self.app(scope, receive, send)
+                return
+            await hold_preflight(Request(scope, receive))
+        await super().__call__(scope, receive, send)
+
+
+def install_cors(app: FastAPI, origins: list[str], *, paths: tuple[str, ...] = ()) -> None:
+    """Add Starlette's CORS middleware for ``origins`` (call it last so it is outermost), on ``paths`` only if given.
 
     Credentials are allowed only for an explicit origin list: with ``*`` Starlette would
     reflect any caller's origin on credentialed requests. An empty list allows no origin.
     """
     wildcard = "*" in origins
+    scoped: dict[str, Any] = {"paths": paths} if paths else {}
     app.add_middleware(
-        CORSMiddleware,
+        PublishedPathsCORSMiddleware if paths else CORSMiddleware,
+        **scoped,
         allow_origins=["*"] if wildcard else list(origins),
         allow_credentials=not wildcard,
         allow_methods=list(CORS_ALLOW_METHODS),
@@ -732,6 +839,7 @@ __all__ = [
     "UNMATCHED_ROUTE",
     "RequestBodyLimitMiddleware",
     "RequestContextMiddleware",
+    "UnreadBodies",
     "cors_allowed_origins",
     "install_cors",
     "install_exception_handlers",

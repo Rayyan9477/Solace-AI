@@ -430,15 +430,26 @@ async def test_ws03_f7_the_crisis_queries_name_the_events_of_every_service(host)
         " ($2, $3, 'solace.safety', 'x', $4, $5, $6, 'x', 'X', true, true)",
         unread, uuid4(), GROUP, over.event_type, over.metadata.event_id, people[3])
     await host.su.execute("INSERT INTO processed_events (event_id, consumer_group) VALUES ($1, $2)", over.metadata.event_id, GROUP)
+    # WS-04.F6: analytics-service reads the same events in a group of its own. Its dead letter pages nobody, and says nothing about
+    # what notification-service did; the group of an outbox is the event itself.
+    counted = await host.crisis(people[0], "orchestrator-service", "PUBLISHED")
+    unhandled.append(("orchestrator-service", counted))
+    unsent = await host.crisis(people[1], "therapy-service", "FAILED")
+    for group, event, person in (("solace-group-analytics", counted, people[0]), ("outbox:therapy-service", unsent, people[1])):
+        await host.su.execute(
+            "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, event_id, user_id,"
+            " error_message, error_type, is_retriable) VALUES ($1, $2, 'solace.safety', 'x', $3, $4, $5, 'x', 'X', true)",
+            uuid4(), group, event.event_type, event.metadata.event_id, person)
     statements = [part for part in SQL.read_text(encoding="utf-8").split(";\n") if "SELECT" in part]
     wait, nobody, alerts = [await host.su.fetch(one) for one in statements]
     assert {(row["service"], row["event_type"], row["event_id"]) for row in wait} == {
         *((service, event.event_type, event.metadata.event_id) for service, event in waiting),
-        (GROUP, dead.event_type, dead.metadata.event_id), (GROUP, None, unread)}
+        (GROUP, dead.event_type, dead.metadata.event_id), (GROUP, None, unread),
+        ("outbox:therapy-service", unsent.event_type, unsent.metadata.event_id)}
     assert {(row["service"], row["event_type"], row["event_id"]) for row in nobody} == {
         (service, event.event_type, event.metadata.event_id) for service, event in unhandled}
     assert {row["event_id"] for row in nobody if row["crisis_event"] == "could not be sent"} == {
-        event.metadata.event_id for number, (_, event) in enumerate(unhandled) if number // 4 % 2}
+        event.metadata.event_id for number, (_, event) in enumerate(unhandled[:-1]) if number // 4 % 2}
     assert [(row["alert_id"], row["user_id"]) for row in alerts] == [(alert_id, people[0])]
     # they run in psql as the runbook gives them, and show no text of a person
     code, output = await asyncio.to_thread(host._server.container.exec, ["sh", "-c", (
@@ -523,6 +534,7 @@ async def test_ws03_f7_a_second_restore_of_one_incident_keeps_what_only_the_firs
     dr_a = await host.somebody(UserRole.CLINICIAN, is_on_call=True)
     dr_b, dr_c = [await host.somebody(UserRole.CLINICIAN) for _ in range(2)]
     admin = await host.somebody(UserRole.ADMIN, enrolled=True)
+    assert (await host.state.user_service.assign_patient(dr_a.id, later.id, admin.id, "admin")).success
     await host.dump()
     since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     async with client_for(host.app) as c:
@@ -543,6 +555,7 @@ async def test_ws03_f7_a_second_restore_of_one_incident_keeps_what_only_the_firs
     send = await host.admin(admin)
     await send("PUT", f"/admin/clinicians/{dr_c.id}/on-call", {"on_call": True, "backup": True})
     await send("POST", "/admin/assignments", {"clinician_id": str(dr_c.id), "user_id": str(later.id)})
+    await send("DELETE", f"/admin/assignments?clinician_id={dr_a.id}&user_id={later.id}")  # the first list still has it
     alone = await host.list_since(since)
     assert alone["erased"] == [] and str(stolen.id) not in {row["user_id"] for row in alone["credentials"]}  # the trap
     both = await host.list_since(since, "--also", "-", stdin=first)

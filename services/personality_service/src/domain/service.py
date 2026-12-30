@@ -395,6 +395,7 @@ class PersonalityOrchestrator(ServiceBase):
             confidence=ocean_scores.overall_confidence,
             evidence=evidence,
             processing_time_ms=processing_time_ms,
+            has_evidence=bool(contributors),
         )
 
     async def update_profile_from_scores(

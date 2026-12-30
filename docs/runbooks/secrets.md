@@ -25,7 +25,10 @@ are not used; `docker-compose.prod.yml` lists them. An `ALERTMANAGER_SMTP_USERNA
 `ALERTMANAGER_SMTP_PASSWORD`: strict ignores that line, like every secret, in the env file.
 
 The dev-only defaults protect nothing: anyone can read them in the repository. Use synthetic data only. Strict never
-reads them, and the start-up guards refuse the ones every service needs.
+reads them. A strict service looks for these public values in every secret file that it reads, and refuses to start with one. It also refuses a
+required secret that is weak, or that came as a plain variable and not from a file. The log names the variable and the reason, never the value. The
+commands of this page make values that pass. One that you make by hand needs 32 random characters or more: `python -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+A word, a date or a repeated pattern is refused.
 
 `docker compose exec` skips the entry script. Put it before a command that needs a secret:
 
@@ -42,8 +45,12 @@ keeps the old value, also one that you revoked. Recreate the whole stack. **In s
 a crisis of that moment would be lost.
 
 ```bash
-docker compose up -d --force-recreate      # strict: with the same --env-file and -f options as always
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>      # as the last start had it; "docker compose images" shows it
+docker compose up -d --force-recreate --no-build      # strict: with the same --env-file and -f options as always
 ```
+
+- **Never leave the tag out.** Compose then takes the tag `dev`: an old release that was once built under that name starts, becomes
+  healthy, and nothing says so. Afterwards the column `IMAGE` of `docker compose ps -a` must show your tag.
 
 - `docker compose restart` is not enough: a value from `.env` never arrives that way.
 - Do not recreate one service alone. The others keep the old value, and a new Redis password then locks one side out.
@@ -118,7 +125,8 @@ What the renderer (`python -m deploy.render_secrets`) does:
 
 On the operator's workstation, in the repository root. The commands run in the tools image, which has the pinned `sops`
 and `age` and no network. `$HOME/solace-keys` is the private directory for the keys; keep a second copy of each key
-offline, because without it the file cannot be read any more.
+offline, because without it the file cannot be read any more. On Windows, read [On Windows](#on-windows) first and start the shell the
+way it says; the blocks that run inside the shell are the same.
 
 ```bash
 docker build -f deploy/sops/Dockerfile -t solace/sops-tools .
@@ -128,26 +136,36 @@ docker run --rm -it --network none --user "$(id -u):$(id -g)" \
 ```
 
 First fill `deploy/secrets/escrow-recipients.txt` ([Escrow](#escrow)); without it the next block stops. In that shell, make the key
-pair and the creation rule. A rule for a second environment goes under the first one, by hand.
+pair and the creation rule. **For production, type every block of this section again with `production` in place of `staging`,** also when the files of
+staging are there: the rule goes under the first one, and nothing of staging changes. A block that says `NOT written` has changed nothing; correct what it
+names and type it again.
 
 ```bash
 export SOPS_AGE_KEY_FILE=/keys/staging.agekey
 age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
 ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
-set -C   # from here on, > refuses to overwrite a file
-[ -n "$ESCROW" ] && cat > deploy/secrets/.sops.yaml <<EOF || echo "NOT written: the escrow list is empty, or .sops.yaml exists already"
-creation_rules:
+KEY=$(age-keygen -y "$SOPS_AGE_KEY_FILE")
+RULES=deploy/secrets/.sops.yaml
+if [ -z "$ESCROW" ]; then echo "NOT written: the escrow list is empty"
+elif [ -z "$KEY" ]; then echo "NOT written: there is no key in $SOPS_AGE_KEY_FILE"
+elif grep -qs 'path_regex: staging' "$RULES"; then echo "NOT written: $RULES has a rule for staging already"
+else
+  [ -s "$RULES" ] || echo "creation_rules:" > "$RULES"
+  cat >> "$RULES" <<EOF
   - path_regex: staging\.sops\.yaml$
-    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW
+    age: $KEY,$ESCROW
 EOF
+fi
 ```
 
 Generate every value that we choose ourselves, the ten signing keys included. They go from memory into the encrypted file;
-nobody sees them.
+nobody sees them. The file gets its name only when it is whole, and one that is there already stays as it is.
 
 ```bash
-python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
-    --input-type yaml --output-type yaml /dev/stdin > deploy/secrets/staging.sops.yaml
+FILE=deploy/secrets/staging.sops.yaml
+if [ -e "$FILE" ]; then echo "NOT written: $FILE exists already"
+elif python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override "$FILE" \
+    --input-type yaml --output-type yaml /dev/stdin > "$FILE.new" && grep -q AUTH_SECRET_KEY "$FILE.new"
 import yaml
 from deploy.env.registry import file_secret_sources, load_registry, secret_values_for_render
 rows = load_registry()
@@ -155,12 +173,18 @@ values = secret_values_for_render(rows, "strict")
 issued = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "BASIC_AUTH_HASH"}
 print(yaml.safe_dump({n: values[n] for n in file_secret_sources(rows, "strict") if values[n] and n not in issued}))
 PY
+then mv "$FILE.new" "$FILE" && echo "written: $FILE"
+else rm -f "$FILE.new"; echo "NOT written: the message above says why"
+fi
 ```
 
 Type the values that somebody else issued. **Run the last three lines one at a time**: each waits for its value and shows
-nothing. The SMTP login is the SES SMTP user name and password (D-12). `BASIC_AUTH_HASH` is the output of
+nothing. The SMTP login is the SES SMTP user name and password (D-12). On AWS the tool makes it and puts it into the file:
+`.venv\Scripts\python.exe -m deploy.aws smtp-credentials --apply`, in PowerShell, after you have left this shell. Then leave the two lines `EMAIL_SMTP_` out.
+`BASIC_AUTH_HASH` is the output of
 `docker run --rm -it caddy:2.8-alpine caddy hash-password` (another terminal; it prints the hash, not the password).
-An optional secret is entered the same way.
+An optional secret is entered the same way. When `alert_relay_user` of the owner's settings (`ALERTMANAGER_SMTP_USERNAME`) names a login, this is
+one of them: `type_secret ALERTMANAGER_SMTP_PASSWORD`. Without it Alertmanager does not start.
 
 ```bash
 FILE=deploy/secrets/staging.sops.yaml
@@ -184,6 +208,50 @@ To look at the file or change it by hand, use an editor on the workstation with 
 (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
 editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
 
+#### On Windows
+
+Do not use the `docker run` lines of this page that open a shell there: Git Bash changes the paths in them. (The line with `caddy hash-password` has no path and works in
+PowerShell as it is.) The tool starts the same shell, in PowerShell, in the repository root:
+
+```powershell
+.venv\Scripts\python.exe -m deploy.aws secrets-shell
+```
+
+Docker Desktop shows every file of a Windows folder with the mode 0777, whatever `chmod` says, and our commands refuse a private key that others can read
+(nobody has tried this on Windows yet). So the tool puts a copy of every key of `solace-keys` into `/run/solace/`, which is in the memory of the container and gone when
+you leave the shell. `SOPS_AGE_KEY_FILE` is set already, to the copy of the environment's key.
+Four things differ from the blocks of this page:
+
+- **After every block that makes a key** (type it as it stands, with `/keys/`), type `load_keys`: it copies the new key into the memory too. After the
+  first block of a new file also name the key again, because that block has named the one in `/keys/`:
+  `load_keys && export SOPS_AGE_KEY_FILE=/run/solace/staging.agekey`.
+- In every other block that says `/keys/` for a private key, in `SOPS_AGE_KEY_FILE` or after `--identity`, write `/run/solace/`.
+- The shell has the directory in memory, `/plain`, that the recovery from a bundle needs ([Escrow](#escrow)), so do not start another one there.
+- The tool always takes the key with the name of the environment. After a [re-key](#re-key-after-a-compromise), rename the files in `solace-keys`: the old
+  `staging.agekey` to `staging-1.agekey`, and then `staging-2.agekey` to `staging.agekey`.
+
+By hand it is this, after the `docker build` line above, with `solace-keys` as a folder of your user directory:
+
+```powershell
+New-Item -ItemType Directory -Force "${HOME}\solace-keys" | Out-Null
+docker run --rm -it --network none --tmpfs "/plain:mode=0700" -v "${PWD}:/src" -v "${HOME}\solace-keys:/keys" solace/sops-tools bash
+```
+
+This shell copies no key and has no `load_keys`. So make the copy yourself, in `/dev/shm/`, which is in memory too:
+
+```bash
+install -m 0400 /keys/staging.agekey /dev/shm/staging.agekey
+export SOPS_AGE_KEY_FILE=/dev/shm/staging.agekey
+```
+
+**Type a block that makes a key as it stands**, with `/keys/`: those are the blocks with `age-keygen -o` or `deploy.key_escrow keygen`. What is in `/dev/shm/` is gone
+when you leave the shell, so a key that was written only there is lost.
+
+Make the copy right after such a block, and at every later start of the shell. The same goes for every other private key: copy `staging-2.agekey` of a re-key and
+`escrow.agekey` and `escrow.pem` of a custodian from `/keys/` to `/dev/shm/` in the same way. Then, in every other block that says `/keys/` for one of them, in
+`SOPS_AGE_KEY_FILE` or after `--identity`, write `/dev/shm/`. The folder on Windows is only as safe as the workstation: encrypt its disk, and keep the folder out of OneDrive and of
+every other copy.
+
 ### Escrow
 
 Whoever loses the last copy of a key loses the data for good: no stored record and no backup can be read without
@@ -199,7 +267,7 @@ everything back, so choose them with that in mind.
 The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
 fails and no file can be shipped.
 
-**1. Each custodian, once,** in the shell of the tools image on a workstation of their own:
+**1. Each custodian, once,** in the shell of the tools image on a workstation of their own ([On Windows](#on-windows)):
 
 ```bash
 age-keygen -o /keys/escrow.agekey 2>/dev/null && chmod 0400 /keys/escrow.agekey && age-keygen -y /keys/escrow.agekey
@@ -218,13 +286,13 @@ could also open the new one.
 
 ```bash
 ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
-[ -n "$ESCROW" ] && sed -i "s/^    age: .*/    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW/" deploy/secrets/.sops.yaml \
+[ -n "$ESCROW" ] && sed -i "/path_regex: staging/,/^    age:/s/^    age: .*/    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW/" deploy/secrets/.sops.yaml \
   && sops --config deploy/secrets/.sops.yaml updatekeys --yes deploy/secrets/staging.sops.yaml \
   && sops rotate -i deploy/secrets/staging.sops.yaml
 ```
 
-The `sed` line is for a `.sops.yaml` with the rule of one environment. With two, change the `age:` line of each by hand: every
-environment keeps its own key. `--check` reads that file too: each environment has the custodians and exactly one other key.
+The `sed` line changes the rule of this environment only: every environment keeps its own key. For the other one, type the block again in a shell with
+its key and with its name. `--check` reads that file too: each environment has the custodians and exactly one other key.
 
 **3. A bundle for each custodian,** now and **after every rotation** of a value of `KEY_MATERIAL`, also of a signing key:
 
@@ -266,7 +334,8 @@ section, from its second point on.
 **When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
 `escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. When `.sops.yaml` is still
 there, it names the lost key: run only the first block of [Re-key after a compromise](#re-key-after-a-compromise) instead, which makes
-the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`:
+the new key and puts it in. Then open a shell of the tools image that also has a directory in memory, `/plain`. On Windows, use the shell of
+[On Windows](#on-windows) instead, and give `--identity` the copy of `escrow.pem` that is in memory in the second block:
 
 ```bash
 docker run --rm -it --network none --user "$(id -u):$(id -g)" \
@@ -307,12 +376,16 @@ logged, put the key into a root-only 0400 file on a tmpfs, render with `SOPS_AGE
 
 - **After a reboot or a recovery of the host, `/run/secrets` is empty and the containers do not start.** That is on
   purpose. Repeat the key, the render and the start.
-- The Postgres certificate is valid for 365 days: [Renew the Postgres certificate](#renew-the-postgres-certificate).
+- The Postgres certificate and its CA are valid for 365 days, and a later render keeps them:
+  [Renew the Postgres certificate](#renew-the-postgres-certificate). The alert
+  [PostgresCertificateExpires](alerting.md#postgrescertificateexpires) comes 30 days before the end.
 
 ### Renew the Postgres certificate
 
 On the host, as root, with the tools image of DEPLOY.md, section 6.1. This needs no age key, so do not put one on the host.
-A render after a reboot makes a new certificate anyway.
+A render after a reboot makes a new certificate anyway. Do it when [PostgresCertificateExpires](alerting.md#postgrescertificateexpires)
+fires. To see the dates at any other time: `docker compose exec -T pg-backup cat /textfile/solace_certificates.prom` (seconds since 1970;
+`date -u -d @<number>` shows the date).
 
 ```bash
 cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --user 0 \
@@ -324,7 +397,8 @@ cd /opt/solace && mountpoint /run/secrets && docker run --rm --network none --us
   '
 ```
 
-It makes a new CA too, so recreate the whole stack afterwards (DEPLOY.md, section 6.5).
+It makes a new CA too, so recreate the whole stack afterwards: [stop the services in order](deploy.md#stop-the-services-in-order), and then
+start it (DEPLOY.md, section 6.5, without the build). The running containers keep the old files until then. Look at the dates again when it runs.
 
 ### Rotate a secret
 
@@ -411,13 +485,13 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
   && new_value ENCRYPTION_MASTER_KEY
 ```
 
-Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
+Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env` (`production.env` on a production host), for the same start.
 
-Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate`
-with all of the stack's files (DEPLOY.md, sections 5 and 6). During a restore, do not run this line; go back to the
+Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render, [the stop in order](deploy.md#stop-the-services-in-order) and `docker compose up -d --force-recreate --no-build`
+with all of the stack's files (DEPLOY.md, sections 5 and 6: it builds what you shipped, before the stop, and starts it with the same `SOLACE_IMAGE_TAG`). During a restore, do not run this line; go back to the
 [checklist of the backup runbook](backup-restore.md#before-the-services-start-again). Check that every service is healthy, then revoke the old value.
 At that start `pg-backup` takes a new base backup, whose manifest names the new keys. Until it is complete, a restore needs the
-keys of before as well; `docker compose run --rm backup status` tells.
+keys of before as well; `docker compose run --rm --quiet-build backup status` tells.
 
 ### Rotate the audit key
 
@@ -443,7 +517,7 @@ retire_audit_key "$FILE" && new_value AUDIT_HMAC_KEY
 
 Then finish as for every rotation (above): `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3
 and 4), checkpoint, shipment, render, [the stop in order](deploy.md#stop-the-services-in-order), and recreate **all services in one rollout** with
-`docker compose up -d --force-recreate`; a service left out keeps signing with the old key. On the host, check the whole
+`docker compose up -d --force-recreate --no-build` and the `SOLACE_IMAGE_TAG` of the build; a service left out keeps signing with the old key. On the host, check the whole
 trail; the answer must be `"ok": true`:
 
 ```bash
@@ -454,7 +528,8 @@ Add `--expect-tip SEQ:HASH` with the values that you noted before: it fails when
 
 **If the retired list is forgotten**, nothing refuses to start and nothing is lost, but the trail no longer verifies: the
 command answers `"ok": false` with the reason `unknown_key` at the first older row, checks no row after it, and
-`user-service` logs `audit_chain_verify_failed`. There is no alert for it, so run the command after every rotation. Put the
+`user-service` logs `audit_chain_verify_failed`. The alert [AuditChainVerifyFailed](alerting.md#auditchainverifyfailed) mails about
+30 minutes after user-service has started, and asks you to treat it as tampering. So run the command after every rotation: it tells at once. Put the
 old key back from the history copy that you made before the change, then finish as above once more, with a new escrow
 bundle: the last one lacks the old key.
 
@@ -471,11 +546,13 @@ can add rows that pass, so treat a row signed with it after the rollout as forge
 ### Database passwords
 
 The roles keep the password of the first start, so change them in the database too. On the host, after the render and with
-the two `COMPOSE_` variables of DEPLOY.md, section 6. The first line replaces the database, and the services cannot reach it before
+the two `COMPOSE_` variables of DEPLOY.md, section 6. `<PRESENT_TAG>` is the `SOLACE_IMAGE_TAG` of the release that you want to run
+(`docker compose images` shows the one that ran): without it the last line starts an old release named `dev`. The first start replaces the database, and the services cannot reach it before
 the last one, so first [stop the services in order](deploy.md#stop-the-services-in-order). They start again with the last line. During a restore, do not run
 this line; go back to the [checklist of the backup runbook](backup-restore.md#before-the-services-start-again).
 
 ```bash
+export SOLACE_IMAGE_TAG=<PRESENT_TAG>
 docker compose up -d --force-recreate --wait postgres
 docker compose exec -T postgres sh -c '
   APP_PASSWORD=$(cat /run/secrets/POSTGRES_PASSWORD) MIGRATOR_PASSWORD=$(cat /run/secrets/POSTGRES_MIGRATOR_PASSWORD) \
@@ -491,7 +568,7 @@ ALTER ROLE solace_app PASSWORD :'app';
 ALTER ROLE solace_migrator PASSWORD :'migrator';
 ALTER ROLE postgres PASSWORD :'superuser';
 SQL
-docker compose up -d --force-recreate
+docker compose up -d --force-recreate --no-build
 ```
 
 ### Re-key after a compromise

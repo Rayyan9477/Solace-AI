@@ -41,7 +41,7 @@ def test_internal_paths_are_blocked_and_no_access_log():
 def test_caddy_runs_in_both_profiles_with_minimal_env(render):
     dev, strict = render("dev"), render("strict")
     assert "caddy" in dev.services and all(p["host_ip"] == "127.0.0.1" for p in dev.services["caddy"]["ports"])
-    assert set(strict.services["caddy"]["environment"]) <= {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
+    assert set(strict.services["caddy"]["environment"]) <= {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE", "GOMEMLIMIT"}
     assert strict.services["caddy"]["environment"]["CADDY_API_SITE"] == f"api.{strict.env['DOMAIN']}"
 
 @pytest.mark.integration
@@ -153,7 +153,8 @@ def test_strict_render_requires_edge_sources(render, source):
 @pytest.mark.integration
 @pytest.mark.realinfra
 @pytest.mark.parametrize("host,upstreams", [
-    ("api.example.test", ["notification-service:8003", "orchestrator-service:8000"]),   # WS-03.6: crisis alerts first
+    # WS-03.6: crisis alerts first. WS-13.F12: the sign-in of the page of the clinicians
+    ("api.example.test", ["notification-service:8003", "user-service:8001", "orchestrator-service:8000"]),
     ("auth.example.test", ["user-service:8001"])])
 def test_adapted_never_routed_precedes_the_proxy_in_both_sites(caddy_adapt, host, upstreams):
     handlers = _site_routes(caddy_adapt(API_SITE_ENV), host)

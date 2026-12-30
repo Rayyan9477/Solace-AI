@@ -391,11 +391,16 @@ class TestDiagnosisServiceEdgeCases:
         await self.service.initialize()
         owner = uuid4()
         session = await self.service.start_session(owner, "assessment", {}, None)
-        result = await self.service.assess(
-            owner, session.session_id,
-            "I feel extremely sad, hopeless, can't sleep, no energy, can't eat, can't concentrate, feel guilty",
-            [], [], DiagnosisPhase.RAPPORT, None, {}
-        )
+        phases = []
+        for _ in range(2):
+            result = await self.service.assess(
+                owner, session.session_id,
+                "I feel extremely sad, hopeless, can't sleep, no energy, can't eat, can't concentrate, feel guilty",
+                [], [], DiagnosisPhase.RAPPORT, None, {}
+            )
+            phases.append(result.phase)
+        # Confidence moves nothing (MVP-048): the threshold is the turns spent in the phase, of which one is too few.
+        assert phases == [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY]
         await self.service.shutdown()
 
     @pytest.mark.asyncio

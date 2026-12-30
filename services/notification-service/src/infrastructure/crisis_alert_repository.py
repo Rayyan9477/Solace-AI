@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -20,12 +20,24 @@ from solace_clinical.fusion import level_rank
 from solace_common.enums import CrisisLevel
 from solace_events.postgres_stores import bounded_connection, bounded_transaction
 
-from ..domain.episodes import MAX_REMEMBERED_TURNS, AckOutcome, AckResult, CrisisEpisode, RiskWindow, hash_ack_token
+from ..domain.episodes import (
+    MAX_REMEMBERED_TURNS,
+    AckOutcome,
+    AckResult,
+    CrisisEpisode,
+    RiskWindow,
+    has_unacknowledged_crisis,
+    hash_ack_token,
+)
 from .delivery_repository import require_recipient_hash
 
 _EPISODE_LEVELS = frozenset({"HIGH", "CRITICAL"})
 _EPISODE_STATUSES = frozenset({"open", "acknowledged", "resolved"})
 _LEVELS = [level.value for level in sorted(CrisisLevel, key=level_rank)]
+# Anybody can call the link routes, and the pager uses the same pool. So all links together hold this many connections at
+# most, and a lookup that gets no turn in this time answers "try again" (WS-13.F11).
+LINK_CONNECTIONS = 2
+LINK_WAIT_SECONDS = 5.0
 
 
 def _require_storable(episode: CrisisEpisode) -> None:
@@ -44,16 +56,22 @@ def _closed(episode: CrisisEpisode) -> AckResult | None:
 
 
 @dataclass(frozen=True, kw_only=True)
-class LevelRefused(AckResult):
-    """An acknowledgement by id at another level: whose alert it is and the current level, as read under the lock."""
+class Refused(AckResult):
+    """A refused request by id: whose alert it is and what the caller has to look at, as read under the lock.
+
+    ``EXPIRED``: another level was shown. ``NEWER_CRISIS``: a crisis that nobody acknowledged. ``OWN_ALERT``: the caller
+    is the patient.
+    """
 
     user_id: UUID
     max_level: str
+    status: str
+    last_event_at: datetime
 
 
-def _refused(episode: CrisisEpisode) -> LevelRefused:
-    return LevelRefused(outcome=AckOutcome.EXPIRED, alert_id=episode.alert_id, user_id=episode.user_id,
-                        max_level=episode.max_level)
+def _refused(episode: CrisisEpisode, outcome: AckOutcome = AckOutcome.EXPIRED) -> Refused:
+    return Refused(outcome=outcome, alert_id=episode.alert_id, user_id=episode.user_id, max_level=episode.max_level,
+                   status=episode.status, last_event_at=episode.last_event_at)
 
 
 def _by_nobody(episode: CrisisEpisode) -> bool:
@@ -65,6 +83,21 @@ def _by_nobody(episode: CrisisEpisode) -> bool:
 def _risen(episode: CrisisEpisode, shown_level: str | None) -> bool:
     """Whether the confirmed level is not the current one. Levels only rise, so any other one counts as risen past."""
     return shown_level is not None and level_rank(episode.max_level) != level_rank(shown_level)
+
+
+def _not_resolvable(episode: CrisisEpisode, *, caller_id: UUID, shown_level: str | None,
+                    crisis_at: datetime | None) -> AckResult | None:
+    """Why ``caller_id`` cannot resolve ``episode`` now, or None. Both stores ask this under the lock."""
+    if caller_id == episode.user_id:
+        return _refused(episode, AckOutcome.OWN_ALERT)
+    if episode.status == "resolved":
+        return AckResult(AckOutcome.ALREADY_RESOLVED, episode.alert_id, episode.resolved_at)
+    if _risen(episode, shown_level):
+        return _refused(episode)
+    # A client can keep milliseconds only. Any other time means that a further crisis came, or was never seen.
+    seen = (episode.status == "acknowledged" and crisis_at is not None
+            and abs(episode.last_event_at - crisis_at) < timedelta(milliseconds=1))
+    return _refused(episode, AckOutcome.NEWER_CRISIS) if has_unacknowledged_crisis(episode) and not seen else None
 
 
 class CrisisAlertRepository(Protocol):
@@ -113,6 +146,10 @@ class CrisisAlertRepository(Protocol):
         """Return a new one-time token for one recipient. Only its hash is stored, so it cannot be shown again."""
         ...
 
+    async def purge_ack_tokens(self, *, ended_before: datetime, limit: int) -> int:
+        """Delete at most ``limit`` links that were used or expired by then; return how many. A valid link stays."""
+        ...
+
     async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
         """The episode of a link that still means something, else ``None``. Never writes (mail scanners follow links)."""
         ...
@@ -127,20 +164,32 @@ class CrisisAlertRepository(Protocol):
         ...
 
     async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
-                          shown_level: str | None = None) -> AckResult:
-        """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``LevelRefused``.
+                          shown_level: str | None = None, caller_id: UUID | None = None) -> AckResult:
+        """Acknowledge by id. An open episode at another level than ``shown_level`` answers ``Refused``.
+
+        ``caller_id`` is who asks, also an admin, who has no ``clinician_id``. The patient of the episode is refused
+        with ``OWN_ALERT``, whatever its status.
 
         ``clinician_id`` opens the record of the patient (D-21), so only a clinician has one. It is None for an admin: the
         episode is acknowledged by nobody, as by link, and one that is acknowledged already stays as it is. After a rise
         that clears the earlier name: any clinician can then be recorded, the earlier one too.
 
         An episode that nobody has claimed yet is refused at another level too. At the right one ``clinician_id`` is added
-        to it and the answer is ``ACKNOWLEDGED`` with the time of the first acknowledgement, which stays; nothing else
-        changes.
+        to it and the answer is ``ACKNOWLEDGED`` with the time of the first acknowledgement, which stays. An update that
+        was sent before is owed again, to this clinician; nothing else changes.
         """
         ...
 
-    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult: ...
+    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime, shown_level: str | None = None,
+                      crisis_at: datetime | None = None) -> AckResult:
+        """Resolve by id: every page and update about the episode ends. ``Refused`` changes nothing.
+
+        It is refused to the patient (``OWN_ALERT``), at another level than ``shown_level`` (``EXPIRED``), and while a
+        rise or another crisis is not acknowledged (``NEWER_CRISIS``). An open episode is then acknowledged first. An
+        acknowledged one, whose first acknowledgement stays, is resolved with the time of its latest crisis as
+        ``crisis_at``.
+        """
+        ...
 
     async def list_episodes(self, *, statuses: Sequence[str], limit: int = 100) -> list[CrisisEpisode]:
         """Newest first, for display. Use ``pending_pages`` for the retry sweep: this list hides the oldest episodes."""
@@ -153,7 +202,8 @@ class CrisisAlertRepository(Protocol):
     async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
         """Acknowledged episodes with a detection after the acknowledgement that no update covers, longest waiting first.
 
-        An update covers the detections up to ``window_seconds`` after it was sent.
+        An update covers the detections up to ``window_seconds`` after it was sent. One from before the acknowledgement
+        covers nothing: it went to who had the alert then.
         """
         ...
 
@@ -168,7 +218,14 @@ class CrisisAlertRepository(Protocol):
         """Request one re-page. ``None`` when the episode is no longer open or another sweep was first."""
         ...
 
-    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None: ...
+    async def mark_update_sent(self, alert_id: UUID, *, now: datetime, acknowledged_at: datetime | None,
+                               acknowledged_by: UUID | None) -> bool:
+        """Record an update that was addressed by the acknowledgement ``acknowledged_at`` and ``acknowledged_by``.
+
+        False, and nothing changes, when another one came while the mail was on its way: the update stays owed to the
+        new name. Its time would cover the new acknowledgement, although the mail went to who had the alert before.
+        """
+        ...
 
     async def count_open(self) -> int: ...
 
@@ -241,6 +298,21 @@ class PostgresCrisisAlertRepository:
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
+        self._link_turns = asyncio.Semaphore(LINK_CONNECTIONS)
+        self._next_link = asyncio.Semaphore(1)
+
+    @asynccontextmanager
+    async def _link_turn(self) -> AsyncIterator[None]:
+        """A turn to look up a link. ``TimeoutError`` when none is free within ``LINK_WAIT_SECONDS``.
+
+        Anybody can ask, with any token. So the lookups queue apart, and only the first of them stands in the queue for a
+        turn: an acknowledgement, which comes with a link that was just found, waits for the turns before it and not
+        behind a flood. It does not give up either: its caller would take that for a change that may be stored.
+        """
+        async with AsyncExitStack() as held:
+            async with asyncio.timeout(LINK_WAIT_SECONDS), self._next_link:  # for the turn only, not for what is done in it
+                await held.enter_async_context(self._link_turns)
+            yield
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Any]:
@@ -294,8 +366,15 @@ class PostgresCrisisAlertRepository:
                                hash_ack_token(raw), alert_id, recipient_hash, now, now + timedelta(seconds=ttl_seconds))
         return raw
 
-    async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
+    async def purge_ack_tokens(self, *, ended_before: datetime, limit: int) -> int:
         async with bounded_connection(self._pool) as conn:
+            deleted = await conn.execute(
+                "DELETE FROM crisis_alert_ack_tokens WHERE token_hash IN (SELECT token_hash FROM crisis_alert_ack_tokens "
+                "WHERE LEAST(used_at, expires_at) <= $1 LIMIT $2)", ended_before, limit)  # LEAST leaves out a NULL
+        return int(deleted.split()[-1])
+
+    async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
+        async with self._link_turn(), bounded_connection(self._pool) as conn:
             return _episode(await conn.fetchrow(
                 _SELECT_EPISODE + " JOIN crisis_alert_ack_tokens t USING (alert_id) "
                 "WHERE t.token_hash = $1 AND t.expires_at > $2 AND (t.used_at IS NULL OR status <> 'open')",
@@ -303,7 +382,7 @@ class PostgresCrisisAlertRepository:
 
     async def acknowledge_with_token(self, raw: str, *, now: datetime, shown_level: str | None = None) -> AckResult:
         token_hash = hash_ack_token(raw)
-        async with bounded_transaction(self._pool) as conn:
+        async with self._link_turns, bounded_transaction(self._pool) as conn:  # see _link_turn
             token = await conn.fetchrow("SELECT alert_id, expires_at FROM crisis_alert_ack_tokens WHERE token_hash = $1",
                                         token_hash)
             if token is None:
@@ -325,28 +404,33 @@ class PostgresCrisisAlertRepository:
             return await self._acknowledge(conn, episode.alert_id, clinician_id=None, token_hash=token_hash, now=now)
 
     async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
-                          shown_level: str | None = None) -> AckResult:
+                          shown_level: str | None = None, caller_id: UUID | None = None) -> AckResult:
         async with bounded_transaction(self._pool) as conn:
             episode = await self._lock_episode(conn, alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
+            if episode.user_id in (clinician_id, caller_id):
+                return _refused(episode, AckOutcome.OWN_ALERT)
             nameless = clinician_id is not None and _by_nobody(episode)
             if not nameless and (closed := _closed(episode)) is not None:
                 return closed
             if _risen(episode, shown_level):
                 return _refused(episode)
             if nameless:
-                await conn.execute("UPDATE crisis_alerts SET acknowledged_by = $2 WHERE alert_id = $1", alert_id, clinician_id)
+                await conn.execute("UPDATE crisis_alerts SET acknowledged_by = $2, last_update_sent_at = NULL "
+                                   "WHERE alert_id = $1", alert_id, clinician_id)
                 return AckResult(AckOutcome.ACKNOWLEDGED, alert_id, episode.acknowledged_at)
             return await self._acknowledge(conn, alert_id, clinician_id=clinician_id, token_hash=None, now=now)
 
-    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime, shown_level: str | None = None,
+                      crisis_at: datetime | None = None) -> AckResult:
         async with bounded_transaction(self._pool) as conn:
             episode = await self._lock_episode(conn, alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
-            if episode.status == "resolved":
-                return AckResult(AckOutcome.ALREADY_RESOLVED, alert_id, episode.resolved_at)
+            if (answer := _not_resolvable(episode, caller_id=clinician_id, shown_level=shown_level,
+                                          crisis_at=crisis_at)) is not None:
+                return answer
             await conn.execute("UPDATE crisis_alerts SET status = 'resolved', resolved_by = $2, resolved_at = $3 "
                                "WHERE alert_id = $1", alert_id, clinician_id, now)
             return AckResult(AckOutcome.RESOLVED, alert_id, now)
@@ -372,7 +456,8 @@ class PostgresCrisisAlertRepository:
 
     async def owed_updates(self, *, window_seconds: int, limit: int = 100) -> list[CrisisEpisode]:
         return await self._episodes(" WHERE status = 'acknowledged' AND last_event_at > COALESCE(acknowledged_at, '-infinity') "
-                                    "AND (last_update_sent_at IS NULL OR last_event_at > last_update_sent_at + $1::interval) "
+                                    "AND (last_update_sent_at IS NULL OR last_update_sent_at <= acknowledged_at "
+                                    "OR last_event_at > last_update_sent_at + $1::interval) "
                                     "ORDER BY last_event_at, alert_id LIMIT $2", timedelta(seconds=window_seconds), limit)
 
     async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
@@ -391,9 +476,13 @@ class PostgresCrisisAlertRepository:
                 "last_paged_at = $3 WHERE alert_id = $1 AND status = 'open' AND repage_count = $2" + _RETURNING_EPISODE,
                 alert_id, expected_repage_count, now))
 
-    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
+    async def mark_update_sent(self, alert_id: UUID, *, now: datetime, acknowledged_at: datetime | None,
+                               acknowledged_by: UUID | None) -> bool:
         async with bounded_connection(self._pool) as conn:
-            await conn.execute("UPDATE crisis_alerts SET last_update_sent_at = $2 WHERE alert_id = $1", alert_id, now)
+            return bool(await conn.fetchval(
+                "UPDATE crisis_alerts SET last_update_sent_at = $2 WHERE alert_id = $1 "
+                "AND acknowledged_at IS NOT DISTINCT FROM $3 AND acknowledged_by IS NOT DISTINCT FROM $4 RETURNING true",
+                alert_id, now, acknowledged_at, acknowledged_by))
 
     async def count_open(self) -> int:
         async with bounded_connection(self._pool) as conn:
@@ -573,6 +662,14 @@ class InMemoryCrisisAlertRepository:
             self._tokens[hash_ack_token(raw)] = _Token(alert_id, now + timedelta(seconds=ttl_seconds))
         return raw
 
+    async def purge_ack_tokens(self, *, ended_before: datetime, limit: int) -> int:
+        async with self._lock:
+            ended = [token_hash for token_hash, token in self._tokens.items()
+                     if min(token.used_at or token.expires_at, token.expires_at) <= ended_before][:limit]
+            for token_hash in ended:
+                del self._tokens[token_hash]
+        return len(ended)
+
     async def peek_ack_token(self, raw: str, *, now: datetime) -> CrisisEpisode | None:
         token = self._tokens.get(hash_ack_token(raw))
         if token is None or token.expires_at <= now:
@@ -596,16 +693,20 @@ class InMemoryCrisisAlertRepository:
             return self._acknowledge(episode, clinician_id=None, now=now)
 
     async def acknowledge(self, alert_id: UUID, *, clinician_id: UUID | None, now: datetime,
-                          shown_level: str | None = None) -> AckResult:
+                          shown_level: str | None = None, caller_id: UUID | None = None) -> AckResult:
         async with self._lock:
             episode = self._episodes.get(alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
+            if episode.user_id in (clinician_id, caller_id):
+                return _refused(episode, AckOutcome.OWN_ALERT)
             nameless = clinician_id is not None and _by_nobody(episode)
             if not nameless and (closed := _closed(episode)) is not None:
                 return closed
             if _risen(episode, shown_level):
                 return _refused(episode)
+            if nameless:
+                episode = replace(episode, last_update_sent_at=None)
             return self._acknowledge(episode, clinician_id=clinician_id, now=episode.acknowledged_at if nameless else now)
 
     def _acknowledge(self, episode: CrisisEpisode, *, clinician_id: UUID | None, now: datetime) -> AckResult:
@@ -613,13 +714,15 @@ class InMemoryCrisisAlertRepository:
                                                    acknowledged_at=now)
         return AckResult(AckOutcome.ACKNOWLEDGED, episode.alert_id, now)
 
-    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime) -> AckResult:
+    async def resolve(self, alert_id: UUID, *, clinician_id: UUID, now: datetime, shown_level: str | None = None,
+                      crisis_at: datetime | None = None) -> AckResult:
         async with self._lock:
             episode = self._episodes.get(alert_id)
             if episode is None:
                 return AckResult(AckOutcome.NOT_FOUND)
-            if episode.status == "resolved":
-                return AckResult(AckOutcome.ALREADY_RESOLVED, alert_id, episode.resolved_at)
+            if (answer := _not_resolvable(episode, caller_id=clinician_id, shown_level=shown_level,
+                                          crisis_at=crisis_at)) is not None:
+                return answer
             self._episodes[alert_id] = replace(episode, status="resolved", resolved_by=clinician_id, resolved_at=now)
             return AckResult(AckOutcome.RESOLVED, alert_id, now)
 
@@ -635,7 +738,8 @@ class InMemoryCrisisAlertRepository:
         window = timedelta(seconds=window_seconds)
         found = [e for e in self._episodes.values()
                  if e.status == "acknowledged" and (e.acknowledged_at is None or e.last_event_at > e.acknowledged_at)
-                 and (e.last_update_sent_at is None or e.last_event_at > e.last_update_sent_at + window)]
+                 and (e.last_update_sent_at is None or (e.acknowledged_at and e.last_update_sent_at <= e.acknowledged_at)
+                      or e.last_event_at > e.last_update_sent_at + window)]
         return [_copy(e) for e in sorted(found, key=lambda e: e.last_event_at)[:limit]]
 
     async def due_for_repage(self, *, now: datetime, after_seconds: int, max_repages: int) -> list[CrisisEpisode]:
@@ -653,8 +757,14 @@ class InMemoryCrisisAlertRepository:
                                                pages_requested=stored.pages_requested + 1, last_paged_at=now)
             return _copy(self._episodes[alert_id])
 
-    async def mark_update_sent(self, alert_id: UUID, *, now: datetime) -> None:
-        await self._change(alert_id, lambda e: {"last_update_sent_at": now})
+    async def mark_update_sent(self, alert_id: UUID, *, now: datetime, acknowledged_at: datetime | None,
+                               acknowledged_by: UUID | None) -> bool:
+        async with self._lock:
+            stored = self._episodes.get(alert_id)
+            if stored is None or (stored.acknowledged_at, stored.acknowledged_by) != (acknowledged_at, acknowledged_by):
+                return False
+            self._episodes[alert_id] = replace(stored, last_update_sent_at=now)
+            return True
 
     async def count_open(self) -> int:
         return sum(e.status == "open" for e in self._episodes.values())

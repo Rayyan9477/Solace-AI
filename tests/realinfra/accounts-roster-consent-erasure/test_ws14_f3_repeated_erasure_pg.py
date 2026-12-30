@@ -135,6 +135,16 @@ async def test_ws14_f3_no_repeat_is_used_up_while_the_broker_is_down(svc, cpm_de
     assert counts == [0, 0, 1, 0, 1] and len(await _published(superuser_conn, uid)) == 3
 
 
+async def test_ws04_f6_only_open_requests_of_more_than_24_hours_are_not_confirmed(svc, superuser_conn) -> None:
+    """By the clock of the database, the oldest first; a request that is complete is not among them."""
+    await superuser_conn.execute("UPDATE erasure_requests SET status = 'complete', completed_at = now() WHERE status = 'fanout'")
+    (_, older), (_, late), (_, young), (_, done) = [await _erased(svc) for _ in range(4)]
+    for request_id, hours in ((older, 72), (late, 24.01), (young, 23.99), (done, 72)):
+        await _requested(superuser_conn, request_id, hours=hours)
+    await superuser_conn.execute("UPDATE erasure_requests SET status = 'complete', completed_at = now() WHERE id = $1", done)
+    assert await svc._erasure_requests.unconfirmed(timedelta(hours=24)) == [older, late]
+
+
 async def _set_event(conn, uid, state: str) -> None:
     """Put the user's sent user.deleted into another state. Its next try is later, so no poller or reaper changes it,
     except one "without a time", which is due at once."""

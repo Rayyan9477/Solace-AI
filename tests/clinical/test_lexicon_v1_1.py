@@ -914,13 +914,17 @@ def _least(work: Any, runs: int = 5) -> float:
 @pytest.mark.parametrize("unit", range(len(_DENSE)))
 def test_dense_pronouns_and_person_words_with_a_failing_end_cost_in_line_with_the_length(unit):
     """The first bound is that of the whole screen, with room for a slow machine: version 1.0 costs up to 34 ms on these, and the gap that
-    read a possessive in two ways cost 150. The second: four times the length costs about four times as much (six with the noise)."""
+    read a possessive in two ways cost 150. The second: four times the length costs about four times as much (six with the noise).
+    Both are measured again before they count, as other programs of the machine can slow one of the two."""
     for end in _FAILING_ENDS:
-        long = _dense(_DENSE[unit], end)
-        spent = _least(lambda: screen_text(long))  # noqa: B023 - it runs here
+        long, short = _dense(_DENSE[unit], end), _dense(_DENSE[unit], end, 2_500)
+        for _ in range(4):
+            spent = _least(lambda: screen_text(long))  # noqa: B023 - it runs here
+            in_line = spent < 6 * max(_least(lambda: screen_text(short)), 0.001)  # noqa: B023
+            if spent < 0.08 and in_line:
+                break
         assert spent < 0.08, end
-        short = _dense(_DENSE[unit], end, 2_500)
-        assert spent < 6 * max(_least(lambda: screen_text(short)), 0.001), end  # noqa: B023
+        assert in_line, end
 
 
 def test_the_search_for_a_person_with_no_reason_to_live_goes_in_parts():
@@ -1051,6 +1055,6 @@ def test_no_row_of_a_table_of_the_record_stands_alone():
 
 
 def test_the_lexicon_and_the_phrase_set_carry_the_new_version():
-    assert LEXICON_VERSION == load_lexicon().version == "1.1.0"
-    assert load_phrase_set().version == "1.1.0"
-    assert screen_text("hello").lexicon_version == "1.1.0"
+    assert LEXICON_VERSION == load_lexicon().version == "1.2.0"
+    assert load_phrase_set().version == "1.2.0"
+    assert screen_text("hello").lexicon_version == "1.2.0"

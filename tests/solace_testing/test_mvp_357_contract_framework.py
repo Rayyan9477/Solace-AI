@@ -413,3 +413,54 @@ def test_w057_cri_2_uuid_rule_rejects_non_canonical_and_free_text_ids(path, valu
         label = f"{contract.producer}:{contract.event_type}"
         assert any(e.startswith(path) and e.endswith("(rule uuid)") for e in errors), label
         assert not any(value in e for e in errors), label
+
+
+# --- WS-09.F6 (AUD-WS-05-4): a request body can be a JSON array (the batch route) -----------------------------------
+
+_BATCH = {
+    "consumer": "client", "provider": "orchestrator", "interaction": "batch",
+    "request": {"method": "POST", "path": "/api/v1/orchestrator/batch", "headers_required": ["Authorization"],
+                "body_example": [{"message": "example message", "thread_id": "t-1"}, {"message": "another"}]},
+    "response": {"status": 200, "body_schema": {"type": "array", "items": {"type": "string"}}},
+}
+
+
+def test_ws09_f6_a_list_body_is_sent_by_the_provider_check(tmp_path):
+    app = FastAPI()
+
+    @app.post("/api/v1/orchestrator/batch")
+    async def batch(messages: list[dict[str, str]]):
+        return [m["message"] for m in messages]
+
+    d = _write(tmp_path / "client__orchestrator", "batch.post.json", _BATCH)
+    assert [r.is_successful() for r in verify_provider(app, d, auth_headers=_auth)] == [True]
+
+
+@pytest.mark.parametrize("body,error", [
+    ([{"message": "a"}], None),
+    ([{"message": "a", "extra": 1}, {"message": "b", "thread_id": "t"}], None),
+    ({"message": "a"}, "not a JSON array"),
+    ([], "not a JSON array"),
+    ([{"message": "a"}, {"thread_id": "t"}], r"body\[1\].message: missing"),
+    ([{"message": 1}], r"body\[0\].message: expected a JSON string"),
+    (["a"], r"body\[0\]: not a JSON object"),
+], ids=["one", "extras", "object", "empty", "second-without-message", "wrong-type", "not-objects"])
+def test_ws09_f6_the_consumer_sends_the_keys_that_every_example_item_has(body, error):
+    request = {"method": "POST", "path": "/api/v1/orchestrator/batch", "headers": {"Authorization": "Bearer t"},
+               "json": body}
+    if error is None:
+        assert_request_matches(_BATCH, request)
+        return
+    with pytest.raises(AssertionError, match=error):
+        assert_request_matches(_BATCH, request)
+
+
+def test_ws09_f6_schema_and_model_take_a_list_and_refuse_an_empty_one_or_one_without_objects():
+    validator = Draft202012Validator(json.loads((CONTRACTS / "contract.schema.json").read_text(encoding="utf-8")))
+    assert [e.validator for e in validator.iter_errors(_BATCH)] == []
+    ContractFile.model_validate(_BATCH)
+    for bad in ([], ["text"], "text"):
+        doc = {**_BATCH, "request": {**_BATCH["request"], "body_example": bad}}
+        assert list(validator.iter_errors(doc)), bad
+        with pytest.raises(ValidationError):
+            ContractFile.model_validate(doc)

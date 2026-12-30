@@ -339,7 +339,7 @@ ARGS = ["--email", "clin-1@example.test", "--display-name", "Dr One", "--phone",
 
 
 @pytest.mark.parametrize(("variable", "value"), [
-    ("ENCRYPTION_MASTER_KEY", ""), ("ENCRYPTION_MASTER_KEY", "not-a-key-0451"), ("ENCRYPTION_RETIRED_KEYS_JSON", "{bad-0451"),
+    ("ENCRYPTION_MASTER_KEY", ""), ("ENCRYPTION_MASTER_KEY", "not-a-key-zq0451marker"), ("ENCRYPTION_RETIRED_KEYS_JSON", "{bad-zq0451marker"),
 ])
 def test_mvp_218_the_cli_stops_on_a_bad_key_before_it_opens_the_database(
         monkeypatch, capsys, reached, variable, value) -> None:
@@ -349,7 +349,7 @@ def test_mvp_218_the_cli_stops_on_a_bad_key_before_it_opens_the_database(
     assert (out, reached) == ("", [])
     last = err.splitlines()[-1]
     assert last.startswith("provision_clinician: ") and "PHIConfigError" not in last
-    assert "ENCRYPTION_" in last and "0451" not in err
+    assert "ENCRYPTION_" in last and "zq0451marker" not in err
 
 
 @pytest.mark.parametrize("strict_in", ["ENVIRONMENT", "USER_SERVICE_ENV"])

@@ -6,6 +6,7 @@ import json
 import math
 import pathlib
 import re
+import shutil
 from typing import get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +18,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from infrastructure.api_gateway.rate_limiting import RateLimitWindow, create_solace_rate_limiter
 from services.orchestrator_service.src import api, websocket
+from services.orchestrator_service.src.agents import personality_agent
 from services.orchestrator_service.src.api import router
 from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, supervisor
@@ -36,6 +38,7 @@ CLIENT_CONTRACTS = REPO / "tests/contracts/client__orchestrator"
 BASE = "/api/v1/orchestrator"
 # seed ids used by WS-05.10's client__orchestrator examples (cross-workstream request to WS-05)
 USER, OTHER = "00000000-0000-4000-a000-000000000001", "00000000-0000-4000-a000-000000000002"
+CONSENT_CONTRACT = "chat.consent-required.post.json"
 OWNED_THREAD, FOREIGN_THREAD = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-b000-000000000002"
 SESSION = "00000000-0000-4000-c000-000000000001"
 # No crisis phrase: the level is set by the fake, not by the text.
@@ -82,13 +85,22 @@ def _app(builder=None):
 
 
 @pytest.mark.contract
-def test_mvp_072_client_contracts_verify_against_the_router():
-    app = _app()
-    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
+def test_mvp_072_client_contracts_verify_against_the_router(tmp_path):
     # WS-05.10 writes these files; this suite only reads them
-    assert {"chat.post.json", "chat.foreign-thread.post.json", "history.get.json"} <= {p.name for p in CLIENT_CONTRACTS.glob("*.json")}
-    # IF-20: verify_provider is synchronous (never awaited); it raises AssertionError listing every mismatch
-    verify_provider(app, CLIENT_CONTRACTS, auth_headers=lambda consumer: {"Authorization": "Bearer t"})
+    files = {p.name: p for p in CLIENT_CONTRACTS.glob("*.json")}
+    assert {"chat.post.json", "chat.foreign-thread.post.json", "history.get.json", "batch.post.json",
+            "chat.consent-required.post.json"} <= set(files)
+    # The sender of one contract has not consented, and verify_provider has one sender for each call: two passes.
+    for cns, names in ((None, set(files) - {CONSENT_CONTRACT}), ({"ok": False}, {CONSENT_CONTRACT})):
+        app = _app()
+        app.dependency_overrides[get_current_user] = lambda cns=cns: AuthenticatedUser(
+            user_id=USER, token_type=TokenType.ACCESS, cns=cns)
+        directory = tmp_path / str(cns is None) / CLIENT_CONTRACTS.name
+        directory.mkdir(parents=True)
+        for name in names:
+            shutil.copy(files[name], directory)
+        # IF-20: verify_provider is synchronous (never awaited); it raises AssertionError listing every mismatch
+        verify_provider(app, directory, auth_headers=lambda consumer: {"Authorization": "Bearer t"})
 
 
 def _doc() -> str:
@@ -208,8 +220,8 @@ def test_mvp_072_each_route_has_its_request_line_and_its_examples_fit_the_models
 def _degraded_codes() -> set[str]:
     codes = {api.THREAD_REGISTRY_UNAVAILABLE, api.INTERNAL_ERROR, api.AUTH_EXPIRED, graph_builder.PUBLISH_FAILED,
              graph_builder.PUBLISH_PENDING, graph_builder.GRAPH_ERROR, graph_builder.TURN_TIMEOUT,
-             graph_builder.CHECKPOINT_UNAVAILABLE, supervisor.LLM_UNAVAILABLE}
-    codes |= {code for found in crisis_screen._DEGRADED_CODES.values() for code in found}
+             graph_builder.CHECKPOINT_UNAVAILABLE, supervisor.LLM_UNAVAILABLE, personality_agent.WORDS_ONLY}
+    codes |= {code for found in crisis_screen._DEGRADED_CODES.values() for code in found} | {*crisis_screen._LOST_LAYER_CODES}
     codes |= {f"{agent}_unavailable" for agent in ("therapy", "diagnosis", "personality", "assessment", "memory")}
     # Codes of therapy and diagnosis, which a turn passes on. Read from their source, not imported.
     constant = re.compile(r'^[A-Z_]+ = "([a-z_]+_(?:unavailable|unpublished|failed|timeout))"$', re.MULTILINE)
@@ -536,13 +548,20 @@ def test_mvp_072_the_index_has_every_route_that_the_edge_makes_public():
               | _routes(f"{users}/oauth.py", "oauth_router", "/api/v1") | _routes(f"{users}/api_auth.py", "jwks_router"))
     # The sign-in routes are one row: api/auth.md has them.
     assert index["User"] == {r for r in public if not r[1].startswith("/api/v1/auth/")} | {("", "/api/v1/auth/*")}
-    # The edge forwards what has something after this prefix, so the list of alerts is not among them.
     alerts = "/api/v1/notifications/crisis-alerts"
     caddyfile = (REPO / "Caddyfile").read_text(encoding="utf-8")
-    assert re.findall(r"^    route (/\S+) ", caddyfile, re.MULTILINE) == [f"{alerts}/*"]
-    assert index["Notification"] == {route for route in _routes("services/notification-service/src/api.py", "crisis_router", alerts)
-                                     if route[1] != alerts}
+    assert re.findall(r"^    route (\S+) \{", caddyfile, re.MULTILINE) == ["@crisis_alerts", "@clinician_sign_in"]
+    assert re.findall(r"^    @crisis_alerts path (.+)$", caddyfile, re.MULTILINE) == [f"{alerts} {alerts}/*"]
+    assert index["Notification"] == _routes("services/notification-service/src/api.py", "crisis_router", alerts)
+    # The sign-in of the clinicians' page on the api host (WS-13.F12): exactly the routes that the document names, and only as POST.
+    matcher, = re.findall(r"^    @clinician_sign_in \{\n(.*?)^    \}", caddyfile, re.DOTALL | re.MULTILINE)
+    paths = re.search(r"^ *path (.+)$", matcher, re.MULTILINE)[1].split()
+    assert re.findall(r"^ *method (.+)$", matcher, re.MULTILINE) == ["POST"]
+    document = " ".join((REPO / "docs/API-HANDOFF.md").read_text(encoding="utf-8").split())
+    named = re.search(r"the three sign-in routes named (.+?), spelled exactly like this", document)[1]
+    assert re.findall(r"`POST (/api/v1/auth/[^`]+)`", named) == paths and {("POST", path) for path in paths} <= public | _routes(f"{users}/mfa.py", "mfa_router", "/api/v1")
     assert set(index) == {"Orchestrator", "User", "Notification"}
-    hosts = "".join(re.search(rf"^\{{\${site}\}} \{{.*?^\}}", caddyfile, re.DOTALL | re.MULTILINE)[0]
+    way_to_users, = re.findall(r"^\(user_service\) \{.*?^\}", caddyfile, re.DOTALL | re.MULTILINE)
+    hosts = way_to_users + "".join(re.search(rf"^\{{\${site}\}} \{{.*?^\}}", caddyfile, re.DOTALL | re.MULTILINE)[0]
                     for site in ("CADDY_API_SITE", "CADDY_AUTH_SITE"))
     assert set(re.findall(r"reverse_proxy (\S+?)-service:", hosts)) == {service.lower() for service in index}

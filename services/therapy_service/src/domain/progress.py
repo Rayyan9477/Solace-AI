@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
+from solace_clinical import SCORE_BANDS, band_of, score_band
 
 from ..schemas import SeverityLevel, ResponseStatus, OutcomeInstrument
 
@@ -101,41 +102,41 @@ class OutcomeReport:
 
 
 class InstrumentConfig:
-    """Configuration for validated instruments."""
+    """Configuration for validated instruments. A band has its first score and its name (``band_of``)."""
     INSTRUMENTS = {
         InstrumentType.PHQ9: {
             "name": "Patient Health Questionnaire-9",
             "measure_type": MeasureType.DEPRESSION,
             "min_score": 0, "max_score": 27, "items": 9,
-            "severity_thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (20, "moderately_severe"), (27, "severe")],
+            "severity_bands": SCORE_BANDS["phq9"],
             "rci": 6.0, "clinical_cutoff": 10,
         },
         InstrumentType.GAD7: {
             "name": "Generalized Anxiety Disorder-7",
             "measure_type": MeasureType.ANXIETY,
             "min_score": 0, "max_score": 21, "items": 7,
-            "severity_thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (21, "severe")],
+            "severity_bands": SCORE_BANDS["gad7"],
             "rci": 4.0, "clinical_cutoff": 10,
         },
         InstrumentType.WHO5: {
             "name": "WHO-5 Well-Being Index",
             "measure_type": MeasureType.WELLBEING,
             "min_score": 0, "max_score": 100, "items": 5,
-            "severity_thresholds": [(28, "low"), (50, "moderate"), (100, "high")],
+            "severity_bands": [(0, "low"), (29, "moderate"), (51, "high")],
             "rci": 10.0, "clinical_cutoff": 50, "higher_better": True,
         },
         InstrumentType.ORS: {
             "name": "Outcome Rating Scale",
             "measure_type": MeasureType.FUNCTIONING,
             "min_score": 0, "max_score": 40, "items": 4,
-            "severity_thresholds": [(25, "clinical"), (40, "non_clinical")],
+            "severity_bands": [(0, "clinical"), (25, "non_clinical")],
             "rci": 5.0, "clinical_cutoff": 25, "higher_better": True,
         },
         InstrumentType.SRS: {
             "name": "Session Rating Scale",
             "measure_type": MeasureType.THERAPEUTIC_ALLIANCE,
             "min_score": 0, "max_score": 40, "items": 4,
-            "severity_thresholds": [(36, "at_risk"), (40, "good")],
+            "severity_bands": [(0, "at_risk"), (36, "good")],
             "rci": 5.0, "clinical_cutoff": 36, "higher_better": True,
         },
     }
@@ -147,15 +148,11 @@ class InstrumentConfig:
 
     @classmethod
     def get_severity_label(cls, instrument: InstrumentType, score: float) -> str:
-        """Get severity label for score."""
-        config = cls.get_config(instrument)
-        thresholds = config.get("severity_thresholds", [])
-        label = "unknown"
-        for threshold, name in thresholds:
-            if score <= threshold:
-                label = name
-                break
-        return label
+        """Get severity label for score. ``ValueError`` for a fraction of a questionnaire (``score_band``)."""
+        if instrument.value in SCORE_BANDS:
+            return score_band(instrument.value, score)
+        bands = cls.get_config(instrument).get("severity_bands")
+        return band_of(score, bands) if bands else "unknown"
 
 
 class ProgressTrackerSettings(BaseSettings):
@@ -203,14 +200,14 @@ class ProgressTracker:
             item_responses: Individual item responses
 
         Returns:
-            Recorded score with analysis
+            Recorded score with analysis. ``ValueError``, and nothing is recorded, for a fraction of a questionnaire
         """
+        severity = InstrumentConfig.get_severity_label(instrument, raw_score)
         config = InstrumentConfig.get_config(instrument)
         min_score = config.get("min_score", 0)
         max_score = config.get("max_score", 100)
         clamped_score = max(min_score, min(max_score, raw_score))
         normalized = (clamped_score - min_score) / (max_score - min_score) if max_score > min_score else 0
-        severity = InstrumentConfig.get_severity_label(instrument, clamped_score)
         score = MeasureScore(
             user_id=user_id, session_id=session_id, instrument=instrument,
             measure_type=config.get("measure_type", MeasureType.SYMPTOM_SEVERITY),
@@ -391,7 +388,7 @@ class ProgressTracker:
             if metric.change_category == ChangeCategory.DETERIORATED and metric.reliable_change:
                 flags.append(f"Reliable deterioration in {metric.measure_type.value}")
             if metric.measure_type == MeasureType.DEPRESSION:
-                if metric.current_score >= 20:
+                if score_band("phq9", metric.current_score) == "severe":
                     flags.append("Severe depression score - consider safety assessment")
             if metric.measure_type == MeasureType.THERAPEUTIC_ALLIANCE:
                 if metric.current_score < 30:

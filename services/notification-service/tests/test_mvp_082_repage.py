@@ -297,6 +297,24 @@ async def test_a_primary_and_the_fallback_in_one_pass_end_a_repage_that_no_clini
     assert await pager.retry_pending_pages() == 1 and await episodes.pending_pages() == []
 
 
+async def test_without_a_backup_a_primary_does_not_end_a_repage_that_the_fallback_mailbox_still_refuses() -> None:
+    """WS-09.F6 (HUNT-tests-2): a pilot roster can lack a backup. The mailbox is then the only escalation of a crisis
+    that nobody has acknowledged, so the clinician who has not done so must not end it."""
+    notifier = FakeNotifier(reject={FALLBACK})
+    pager, episodes, notifier, clock = _setup(notifier, roster=FakeRoster(on_call=[C1]))
+    await pager.handle_detection(crisis_signal(uuid4()))
+    clock.advance(900)
+    assert await pager.repage_due() == 0
+    clock.advance(15)
+    await pager.retry_pending_pages()
+    assert len(notifier.to(C1.email)) == 2 and notifier.to(FALLBACK) == []
+    assert len(await episodes.pending_pages()) == 1
+    notifier.reject.clear()
+    clock.advance(15)
+    await pager.retry_pending_pages()
+    assert len(notifier.to(FALLBACK)) == 1 and await episodes.pending_pages() == []
+
+
 async def test_without_a_backup_and_a_fallback_mailbox_a_primary_ends_the_repage() -> None:
     """Only possible outside staging and production, which require the mailbox."""
     pager, episodes, notifier, clock = _setup(roster=FakeRoster(on_call=[C1]), fallback="")
@@ -755,6 +773,9 @@ async def test_the_repager_is_registered_like_the_other_sweeps_and_stops_with_th
     await asyncio.sleep(0)
     sweep, seconds = started["crisis_repager"]
     assert (sweep.func, seconds) == (pager.repage_due, interval) and sweep.keywords["stopping"]() is False
+    # WS-13.F10: the 15 s for a page nobody got and the 60 s of the summary are promised in the runbook and the clinical record
+    assert [(started[name][0].func, started[name][1]) for name in ("crisis_page_retry", "risk_digest")] == [
+        (pager.retry_pending_pages, 15), (digest.send_due, 60)]
     assert ("task", "crisis_repager") in calls and calls[-1] == ("shutdown", "sweeps_drain")
     await closers["sweeps_drain"]()
     assert tasks["crisis_repager"].done() and sweep.keywords["stopping"]() is True

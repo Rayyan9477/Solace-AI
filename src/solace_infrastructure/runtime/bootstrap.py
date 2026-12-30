@@ -8,10 +8,11 @@ FastAPI app the same way:
   it is None and the environment is not strict;
 - the uniform exception handlers, ``/live``, ``/ready``, ``/health`` and ``/metrics`` (the
   runtime routes are registered before the service routers, so a router cannot shadow them);
-- middleware, outer to inner: CORS when ``spec.edge``, ``RequestContextMiddleware``, the rate
-  limiter when ``spec.rate_limited`` (not in a test environment), then
-  ``RequestBodyLimitMiddleware``, which answers 413 ``REQUEST_TOO_LARGE`` for a body over
-  ``spec.max_request_body_bytes`` (1 MiB by default).
+- middleware, outer to inner: CORS when ``spec.edge`` (or on ``spec.public_paths`` alone),
+  ``RequestContextMiddleware``, the rate limiter when ``spec.rate_limited`` (not in a test
+  environment), then ``RequestBodyLimitMiddleware``, which answers 413 ``REQUEST_TOO_LARGE`` for a
+  body over ``spec.max_request_body_bytes`` (1 MiB by default) and, on the paths that the edge
+  publishes, bounds the unread bodies of callers without a valid bearer.
 
 ``ServiceRuntime`` is the registry the lifespan fills: datastore clients, readiness checks, the
 PHI codec, the service token manager, the event plane, background tasks and shutdown closers.
@@ -70,6 +71,7 @@ from solace_infrastructure.runtime.health import (
 from solace_infrastructure.runtime.http import (
     RequestBodyLimitMiddleware,
     RequestContextMiddleware,
+    UnreadBodies,
     cors_allowed_origins,
     install_cors,
     install_exception_handlers,
@@ -89,7 +91,7 @@ from solace_security.keys import TokenKeyConfigError, token_key_config_reason
 from solace_security.middleware import build_token_blacklist, configure_token_blacklist
 from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
 from solace_security.production_guards import ProductionGuards
-from solace_security.rate_limit import install_rate_limiting
+from solace_security.rate_limit import address_of, install_rate_limiting
 from solace_security.service_auth import (
     ServiceAuthSettings,
     ServiceTokenManager,
@@ -396,14 +398,15 @@ def create_service_app(
     """Build a service's FastAPI app with the shared routes, handlers and middleware.
 
     Raises:
-        StartupDependencyError: in a strict environment, for an edge service when
+        StartupDependencyError: in a strict environment, for a service that the edge publishes when
             ``CORS_ALLOWED_ORIGINS`` is empty or holds ``*``, and for a rate-limited one without
             ``REDIS_URL``.
-        ValueError: for a rate-limited service when ``TRUSTED_PROXY_HOPS`` or
-            ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
+        ValueError: for a service that the edge publishes when ``TRUSTED_PROXY_HOPS`` is malformed,
+            and for a rate-limited one when ``RATE_LIMIT_OVERRIDES_JSON`` is.
     """
     # Resolve the CORS policy first, so a bad strict configuration fails before any app exists.
-    cors_origins = cors_allowed_origins(spec) if spec.edge else None
+    published = spec.edge or bool(spec.public_paths)
+    cors_origins = cors_allowed_origins(spec) if published else None
     docs = _docs_enabled(spec)
 
     # FastAPI's debug flag stays off in every environment: it renders tracebacks to clients.
@@ -426,7 +429,14 @@ def create_service_app(
     # Starlette puts each added middleware outside the ones added before it, so add them
     # innermost first. The body limit is innermost: inside the request context, so its 413
     # carries the request ids. The rate limiter goes between the two, for the same reason.
-    app.add_middleware(RequestBodyLimitMiddleware, max_body_bytes=spec.max_request_body_bytes)
+    public_limit = spec.max_public_body_bytes or spec.max_request_body_bytes
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_body_bytes=spec.max_request_body_bytes,
+        unread=UnreadBodies(address_of(spec), max_body_bytes=public_limit) if published else None,
+        public_paths=spec.public_paths,
+        max_public_body_bytes=public_limit,
+    )
     if spec.rate_limited:
         try:
             install_rate_limiting(app, spec)
@@ -434,7 +444,7 @@ def create_service_app(
             raise StartupDependencyError("rate_limiting", str(exc)) from None
     app.add_middleware(RequestContextMiddleware, service_name=spec.service_name)
     if cors_origins is not None:
-        install_cors(app, cors_origins)
+        install_cors(app, cors_origins, paths=spec.public_paths)
     return app
 
 

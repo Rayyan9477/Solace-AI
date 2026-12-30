@@ -122,11 +122,14 @@ def test_adapted_limits_cover_every_app_site_and_proxy(caddy_adapt):
     proxies = []
     for host in ("api.example.test", "auth.example.test"):
         nodes = list(_walk(sites[host]))
-        assert [n.get("max_size") for n in nodes if n.get("handler") == "request_body"] == [MAX_BODY], host
+        assert [n.get("max_size") for n in nodes if n.get("handler") == "request_body"] == {
+            "api.example.test": [MAX_BODY, 128 * 1024], "auth.example.test": [MAX_BODY]}[host], host
         proxies += [n for n in nodes if n.get("handler") == "reverse_proxy"]
     limits = {p["upstreams"][0]["dial"]: (p["transport"]["dial_timeout"] / SECOND,
                                           p["transport"]["response_header_timeout"] / SECOND) for p in proxies}
     assert limits == {"notification-service:8003": (5, 30), "orchestrator-service:8000": (5, 110), "user-service:8001": (5, 30)}
+    # Repeat only what never reached the service (WS-13.F11). By default every failed GET is sent again for 10 s.
+    assert [p["load_balancing"].get("retry_match") for p in proxies] == [[{"expression": "false"}]] * 4  # user-service on both sites
     # -1 keeps a cancelled client context away from the proxy: Caddy 2.8 turns that into an empty 200 (test below)
     assert {p["upstreams"][0]["dial"]: p.get("flush_interval") for p in proxies} == dict.fromkeys(PROXIES, -1)
 

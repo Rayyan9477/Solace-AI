@@ -91,7 +91,7 @@ class TestProgressTracker:
         )
         assert score.user_id == user_id
         assert score.raw_score == 15
-        assert score.severity_label == "moderate"
+        assert score.severity_label == "moderately_severe"
         assert score.measure_type == MeasureType.DEPRESSION
 
     def test_record_score_gad7(self) -> None:
@@ -110,10 +110,10 @@ class TestProgressTracker:
         tracker = ProgressTracker()
         score = tracker.record_score(
             user_id=uuid4(),
-            instrument=InstrumentType.PHQ9,
-            raw_score=13.5,
+            instrument=InstrumentType.ORS,  # a PHQ-9 has no fractions
+            raw_score=20.0,
         )
-        # 13.5 / 27 = 0.5
+        # 20 / 40 = 0.5
         assert abs(score.normalized_score - 0.5) < 0.01
 
     def test_score_clamping(self) -> None:

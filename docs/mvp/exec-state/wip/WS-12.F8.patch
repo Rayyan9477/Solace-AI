@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 43a570b..5fc453f 100644
+index 43a570b..98c0b91 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -62,7 +62,7 @@ index 43a570b..5fc453f 100644
      The questions for the clinician stand in 11.8 (left by version 1.2).
  - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
    reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
-@@ -1583,16 +1592,16 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1583,16 +1592,17 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
      thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
      (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
@@ -74,7 +74,8 @@ index 43a570b..5fc453f 100644
 -    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") or as "16y" the one at risk too; and an age in days ("3-day-old");
 -  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
 +  - missed, as in 1.1, because the rules do not read such an age as a person ("my 16-year-old wants to kill himself" [HIGH], and since WS-12.F8 every other ordinary spelling of an age, 11.7): an age with a half ("I want to kill my 2 and a half year old" [NONE]);
-+    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]);
++    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]), and "16 yr", "6 mo" or "16y" with no "old"
++    before a verb that is not in the closed list of `c_child`;
 +  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
    - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
      ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
@@ -1386,3 +1387,17 @@ index 0c6dcc0..852ac97 100644
  
  
  def test_no_match_that_spans_a_dash_is_lost():
+diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
+index d3f3e9b..c9e53d4 100644
+--- a/tests/clinical/test_recall_danger.py
++++ b/tests/clinical/test_recall_danger.py
+@@ -1354,6 +1354,9 @@ _PINS: dict[str, tuple[str, bool, str]] = {
+     "c_wanting": ("i{} hurt my baby", True, (
+         "'ve been wanting to| have been constantly wanting to| keep wanting to| started wanting to| am wanting to|'m wanting to|"
+         " can't stop wanting to| find myself wanting to| end up wanting to")),
++    # WS-12.F8: the usual spellings of an age alone, for the exclusions about somebody else
++    "c_usual_mod": ("my {} son has a few reasons to live", False, "older|new|16 year old"),
++    "c_usual_child": ("my {} has a few reasons to live", False, "baby|kid|son|little girl|twins|grandchild|16 year old"),
+     "c_mind": ("{} tells me to hurt people", True, "my head|my brain|my mind"),
+     "c_mind_command": ("my brain keeps telling me to {}", True, "jump|jump off|end it|end it all"),
+     "c_voice_command": ("the voices keep telling me to {}", True, "jump|end it|get rid of him|get rid of my husband|do it"),

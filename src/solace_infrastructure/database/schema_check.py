@@ -30,7 +30,7 @@ from solace_security.production_guards import is_strict_environment
 
 logger = structlog.get_logger(__name__)
 
-SCHEMA_HEAD: Final = "021_personality_analytics"
+SCHEMA_HEAD: Final = "023_memory_session_summaries"
 
 # string_agg yields NULL for an empty table and joins several rows (a branched stamp), which
 # then never equals a single expected revision, so neither case can pass as the head.

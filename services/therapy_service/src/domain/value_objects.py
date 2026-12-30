@@ -9,6 +9,8 @@ from decimal import Decimal
 from typing import Any, ClassVar
 from uuid import UUID, uuid4
 
+from solace_clinical import SCORE_BANDS, band_of
+
 from ..schemas import (
     TherapyModality, TechniqueCategory, DifficultyLevel, DeliveryMode,
     OutcomeInstrument, SeverityLevel,
@@ -126,53 +128,56 @@ class OutcomeMeasure:
     session_id: UUID | None = None
     notes: str = ""
 
+    # A band has its first score and its name (``band_of``).
     INSTRUMENT_CONFIG: ClassVar[dict[OutcomeInstrument, dict[str, Any]]] = {
         OutcomeInstrument.PHQ9: {
             "name": "Patient Health Questionnaire-9",
             "min_score": 0, "max_score": 27, "items": 9,
-            "thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (20, "moderately_severe"), (27, "severe")],
+            "bands": SCORE_BANDS["phq9"],
             "rci": 6.0, "clinical_cutoff": 10, "higher_worse": True,
         },
         OutcomeInstrument.GAD7: {
             "name": "Generalized Anxiety Disorder-7",
             "min_score": 0, "max_score": 21, "items": 7,
-            "thresholds": [(5, "minimal"), (10, "mild"), (15, "moderate"), (21, "severe")],
+            "bands": SCORE_BANDS["gad7"],
             "rci": 4.0, "clinical_cutoff": 10, "higher_worse": True,
         },
         OutcomeInstrument.ORS: {
             "name": "Outcome Rating Scale",
             "min_score": 0, "max_score": 40, "items": 4,
-            "thresholds": [(25, "clinical"), (40, "non_clinical")],
+            "bands": [(0, "clinical"), (25, "non_clinical")],
             "rci": 5.0, "clinical_cutoff": 25, "higher_worse": False,
         },
         OutcomeInstrument.SRS: {
             "name": "Session Rating Scale",
             "min_score": 0, "max_score": 40, "items": 4,
-            "thresholds": [(36, "at_risk"), (40, "good")],
+            "bands": [(0, "at_risk"), (36, "good")],
             "rci": 5.0, "clinical_cutoff": 36, "higher_worse": False,
         },
         OutcomeInstrument.PCL5: {
             "name": "PTSD Checklist for DSM-5",
             "min_score": 0, "max_score": 80, "items": 20,
-            "thresholds": [(33, "below_clinical"), (80, "clinical")],
+            "bands": SCORE_BANDS["pcl5"],
             "rci": 10.0, "clinical_cutoff": 33, "higher_worse": True,
         },
         OutcomeInstrument.CORE10: {
             "name": "Clinical Outcomes in Routine Evaluation-10",
             "min_score": 0, "max_score": 40, "items": 10,
-            "thresholds": [(10, "healthy"), (25, "moderate"), (40, "severe")],
+            "bands": [(0, "healthy"), (10, "moderate"), (25, "severe")],
             "rci": 6.0, "clinical_cutoff": 10, "higher_worse": True,
         },
         OutcomeInstrument.DASS21: {
             "name": "Depression Anxiety Stress Scales-21",
             "min_score": 0, "max_score": 126, "items": 21,
-            "thresholds": [(21, "normal"), (42, "mild"), (63, "moderate"), (84, "severe"), (126, "extremely_severe")],
+            "bands": [(0, "normal"), (21, "mild"), (42, "moderate"), (63, "severe"), (84, "extremely_severe")],
             "rci": 8.0, "clinical_cutoff": 21, "higher_worse": True,
         },
     }
 
     def __post_init__(self) -> None:
         """Validate measure data."""
+        if not float(self.raw_score).is_integer():
+            raise ValueError(f"a {self.instrument.value} score must be a whole number")
         config = self.INSTRUMENT_CONFIG.get(self.instrument)
         if config:
             min_score = config["min_score"]
@@ -186,11 +191,7 @@ class OutcomeMeasure:
         config = self.INSTRUMENT_CONFIG.get(self.instrument)
         if not config:
             return SeverityLevel.MODERATE
-        thresholds = config["thresholds"]
-        for threshold, label in thresholds:
-            if self.raw_score <= threshold:
-                return self._label_to_severity(label)
-        return SeverityLevel.SEVERE
+        return self._label_to_severity(band_of(self.raw_score, config["bands"]))
 
     def _label_to_severity(self, label: str) -> SeverityLevel:
         """Map threshold label to SeverityLevel."""

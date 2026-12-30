@@ -792,8 +792,8 @@ async def test_mvp_067_a_user_id_that_is_no_uuid_still_gets_the_resources(monkey
     r = await b.run_turn(user_id="user-1", thread_id="t-nouuid", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
                          channel="rest")
     assert r.crisis is not None and "988" in r.response_text and "crisis_alert_publish_failed" in r.degraded
-    # On another thread: this one is in a crisis watch now, which adds the safety footer.
-    calm = await b.run_turn(user_id="user-1", thread_id="t-calm", session_id="s1", message=CALM_TEXT, turn_id=TURN,
+    # Of another user: this one is in a crisis watch now, which adds the safety footer (WS-11.F6: in every thread).
+    calm = await b.run_turn(user_id="user-2", thread_id="t-calm", session_id="s1", message=CALM_TEXT, turn_id=TURN,
                             channel="rest")
     assert calm.response_text == "Tell me more." and SEEN["user"] is None              # no identity, never a wrong one
     info = await b.crisis_for_refused_message(user_id="user-1", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
@@ -883,6 +883,7 @@ def _runtime(plane, environment="test"):
 async def test_from_runtime_registers_the_retry_task_and_the_shared_check_client(monkeypatch):
     monkeypatch.setenv("SERVICE_SAFETY_SERVICE_URL", "http://safety-service:8002")
     monkeypatch.setenv("ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS", "1.25")
+    monkeypatch.setenv("ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS", "1.5")
     plane = FakePlane(failures=1)
     runtime = _runtime(plane)
     b = await OrchestratorGraphBuilder.from_runtime(runtime)
@@ -895,6 +896,7 @@ async def test_from_runtime_registers_the_retry_task_and_the_shared_check_client
     try:
         assert b._compiled is not None and b._turn_settings.crisis_response_budget_seconds == 1.25
         assert b._safety_client._url == "http://safety-service:8002/api/v1/safety/check"
+        assert b._safety_client._timeout == 1.5
         assert set(runtime._background_tasks) == {"crisis_publish_retry"} and runtime.dead_background_task() is None
         assert "safety_check_client" in [name for name, _ in runtime._shutdown_closers]
         info = await b.crisis_for_refused_message(user_id=USER, session_id="s1", message=CRISIS_TEXT, turn_id=TURN,

@@ -34,7 +34,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import fields
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
@@ -104,8 +104,50 @@ def _session_to_dict(session: SessionState, settings: DiagnosisSessionRedisSetti
     }
 
 
+# What the code needs of the fields that are taken over as they are. A field that is missing has its default.
+_KINDS: tuple[tuple[type, tuple[str, ...]], ...] = (
+    (int, ("session_number", "crisis_watch_turns_left", "turns_in_phase", "version", "messages_dropped", "steps_dropped")),
+    (bool, ("requires_clinical_review", "finding_pending")),
+    (str, ("write_id",)),
+)
+
+
+def _time_of(text: str) -> datetime:
+    """A stored time. ``ValueError`` without its zone: it cannot be compared with the clock."""
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        raise ValueError("a stored time has no zone")
+    return moment
+
+
+def _confidence_of(text: str) -> Decimal:
+    try:
+        confidence = Decimal(text)
+    except InvalidOperation:
+        confidence = Decimal("NaN")
+    if not confidence.is_finite():
+        raise ValueError("a stored confidence is no number")
+    return confidence
+
+
+def _list_of(data: dict[str, Any], name: str, kind: type) -> list[Any]:
+    """A list of a stored value; ``TypeError`` when it is none, or has an entry of another ``kind``."""
+    entries = data.get(name, [])
+    if not isinstance(entries, list) or not all(isinstance(entry, kind) for entry in entries):
+        raise TypeError(name)
+    return entries
+
+
 def _dict_to_session(data: dict[str, Any]) -> SessionState:
-    """Reconstruct a diagnosis ``SessionState`` from its serialized form."""
+    """Reconstruct a diagnosis ``SessionState`` from its serialized form. ``AttributeError``, ``KeyError``, ``TypeError``
+    or ``ValueError`` when a part of it is damaged or of another kind: a later turn must not stumble over it (WS-15.F7)."""
+    for kind, names in _KINDS:
+        for name in names:
+            if name in data and not isinstance(data[name], kind):
+                raise TypeError(name)
+    messages = _list_of(data, "messages", dict)
+    if not all(isinstance(message[part], str) for message in messages for part in ("role", "content")):
+        raise TypeError("messages")
     session = SessionState(
         session_id=UUID(data["session_id"]),
         user_id=UUID(data["user_id"]),
@@ -122,18 +164,18 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             else [SymptomDTO.model_validate(s) for s in data["differential_symptoms"]]
         ),
         withheld_confidence=(
-            None if data.get("withheld_confidence") is None else Decimal(data["withheld_confidence"])),
+            None if data.get("withheld_confidence") is None else _confidence_of(data["withheld_confidence"])),
         requires_clinical_review=data.get("requires_clinical_review", False),
-        messages=data.get("messages", []),
-        started_at=datetime.fromisoformat(data["started_at"]),
+        messages=messages,
+        started_at=_time_of(data["started_at"]),
         reasoning_history=[
             ReasoningStepResultDTO.model_validate(r) for r in data.get("reasoning_history", [])
         ],
-        safety_flags=data.get("safety_flags", []),
+        safety_flags=_list_of(data, "safety_flags", str),
         # A blob of a version without the crisis watch lacks these three.
         crisis_watch_turns_left=data.get("crisis_watch_turns_left", 0),
         crisis_watch_until=(
-            datetime.fromisoformat(data["crisis_watch_until"])
+            _time_of(data["crisis_watch_until"])
             if data.get("crisis_watch_until")
             else None
         ),
@@ -148,7 +190,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
         version=data.get("version", 0),
         write_id=data.get("write_id", ""),  # missing in a blob of an older version
         updated_at=(
-            datetime.fromisoformat(data["updated_at"])
+            _time_of(data["updated_at"])
             if data.get("updated_at")
             else datetime.now(timezone.utc)
         ),

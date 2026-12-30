@@ -1,7 +1,9 @@
-"""Create a CLINICIAN or ADMIN account and print its one-time set-password link (IF-08, MVP-105, D-13).
+"""Create a CLINICIAN or ADMIN account and print its one-time set-password link (IF-08, MVP-105, D-13), or change the
+phone number of one that exists (WS-14.F7).
 
     python -m scripts.provision_clinician --email E --display-name N --phone +1XXXXXXXXXX
         [--on-call] [--backup] [--role CLINICIAN|ADMIN] [--assign USER_ID]
+    python -m scripts.provision_clinician set-phone --user-id UUID --phone +1XXXXXXXXXX --operator NAME [--confirm]
 
 An operator runs it inside the user-service container; no public route creates privileged accounts. Stdout is
 exactly two lines, ``user_id=<uuid>`` and ``set_password_url=<frontend>/set-password?token=<token>``. Everything
@@ -10,6 +12,13 @@ repeats the email, name or phone number.
 
 Exit codes: 0 created; 1 failed or interrupted; 2 bad arguments; 3 the email already has an account. After 1 the two lines are
 printed only when the account was created and just the ``--assign`` step failed or was interrupted.
+
+``set-phone``: the app refuses a clinician or admin who changes their own number, because the SMS of a page goes to it and a
+stolen session must not move it. Prove who is asking first (see the runbook). Without ``--confirm`` it only shows whose
+number it is. With it, an audit row comes first, without which nothing is changed, then the change, then a last row; both
+have the operator and the account, and no number. Stdout has ``name=value`` lines: ``user_id``, ``role``, ``status``,
+``on_call`` and ``result`` (``dry_run``, ``changed``, ``failed``). Exit codes: 0 done or a dry run; 1 failed, or changed but
+the last audit row is missing; 2 bad arguments, or no such clinician or admin.
 See docs/runbooks/clinician-onboarding.md.
 """
 from __future__ import annotations
@@ -20,7 +29,7 @@ import contextlib
 import re
 import sys
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -39,9 +48,9 @@ from solace_security.production_guards import (
     is_strict_environment,
 )
 from src.config import ServiceConfig
-from src.domain.entities import EMAIL_REGEX
+from src.domain.entities import EMAIL_REGEX, User
 from src.domain.service import PRIVILEGED_ROLES, ProvisioningCancelled, ServiceIntegrationSettings, UserService
-from src.domain.value_objects import UserRole
+from src.domain.value_objects import E164_NUMBER, UserRole
 from src.infrastructure.password_service import PasswordConfig, PasswordService
 from src.infrastructure.postgres_repository import (
     PostgresAccountTokenRepository,
@@ -54,11 +63,15 @@ logger = structlog.get_logger(__name__)
 
 ServiceFactory = Callable[[], Awaitable[tuple[UserService, Callable[[], Awaitable[None]]]]]
 
+T = TypeVar("T")
+
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_EXISTS = 0, 1, 2, 3
+SET_PHONE = "set-phone"
+_AUDIT_TIMEOUT_SECONDS = 5.0
+_OPERATOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # as scripts.reset_mfa, which imports this module
 SERVICE_NAME = "user-service"
 # Every secret this command reads. The guard compares only the names it is given with the public development values.
 _REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY")
-_E164 = re.compile(r"\+[1-9][0-9]{7,14}")
 
 # What each flag accepts. argparse's own messages quote the rejected value, so they are never printed.
 _HINTS = {
@@ -69,6 +82,9 @@ _HINTS = {
     "--backup": "takes no value",
     "--role": "must be CLINICIAN or ADMIN",
     "--assign": "must be a user ID (UUID)",
+    "--user-id": "must be a user ID (UUID)",
+    "--operator": "must be your operator name: letters, digits, dot, dash and underscore, 64 at most, no address",
+    "--confirm": "takes no value",
 }
 
 # Errors whose text names settings only, never their values.
@@ -114,7 +130,7 @@ def _display_name(value: str) -> str:
 
 
 def _phone(value: str) -> str:
-    if not _E164.fullmatch(value):
+    if not E164_NUMBER.fullmatch(value):
         raise ValueError
     return value
 
@@ -126,10 +142,17 @@ def _role(value: str) -> UserRole:
     return role
 
 
+def _operator(value: str) -> str:
+    if not _OPERATOR.fullmatch(value):
+        raise ValueError
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The command line of IF-08."""
     parser = _Parser(prog="provision_clinician", allow_abbrev=False,
-                     description="Create a CLINICIAN or ADMIN account and print its one-time set-password link.")
+                     description="Create a CLINICIAN or ADMIN account and print its one-time set-password link.",
+                     epilog=f"To change the phone number of an account that exists: provision_clinician {SET_PHONE} --help")
     parser.add_argument("--email", required=True, type=_email, help="work email; crisis pages go to it")
     parser.add_argument("--display-name", required=True, type=_display_name)
     parser.add_argument("--phone", required=True, type=_phone, help="E.164, for example +15555550100")
@@ -138,6 +161,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--role", type=_role, default=UserRole.CLINICIAN, metavar="{CLINICIAN,ADMIN}",
                         help="default CLINICIAN")
     parser.add_argument("--assign", type=UUID, metavar="USER_ID", help="a patient to assign to the clinician")
+    return parser
+
+
+def build_set_phone_parser() -> argparse.ArgumentParser:
+    """The command line of ``set-phone``."""
+    parser = _Parser(prog=f"provision_clinician {SET_PHONE}", allow_abbrev=False,
+                     description="Change the phone number of a clinician or admin.")
+    parser.add_argument("--user-id", required=True, type=UUID, metavar="UUID", help="the clinician or admin")
+    parser.add_argument("--phone", required=True, type=_phone, help="E.164, for example +15555550100")
+    parser.add_argument("--operator", required=True, type=_operator, help="who runs this; it goes into the audit trail")
+    parser.add_argument("--confirm", action="store_true", help="do it; without this nothing is changed")
     return parser
 
 
@@ -231,6 +265,60 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
     return created
 
 
+async def _change_phone(
+    args: argparse.Namespace, service: UserService, user: User, writer: audit_runtime.AuditWriter,
+) -> tuple[str, int, str]:
+    """Do it; the result, the exit code and the last line. Never raises."""
+
+    async def audit(outcome: AuditOutcome) -> None:
+        # Not ``audit_runtime.audit``: that never raises, and without the first row nothing may change.
+        await asyncio.wait_for(writer.write(
+            AuditEventType.ADMIN_ACTION, actor_id=args.operator, actor_type="system", action="set_staff_phone",
+            outcome=outcome, resource_type="user_account", resource_id=str(user.user_id),
+            subject_user_id=str(user.user_id), details={"role": user.role.value}), _AUDIT_TIMEOUT_SECONDS)
+
+    try:
+        await audit(AuditOutcome.PARTIAL)
+    except Exception as exc:
+        return "failed", EXIT_ERROR, f"the audit row could not be written ({type(exc).__name__}); nothing was changed"
+    try:
+        if not (await service.set_staff_phone(user.user_id, args.phone)).success:
+            raise LookupError  # the account was deleted since the look-up
+    except Exception as exc:
+        logger.error("staff_phone_change_failed", user_id=str(user.user_id), error_type=type(exc).__name__)
+        with contextlib.suppress(Exception):  # the first row names the operator and the account already
+            await audit(AuditOutcome.ERROR)
+        return "failed", EXIT_ERROR, f"the change has no answer ({type(exc).__name__}): the number may be changed; run it again"
+    try:
+        await audit(AuditOutcome.SUCCESS)
+    except Exception as exc:
+        return "changed", EXIT_ERROR, (f"the number is changed, but the last audit row could not be written "
+                                       f"({type(exc).__name__}): the first one has the outcome 'partial'. Report that")
+    return "changed", EXIT_OK, "the number is changed: the next page uses it"
+
+
+async def set_phone(args: argparse.Namespace, service: UserService) -> tuple[User, str, int, str]:
+    """Look the account up and, with ``--confirm``, change its number: the account, the result, the exit code, the last line.
+
+    Raises:
+        ProvisionCliError: There is no such clinician or admin, or no audit trail; nothing was changed
+    """
+    user = await service.get_user(args.user_id)
+    if user is None or user.role not in PRIVILEGED_ROLES:
+        raise ProvisionCliError(EXIT_USAGE, "--user-id does not name a clinician or admin; nothing was changed")
+    if not args.confirm:
+        return user, "dry_run", EXIT_OK, "nothing was changed. With --confirm this will change the phone number of this account"
+    if audit_runtime._runtime is None:
+        raise ProvisionCliError(EXIT_ERROR, "the audit trail is not configured; nothing was changed")
+    # A Ctrl-C must not stop it half way: it ends within the time limits of the audit trail and the pool.
+    work = asyncio.ensure_future(_change_phone(args, service, user, audit_runtime._runtime.writer))
+    try:
+        return user, *await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait({work})
+        return user, *work.result()
+
+
 async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable[None]]]:
     """The user service on the ``POSTGRES_*`` pool, and the closer of every pool."""
     # As service start-up does: a strict environment refuses unsafe or contradictory settings.
@@ -265,13 +353,18 @@ async def _run(args: argparse.Namespace, service_factory: ServiceFactory) -> tup
         integration.validate_for_environment(environment)
     except ValueError as exc:
         raise ProvisionCliError(EXIT_ERROR, str(exc)) from None  # names the variable, never its value
+    return await _with_service(
+        lambda service: provision(args, service, frontend_url=integration.frontend_url), service_factory)
+
+
+async def _with_service(work: Callable[[UserService], Awaitable[T]], service_factory: ServiceFactory) -> T:
     service, close = await service_factory()
     try:
-        return await provision(args, service, frontend_url=integration.frontend_url)
+        return await work(service)
     finally:
         try:
             await close()
-        except (Exception, asyncio.CancelledError) as exc:  # the account exists: its only link must be printed
+        except (Exception, asyncio.CancelledError) as exc:  # what was done must be printed, an only link above all
             logger.warning("provision_pool_close_failed", error_type=type(exc).__name__)
 
 
@@ -298,9 +391,41 @@ def _run_to_the_end(work: Coroutine[Any, Any, tuple[UUID, str]]) -> tuple[UUID, 
         return runner.run(work)
 
 
+def _set_phone_main(argv: Sequence[str], service_factory: ServiceFactory, configure_logging: bool) -> int:
+    """Run ``set-phone`` and return its exit code."""
+    stdout, facts = sys.stdout, {}
+    try:
+        args = build_set_phone_parser().parse_args(argv)
+        with contextlib.redirect_stdout(sys.stderr):  # nothing a library prints may join the facts
+            if configure_logging:
+                _configure_stderr_logging()
+            user, result, code, message = asyncio.run(
+                _with_service(lambda service: set_phone(args, service), service_factory))
+        facts = {"user_id": user.user_id, "role": user.role.value, "status": user.status.value,
+                 "on_call": "yes" if user.is_on_call else "no", "result": result}
+    except ProvisionCliError as exc:
+        code, message = exc.exit_code, str(exc)
+    except _SAFE_ERRORS as exc:
+        code, message = EXIT_ERROR, " ".join(str(exc).split())
+    except (KeyboardInterrupt, asyncio.CancelledError):  # before the look-up ended, or a second Ctrl-C
+        code, message = EXIT_ERROR, "interrupted; with --confirm the number may be changed: run it again"
+    except Exception as exc:  # the text can quote the input or a connection string: class name only
+        code, message = EXIT_ERROR, f"failed ({type(exc).__name__}); nothing was changed"
+    if facts:  # outside the try: a stdout that is closed or full must not turn a change into "nothing was changed"
+        try:
+            print("\n".join(f"{name}={value}" for name, value in facts.items()), file=stdout, flush=True)
+        except (OSError, ValueError):
+            code, message = EXIT_ERROR, f"{message} (result={facts['result']}; the other lines could not be written)"
+    print(f"provision_clinician: {message}", file=sys.stderr)
+    return code
+
+
 def main(argv: Sequence[str] | None = None, *, service_factory: ServiceFactory | None = None,
          configure_logging: bool = False) -> int:
     """Run the command and return its exit code (``--help`` exits instead)."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == [SET_PHONE]:
+        return _set_phone_main(argv[1:], service_factory or default_service_factory, configure_logging)
     stdout = sys.stdout
     code, created, message = EXIT_OK, None, None
     try:

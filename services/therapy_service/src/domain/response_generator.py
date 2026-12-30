@@ -168,7 +168,8 @@ class ResponseGenerator:
 
     @staticmethod
     def with_resources(reply: str, resources: list[dict[str, str]]) -> str:
-        """Return ``reply``, with the ``crisis_resources`` entries added when it names none of them."""
-        if any(_names(reply, resource) for resource in resources):
+        """Return ``reply``, with the ``crisis_resources`` entries added unless it names every one of them: one way to
+        reach somebody is not enough for a person who cannot speak freely, or who is in danger now (WS-15.F7)."""
+        if all(_names(reply, resource) for resource in resources):
             return reply
         return f"{reply}\n\nIf you need support right away, you can reach out here:\n{_listed(resources)}"

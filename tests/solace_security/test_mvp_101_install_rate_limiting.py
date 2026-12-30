@@ -141,7 +141,7 @@ class _Jwt:
     """``good-<user>`` is a signature-valid access token of that user, ``good-<user>/<locale>`` one with the claim
     ``loc``; anything else is not."""
 
-    def validate_access_token(self, token):
+    def read_access_token_claims(self, token):
         if token == "explode":
             raise RuntimeError("no keys")
         ok = token.startswith("good-")
@@ -246,6 +246,31 @@ def test_login_limit_holds_against_a_pool_of_real_access_tokens(monkeypatch):
 ])
 def test_auth_routes_are_classified(path, expected):
     assert classify_route(path) == expected
+
+
+def test_ws_11_f6_a_route_can_count_each_message_of_its_body(monkeypatch):
+    """A batch of ten is ten messages for the limit of the chat, and one request for that of the service."""
+    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 12}')
+    app = FastAPI()
+
+    @app.post(BATCH)
+    async def batch(request: Request, messages: int):
+        return await rate_limit.count_chat_messages(request, messages)
+
+    @app.post(CHAT)
+    async def chat():
+        return True
+
+    install_rate_limiting(app, SimpleNamespace(service_name="orchestrator-service", environment="development"), force=True)
+    with TestClient(app) as client:
+        assert [client.post(BATCH, params={"messages": n}).json() for n in (10, 1, 3)] == [10, 1, 1]
+        assert client.post(CHAT).status_code == 429
+        assert client.post(CHAT, headers={"x-forwarded-for": "203.0.113.9"}).status_code == 200
+
+
+def test_ws_11_f6_without_a_limiter_every_message_counts_as_allowed():
+    request = Request({"type": "http", "headers": []})
+    assert asyncio.run(rate_limit.count_chat_messages(request, 10)) == 10
 
 
 def test_every_named_auth_route_has_exactly_one_policy_with_its_limit():

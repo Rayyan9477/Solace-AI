@@ -460,12 +460,13 @@ class _FailingPublisher(_Publisher):
 
 
 @pytest.mark.parametrize("error", [EventPublishError, EventPlaneNotStartedError])
-async def test_a_failed_assessment_publish_is_only_a_warning(error):
+async def test_a_failed_assessment_publish_is_a_warning_and_is_tried_again(error):
     svc = _svc(pub=_FailingPublisher("safety.check.completed", error))
     before = _failure_count()
     with capture_logs() as logs:
         result = await svc.check_safety(uuid4(), None, "I feel hopeless", "pre_check")
     assert result.crisis_level == L.ELEVATED and svc.pending_record_retries() == 0
+    assert svc.pending_notices() == 1  # WS-06.F10
     [entry] = [entry for entry in logs if entry["event"] == "safety_assessment_publish_failed"]
     assert (entry["log_level"], entry["error_type"]) == ("warning", error.__name__)
     assert "synthetic detail" not in str(logs) and _failure_count() == before
@@ -532,6 +533,19 @@ async def test_a_turn_has_one_pending_entry_and_keeps_the_higher_level():
     assert await svc.retry_pending_records() == 1
     assert [r.crisis_level for r in await repo.get_active_escalations()] == ["CRITICAL"]
     assert pub.types() == CRISIS_EVENTS and svc.pending_record_retries() == 0
+
+
+async def test_a_waiting_record_keeps_the_higher_level_when_the_turn_is_read_lower_by_another_check():
+    """WS-09.F6 (HUNT-tests-3): _highest_reading keeps the level per check type, so only the queue itself keeps the
+    waiting CRITICAL record when a post_check of the same turn reads HIGH."""
+    repo, pub, user, turn = _FlakyRepo(failures=2), _Publisher(), uuid4(), uuid4()
+    svc = _svc(repo, pub, _Detector(L.CRITICAL, L.HIGH))
+    for check_type in ("pre_check", "post_check"):
+        await svc.check_safety(user, None, "synthetic", check_type, turn_id=turn)
+    assert svc.pending_record_retries() == 1
+    assert await svc.retry_pending_records() == 1
+    assert [r.crisis_level for r in await repo.get_active_escalations()] == ["CRITICAL"]
+    assert {e.crisis_level for e, _ in pub.events} == {"CRITICAL"}
 
 
 async def test_an_entry_that_was_replaced_keeps_the_categories_of_both_readings():

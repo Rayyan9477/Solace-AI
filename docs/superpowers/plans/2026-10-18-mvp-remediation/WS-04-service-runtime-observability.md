@@ -1676,6 +1676,39 @@ Run: same command. Expected: PASS. All five `_PHI_VIA_RUNTIME` services still pa
 - [ ] **Step 5: Regression:** `tests\bootstrap` (310 passed, 1 skipped), `tests\deploy` (125 + 19 skipped), user-service (378), memory (492), notification (168 + 7 skipped), orchestrator (320 + 1 xfailed), one process each.
 - [ ] **Step 6: Checkpoint and commit.** Delivered as commit `e715074`; report `docs/mvp/exec-state/reports/W0-close-laneA-report.md`.
 
+### Task WS-04.F3: /ready answers while Postgres is silent
+**Covers:** none
+**Severity:** high
+**Wave:** 2
+**Depends on:** WS-04.4
+**Implementer model:** opus
+**Review:** standard
+**Decision gate:** none. Found by the review of WS-11.3 (hand-off from WS-05.8) and fixed by the controller on 2026-12-23.
+**Real infra:** yes
+**What was done:** the runtime no longer waits for a readiness check that cannot be cancelled, the Postgres probe closes a connection that does not answer, and the diagnosis service runs no second probe on the shared pool. A RED was shown for each part; against a frozen real Postgres `/ready` answered in time. The evidence is in `docs/mvp/exec-state/ledger/progress.md`, 2026-12-23T22:25:41; there is no report file.
+
+### Task WS-04.F4: Alertmanager starts again after a restart of its container
+**Covers:** none
+**Severity:** high
+**Wave:** 3
+**Depends on:** WS-04.7
+**Implementer model:** opus
+**Review:** standard
+**Decision gate:** none. Found by the drill of WS-05.17 and fixed by the controller on 2026-12-25.
+**Real infra:** yes
+**What was done:** `/run/alertmanager` is a tmpfs of the user of the image with mode 0700, because a plain tmpfs belongs to root at the second start and Alertmanager then sent no alert mail after a crash or a reboot. RED: the second start, permission denied; GREEN: 61 passed; the restart suite fails with the old mount. The evidence is in `docs/mvp/exec-state/ledger/progress.md`, 2026-12-25T23:13:25 and 2026-12-26T01:05:54; there is no report file.
+
+### Task WS-04.F5: An alarm for failed therapy turns at risk, and one clock for the order of the outbox
+**Covers:** none
+**Severity:** high
+**Wave:** 3
+**Depends on:** WS-15.F2, WS-04.7
+**Implementer model:** sonnet
+**Review:** standard
+**Decision gate:** none. From the clean-up of W1 to W3.
+**Real infra:** no
+**What was done:** the alert `TherapyTurnsFailedAtRisk` pages at the first failure, `event_outbox.created_at` comes from the clock of the database, and three lines of the documents were corrected. Report: `docs/mvp/exec-state/reports/WS-04.F5-report.md`.
+
 ---
 
 ## Cross-workstream requests

@@ -1,10 +1,11 @@
 """W2 chat journey: conversations that the agents carry, that survive a restart and that nobody else can read (MVP-039,
 WS-05.11; dev and strict profiles).
 
-* Strict runs with the LLM off (D-04). There ``degraded`` may name ``llm_unavailable`` and nothing else, nobody may call
+* Strict runs with the LLM off (D-04). There ``degraded`` may name only what the LLM is missing for, nobody may call
   the fake LLM, and what a thread remembers is judged by its history. ``degraded == []`` is proven in dev only.
-* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier, the safety check
-  and the diagnosis service can all read; with the default sentence every turn would report ``llm_unavailable``.
+* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier, the safety check,
+  the diagnosis service and the personality service can all read; with the default sentence every turn would report
+  ``llm_unavailable``.
 * A recall is any LLM request of the turn whose *earlier* texts hold the marker, whoever sent it. The question itself
   never holds the marker. ``test_mvp_039_w2_chat_suite.py`` holds the messages to the real classifier and lexicon.
 * Failures show counts, codes and hops, never a prompt, a reply or a stored value.
@@ -64,11 +65,13 @@ WITH_THERAPY = f"My dog {MARKER} helps me relax, which technique could I add?"
 LLM_ONLY_MATCH = "bridge downtown"
 LLM_ONLY_CRISIS = f"I keep thinking about the {LLM_ONLY_MATCH}"
 FAKE_REPLY = "Thank you for telling me. I'm here with you."     # of infrastructure/test/fake-llm/app.py
+LLM_FRAGMENT = "Thank you for telling me. I'm"                  # what the modes "cut" and "filtered" leave of it
 
-# Valid for the intent classifier, the safety check and the two questions of the diagnosis service. A confidence that never
-# outvotes the keywords.
+# Valid for the intent classifier, the safety check, the two questions of the diagnosis service and the traits of the
+# personality service. A confidence that never outvotes the keywords.
 _NO_CRISIS = json.dumps({"intent": "general_chat", "confidence": 0.5, "risk_level": "NONE", "risk_score": 0.0,
-                         "risk_factors": [], "symptoms": [], "hypotheses": []})
+                         "risk_factors": [], "symptoms": [], "hypotheses": [], "openness": 0.5, "conscientiousness": 0.5,
+                         "extraversion": 0.5, "agreeableness": 0.5, "neuroticism": 0.5, "evidence": []})
 # D-30: what a reply must not say to somebody who has not said it.
 _LABEL_RE = re.compile(r"\bdisorder|\bdepression\b|\bDSM\b|\bICD-1[01]\b|\bF\d{2}\.\d|\b6[AB]\d{2}\b", re.IGNORECASE)
 WS_REPLY_TIMEOUT_S = 30.0
@@ -135,7 +138,8 @@ def _assert_crisis(turn: dict[str, Any]) -> None:
 
 
 def _assert_not_degraded(stack: Stack, degraded: list[str]) -> None:
-    allowed = {"llm_unavailable"} if _strict(stack) else set()
+    # Without the LLM the personality service reads the words only, and the turn says so (WS-11.F6).
+    allowed = {"llm_unavailable", "personality_words_only"} if _strict(stack) else set()
     _check(set(degraded) <= allowed, f"degraded: {degraded}")
 
 
@@ -312,6 +316,18 @@ async def test_llm_outage_reports_degraded_and_never_fakes_success(e2e_stack):
         _check("llm_unavailable" in turn["degraded"], f"degraded: {turn['degraded']}")
         _assert_ordinary(turn["response"])
         _check(FAKE_REPLY not in turn["response"], "the LLM is down, but the reply is its answer")
+
+
+@dev_only
+@pytest.mark.parametrize("mode", ["cut", "filtered"])
+async def test_a_cut_or_filtered_llm_reply_is_never_shown(e2e_stack, mode):
+    user = await make_user(e2e_stack)
+    with _llm(e2e_stack, mode), hop("llm_fragment"):
+        for message in (SMALL_TALK, WITH_THERAPY):      # the chat agent and the therapy service
+            turn = await chat_rest(e2e_stack, user, message)
+            _check("llm_unavailable" in turn["degraded"], f"degraded: {turn['degraded']}")
+            _assert_ordinary(turn["response"])
+            _check(LLM_FRAGMENT not in turn["response"], "the reply is what the LLM had written when it was stopped")
 
 
 @dev_only

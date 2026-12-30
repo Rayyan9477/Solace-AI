@@ -1,4 +1,4 @@
-"""Slot 021: personality and analytics (one profile per user, erasure tombstones). The chain head.
+"""Slot 021: personality and analytics (one profile per user, erasure tombstones).
 
 Revision ID: 021_personality_analytics
 Revises: 020_diagnosis
@@ -8,9 +8,7 @@ Owner: WS-18
 
 Fixed slot created by WS-02.3 (IF-03, MVP-041). The owner edits only ``upgrade()`` and
 ``downgrade()`` (D-01); the file name, revision id and ``down_revision`` stay as they are, and
-``downgrade()`` must undo ``upgrade()`` cleanly. This is the head the services check at
-startup (``SCHEMA_HEAD`` in ``solace_infrastructure.database.schema_check``); a revision after
-this one must move ``SCHEMA_HEAD`` with it.
+``downgrade()`` must undo ``upgrade()`` cleanly.
 
 Conventions for every slot: Postgres-only DDL sits behind ``_is_postgres()`` so SQLite-based
 unit runs stay a no-op; new tables are owned by ``solace_migrator`` and get DML for

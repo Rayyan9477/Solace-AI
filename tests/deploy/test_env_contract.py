@@ -39,6 +39,18 @@ def test_registry_entries_are_well_formed(registry):
         if v.secret:
             assert v.strict_default is None and v.example is None, v.name
 
+def test_ws_11_f6_the_registry_knows_the_time_limits_of_the_two_llm_calls_of_a_chat_turn(registry):
+    """A value above the maximum stops the service from starting (AUD-WS-10-5). Compose does not set them."""
+    from services.orchestrator_service.src.agents.chat_agent import ChatAgentSettings
+    from services.orchestrator_service.src.langgraph.supervisor import SupervisorSettings
+    rows = {v.name: v for v in registry}
+    for settings in (ChatAgentSettings, SupervisorSettings):
+        field = settings.model_fields["llm_timeout_seconds"]
+        row = rows[f"{settings.model_config['env_prefix']}LLM_TIMEOUT_SECONDS"]
+        [highest] = [limit.le for limit in field.metadata if hasattr(limit, "le")]
+        assert row.services == ("orchestrator-service",) and not row.profiles, row.name
+        assert f"the code default applies ({field.default:g})" in row.notes and f"at most {highest:g}" in row.notes, row.name
+
 def test_env_example_is_rendered_from_registry(registry):
     assert (REPO / ".env.example").read_text(encoding="utf-8") == render_env_example(registry)
 

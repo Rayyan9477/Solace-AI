@@ -1299,8 +1299,22 @@ async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
     return token_pair(response)
 
 
+def admit(stack: Stack, *addresses: str) -> None:
+    """Let the addresses register, as the operator of a pilot does it (WS-14.F7). Strict gives an account only to an address on
+    that list, with a password or with Google; a dev stack is open and has no list. The caller names the hop."""
+    if stack.config.profile != "strict":
+        return
+    # exec skips the image's entry script, which loads the secrets from their files (IF-22)
+    proc = _compose(stack.config, ["exec", "-T", "user-service", ENTRY_SCRIPT, "python", "-m", "scripts.admissions", "admit",
+                                   "--addresses", "-", "--operator", "e2e"],
+                    check=False, timeout=180, input="".join(f"{address}\n" for address in addresses))
+    if proc.returncode != 0:
+        raise RuntimeError(f"scripts.admissions exited {proc.returncode}:\n"
+                           f"{_scrub(_tail(proc.stderr, 10), _hidden_values(stack.config.env_file))}")
+
+
 # Chat needs these (WS-14.17), at the version that docker-compose.yml sets for user-service.
-REQUIRED_CONSENTS = ("terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure")
+REQUIRED_CONSENTS = ("terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure", "age_18_or_older")
 CONSENT_VERSION = "1.0"
 
 
@@ -1321,6 +1335,8 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
     """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
     ``verify_email``, ``login``.
 
+    In strict an operator admits the address first (:func:`admit`), in the hop ``register``.
+
     With ``consents`` the user also gives every required one, hop ``consents``, and logs in again: only a token that is
     issued after them opens chat (WS-08.13, WS-11.20).
 
@@ -1331,6 +1347,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
                          "use provision_clinician for CLINICIAN or ADMIN")
     email, password = new_email("user"), new_password()
     with hop("register"):
+        await asyncio.to_thread(admit, stack, email)
         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                     json={"email": email, "password": password, "display_name": display_name})
         _expect(response, (202,), "register")
@@ -2140,6 +2157,7 @@ __all__ = [
     "StackConfig",
     "TestUser",
     "WsClient",
+    "admit",
     "attach_stack",
     "audit_verify",
     "chat_rest",

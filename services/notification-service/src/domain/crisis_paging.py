@@ -7,8 +7,9 @@ page that reached no clinician stays pending in the store and is retried by ``re
 clinician never holds up the event consumer. An update about an acknowledged episode is retried the same way: it is
 owed until a clinician has it. A page that nobody acknowledged goes to the backups and the fallback mailbox again
 (``repage_due``, a few times); a re-page that reached nobody waits for the sweep too, which then sends it to them and
-to the clinicians of an ordinary page. The worst case of ``handle_detection`` is one roster lookup and two
-tiers, about 20 s, or 22 s when the audit trail hangs; the consumer cancels a handler after 30 s.
+to the clinicians of an ordinary page. Nobody is paged about themselves: ``_look_up`` leaves the patient out of every
+tier, and an empty tier passes the page on at once (WS-13.F10). The worst case of ``handle_detection`` is one roster
+lookup and two tiers, about 20 s, or 22 s when the audit trail hangs; the consumer cancels a handler after 30 s.
 
 With an SMS channel, the mail of a CRITICAL page has an SMS beside it (MVP-152). Only the mail decides whether a
 clinician has the page, because the link is only there. The SMS starts with its mail and has the same time limit, but it
@@ -39,6 +40,7 @@ from solace_common.enums import CrisisLevel
 from solace_security.audit import AuditEventType, AuditOutcome
 from solace_security.audit_runtime import audit, bounded
 
+from .ack_pages import sign_in_url
 from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS, CRISIS_ALERTS_UNACKNOWLEDGED
 from .alert_settings import AlertSettings
 from .channels import ChannelRegistry, ChannelType, DeliveryResult, SMSChannel
@@ -82,8 +84,14 @@ _NOT_TAKEN = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout", "ProxyE
 _MAX_LISTED = 10_000
 ACK_TOKEN_TTL_SECONDS = 86_400
 ACK_PATH = "/api/v1/notifications/crisis-alerts/ack/"
+# Used and expired links are kept this long. The re-pager deletes them in steps: one an hour, or one in every sweep while
+# a step was full.
+ACK_LINK_KEPT = timedelta(days=7)
+ACK_LINK_PURGE_BATCH = 500
+ACK_LINK_PURGE_SECONDS = 3600
 
 NOT_CLASSIFIED = "not classified (open the patient record)"
+ACCOUNT_CLOSED = "The account was closed or is not found. An earlier page with this ref may hold the contact details"
 
 _CHANNEL = ChannelType.EMAIL
 _UPDATE = 0  # stands for the update mail among the page numbers, which start at 1
@@ -250,12 +258,14 @@ class CrisisPager:
         self._in_flight: set[tuple[UUID, int]] = set()
         self._last_tried: dict[tuple[UUID, int], float] = {}  # monotonic: a set clock must not hold up a page (WS-13.F8)
         self._fast_until: dict[tuple[UUID, int], float] = {}  # monotonic, from the first try of this process
-        self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
+        # Per episode, when each recipient hash got an update, and the time of the acknowledgement that it was sent for
+        self._updated: dict[UUID, dict[tuple[str, datetime | None], datetime]] = {}
         # Both per episode, page and recipient hash
         self._texts: dict[tuple[UUID, int, str], asyncio.Task[None]] = {}
         self._maybe_texted: dict[tuple[UUID, int, str], list[float]] = {}  # monotonic, as _last_tried
         self._audit_window_start = float("-inf")  # monotonic
         self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
+        self._purge_links_at = float("-inf")  # monotonic
 
     @property
     def settings(self) -> AlertSettings:
@@ -338,7 +348,8 @@ class CrisisPager:
         """Page the backups and the fallback mailbox about every episode that is still not acknowledged.
 
         Return how many re-pages reached somebody. One that did not stays pending for ``retry_pending_pages``.
-        Once ``stopping()`` is true no other episode is claimed. Ends with a new count of the open episodes. Never raises.
+        Once ``stopping()`` is true no other episode is claimed. Ends with a new count of the open episodes, and deletes
+        old links after that. Never raises.
         """
         due: list[CrisisEpisode] = []
         try:
@@ -349,7 +360,23 @@ class CrisisPager:
         slots = asyncio.Semaphore(MAX_CONCURRENT_RETRIES)
         sent = await asyncio.gather(*(self._repage(e.alert_id, e.ref, slots, stopping) for e in due))
         await self.count_unacknowledged()
+        if not stopping():
+            await self._purge_links()
         return sum(sent)
+
+    async def _purge_links(self) -> None:
+        """One step of deleting the links that ended ``ACK_LINK_KEPT`` ago, when it is due. Never raises."""
+        if self._monotonic() < self._purge_links_at:
+            return
+        deleted = 0
+        try:
+            async with asyncio.timeout(COUNT_TIMEOUT_SECONDS):
+                deleted = await self._episodes.purge_ack_tokens(
+                    ended_before=self._clock() - ACK_LINK_KEPT, limit=ACK_LINK_PURGE_BATCH)
+        except Exception as exc:
+            logger.warning("crisis_link_purge_failed", error_type=type(exc).__name__)
+        if deleted < ACK_LINK_PURGE_BATCH:
+            self._purge_links_at = self._monotonic() + ACK_LINK_PURGE_SECONDS
 
     async def end_texts(self) -> None:
         """For the shutdown, after the last pass: wait ``SMS_STOP_SECONDS`` for the SMS in hand, then cancel the rest."""
@@ -431,9 +458,13 @@ class CrisisPager:
                 and not self._covered(episode, episode.last_update_sent_at))
 
     def _covered(self, episode: CrisisEpisode, sent_at: datetime | None) -> bool:
-        """True when an update sent at ``sent_at`` also stands for the latest detection: one per window (D-06)."""
+        """True when an update sent at ``sent_at`` also stands for the latest detection: one per window (D-06).
+
+        One from before the current acknowledgement does not: it went to who had the alert then.
+        """
         window = timedelta(seconds=self._settings.alert_coalesce_seconds)
-        return sent_at is not None and episode.last_event_at - sent_at <= window
+        return (sent_at is not None and sent_at > (episode.acknowledged_at or _NEVER)
+                and episode.last_event_at - sent_at <= window)
 
     def _retry_due(self, key: tuple[UUID, int], episode: CrisisEpisode, now: datetime) -> bool:
         requested_at = episode.last_event_at if key[1] == _UPDATE else episode.last_paged_at or episode.opened_at
@@ -571,6 +602,7 @@ class CrisisPager:
 
         Who acknowledged comes first, or the primary tier when that is unknown; when none of them gets it, everybody
         else. An update that reached no clinician is not marked as sent, so the sweep and the next detection try again.
+        The same holds when somebody else acknowledged while it was on its way; who has it already does not get it twice.
         """
         self._note_try((episode.alert_id, _UPDATE), retry=retry)
         people = await self._look_up(episode.user_id)
@@ -581,20 +613,24 @@ class CrisisPager:
         if not result.clinicians:
             logger.error("crisis_update_undelivered", alert_ref=episode.ref, fallback_delivered=result.fallback)
             return result
-        await self._episodes.mark_update_sent(episode.alert_id, now=self._clock())
-        self._last_tried.pop((episode.alert_id, _UPDATE), None)
-        self._updated.pop(episode.alert_id, None)
+        marked = await self._episodes.mark_update_sent(
+            episode.alert_id, now=self._clock(), acknowledged_at=episode.acknowledged_at,
+            acknowledged_by=episode.acknowledged_by)
+        self._last_tried.pop((episode.alert_id, _UPDATE), None)  # when it is still owed, the next sweep sends it
+        if marked:
+            self._updated.pop(episode.alert_id, None)
         return result
 
     async def _look_up(self, user_id: UUID) -> _People:
+        """Who can be paged about ``user_id``, who is never one of them, on whatever list they stand (WS-13.F10)."""
         team, on_call = await asyncio.gather(
             self._roster.care_team(user_id), self._roster.on_call(), return_exceptions=True)
         errors = [e for e in (team, on_call) if isinstance(e, Exception) and not isinstance(e, RosterUnavailable)]
         team = None if isinstance(team, BaseException) else team
-        on_call = [] if isinstance(on_call, BaseException) else on_call
+        on_call = [] if isinstance(on_call, BaseException) else _others(on_call, user_id)
         return _People(
             team=team,
-            care_team=_recipients(team.clinicians if team else (), "care_team"),
+            care_team=_recipients(_others(team.clinicians, user_id) if team else (), "care_team"),
             on_call=_recipients((c for c in on_call if not c.is_backup), "on_call"),
             backups=_recipients((c for c in on_call if c.is_backup), "backup"),
             errors=errors)
@@ -671,7 +707,8 @@ class CrisisPager:
         episode, is_page = mail.episode, mail.page_seq is not None
         kind = "crisis_page" if is_page else "crisis_update"
         template = TemplateType.CRISIS_ALERT if is_page else TemplateType.CRISIS_UPDATE
-        if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(recipient.hash)):
+        told = (recipient.hash, episode.acknowledged_at)
+        if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(told)):
             return True
         attempted, delivered, may_wait = True, False, True
         try:
@@ -708,7 +745,7 @@ class CrisisPager:
                 if not delivered and len(times) == MAX_POSSIBLE_TEXTS:
                     logger.warning("crisis_sms_not_repeated", alert_ref=episode.ref, page_seq=mail.page_seq)
             if delivered and not is_page:
-                self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
+                self._updated.setdefault(episode.alert_id, {})[told] = self._clock()
             await self._deliveries.record_attempt(
                 claim, delivered=delivered, error_code=result.error_message, duration_ms=duration_ms,
                 now=self._clock(), external_message_id=result.message_id)
@@ -726,6 +763,7 @@ class CrisisPager:
         variables = dict(mail.variables)
         if mail.page_seq is not None:
             variables["ack_url"] = await self._ack_url(mail.episode, recipient)
+            variables["sign_in_url"] = sign_in_url(mail.episode.alert_id, base_url=self._settings.ack_base_url)
             if recipient.role in ("backup", "fallback"):
                 variables["page_note"] = mail.page_note
         return self._notifier.render(template, variables)
@@ -779,6 +817,11 @@ def _count_failed(channel: ChannelType = _CHANNEL) -> None:
     CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome="failed", channel=channel.value).inc()
 
 
+def _others(clinicians: Iterable[Clinician], user_id: UUID) -> list[Clinician]:
+    """``clinicians`` without the person that the alert is about."""
+    return [c for c in clinicians if c.user_id != user_id]
+
+
 def _recipients(clinicians: Iterable[Clinician], role: Any) -> list[AlertRecipient]:
     """The clinicians that have an address; the others cannot be paged and do not make a tier."""
     return [AlertRecipient(address=c.email, role=role, user_id=c.user_id, phone_e164=c.phone_e164)
@@ -817,6 +860,8 @@ def _patient_line(team: CareTeam | None) -> str:
     """The patient's identity, only with crisis-contact consent (D-12)."""
     if team is None:
         return "Patient identity unavailable (lookup failed)"
+    if not team.known:
+        return ACCOUNT_CLOSED
     if not team.crisis_contact_consent:
         return "Not shared (no crisis-contact consent)"
     parts = [_cut(team.display_name, _NAME_LENGTH), _cut(team.contact_email, _EMAIL_LENGTH),

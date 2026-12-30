@@ -66,10 +66,28 @@ jobs:
         run: |
           echo "images=$(python scripts/ci/build_images.py --list-json --all | python -c "import json,sys;print(json.dumps([i['name'] for i in json.load(sys.stdin)]))")" >> "$GITHUB_OUTPUT"
 
+  # A release is published only from a commit that CI has passed. CD runs no test itself, and CI does not run on tags.
+  ci-green:
+    name: CI passed for this commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require a green CI run of this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --status success --json event --jq 'map(select(.event != "pull_request")) | length')
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "::error::No green CI run for commit ${GITHUB_SHA}. Run CI on this commit, then run CD again."
+            exit 1
+          fi
+
   publish:
     name: Build & Push (${{ matrix.image }})
     runs-on: ubuntu-latest
-    needs: [plan]
+    needs: [plan, ci-green]
     if: github.event_name == 'push' || github.event.inputs.publish_images == 'true'
     strategy:
       fail-fast: false
@@ -131,8 +149,8 @@ jobs:
   deployment-manifest:
     name: Prepare Deployment Manifest
     runs-on: ubuntu-latest
-    needs: [plan, publish]
-    if: always() && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    needs: [plan, ci-green, publish]
+    if: always() && needs.ci-green.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
     steps:
       - uses: actions/checkout@v4
 
@@ -141,5 +159,8 @@ jobs:
           echo "### 🚀 CD Deployment Manifest" >> $GITHUB_STEP_SUMMARY
           echo "- **Release Tag**: \`${{ needs.plan.outputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Commit**: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Images Built & Tagged**: Available in GHCR under \`${{ env.REGISTRY }}/${{ github.repository_owner }}/solace-*\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Strict Overlay**: Verified against \`docker-compose.prod.yml\`" >> $GITHUB_STEP_SUMMARY
+          if [[ "${{ needs.publish.result }}" == "success" ]]; then
+            echo "- **Images Built & Tagged**: Available in GHCR under \`${{ env.REGISTRY }}/${{ github.repository_owner }}/solace-*\`" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Images**: not published by this run" >> $GITHUB_STEP_SUMMARY
+          fi

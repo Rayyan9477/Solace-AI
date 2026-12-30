@@ -17,6 +17,8 @@ import structlog
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_infrastructure.runtime import is_strict_environment
+
 logger = structlog.get_logger(__name__)
 
 ALLOW_SPECIAL_USE_TLDS_ENV = "USER_EMAIL_ALLOW_SPECIAL_USE_TLDS"
@@ -198,6 +200,31 @@ class EmailValidationConfig(BaseSettings):
     )
 
     model_config = SettingsConfigDict(env_prefix="USER_EMAIL_", env_file=".env", extra="ignore")
+
+
+class RegistrationConfig(BaseSettings):
+    """
+    Who may register.
+
+    Environment Variables:
+        REGISTRATION_ADMISSION: ``list``: only an address that an operator admitted with ``scripts.admissions`` gets an
+            account; ``open`` (the default): everybody does. Staging and production refuse to start with ``open``.
+    """
+
+    admission: Literal["list", "open"] = Field(default="open", description="Who may register: list or open")
+
+    model_config = SettingsConfigDict(env_prefix="REGISTRATION_", env_file=".env", extra="ignore")
+
+    def validate_for_environment(self, environment: str) -> None:
+        """
+        Refuse open registration in a strict environment: ``environment`` or the bare ``ENVIRONMENT`` is staging or
+        production (D-14).
+
+        Raises:
+            ValueError: naming the setting.
+        """
+        if self.admission != "list" and (is_strict_environment(environment) or is_strict_environment()):
+            raise ValueError("REGISTRATION_ADMISSION must be list in staging and production")
 
 
 def allow_special_use_tlds(value: str) -> tuple[str, ...]:

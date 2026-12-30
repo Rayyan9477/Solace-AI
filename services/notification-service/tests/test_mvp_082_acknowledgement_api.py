@@ -152,7 +152,9 @@ def _assert_link_headers(response) -> None:
     (AckOutcome.ALREADY_RESOLVED, "Alert already resolved", "This alert was already resolved."),
     (AckOutcome.EXPIRED, "Link not valid", "The alert was not acknowledged."),
     (AckOutcome.INVALID, "Link not valid", "The alert was not acknowledged."),
-    (AckOutcome.NOT_FOUND, "Link not valid", "The alert was not acknowledged.")], ids=[outcome.name for outcome in AckOutcome])  # a new outcome needs a line here
+    (AckOutcome.NOT_FOUND, "Link not valid", "The alert was not acknowledged."),
+    (AckOutcome.NEWER_CRISIS, "Link not valid", "The alert was not acknowledged."),
+    (AckOutcome.OWN_ALERT, "Link not valid", "The alert was not acknowledged.")], ids=[outcome.name for outcome in AckOutcome])  # a new outcome needs a line here
 def test_mvp_082_every_outcome_has_its_own_page_text(outcome, heading, text) -> None:
     page = render_result_page(outcome)
     assert _heading(page) == heading and text in page

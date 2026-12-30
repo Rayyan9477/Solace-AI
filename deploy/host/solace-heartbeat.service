@@ -1,0 +1,13 @@
+# Installed by `solace-host.sh first-start`. See heartbeat.py.
+[Unit]
+Description=Solace heartbeat for the watcher outside the host
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/solace/deploy/host/heartbeat.py
+StateDirectory=solace-heartbeat
+StateDirectoryMode=0700
+# done before the next one: a heartbeat that hangs is no heartbeat, and the alarms see that
+TimeoutStartSec=270

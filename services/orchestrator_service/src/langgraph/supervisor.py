@@ -361,7 +361,8 @@ class IntentClassifier:
         Ask the LLM for the intent (D-22). Its crisis call wins at any confidence; it cannot lower a keyword crisis.
 
         Never raises: when the LLM gives no answer in time, or none that can be read, the result is marked degraded.
-        The keywords stand then, unless the unreadable reply names a risk: that is a crisis.
+        The keywords stand then, unless the reply that is unreadable, was cut or was stopped names a risk: that is a
+        crisis.
         The log carries codes only, because a reply or an exception can quote the message.
         """
         keywords = IntentRefinement(keyword_intent, keyword_confidence)
@@ -380,27 +381,17 @@ class IntentClassifier:
                 self._settings.llm_timeout_seconds,
             )
         except LLMUnavailableError as e:
-            return self._llm_failed(keywords, e.reason)
+            return self._named_risk(self._llm_failed(keywords, e.reason), e.partial_text)
         except TimeoutError:
             return self._llm_failed(keywords, "timeout")
         except Exception as e:
             return self._llm_failed(keywords, "provider_error", type(e).__name__)
         answer = _read_answer(str(reply))
         if answer is None:
-            failed = self._llm_failed(keywords, "invalid_response")
-            risks = _risks_named_in(str(reply))
-            if not risks:
-                return failed
-            answer = IntentRefinement(IntentType.CRISIS_DISCLOSURE, _UNSTATED_CONFIDENCE, risks, failed.degraded)
+            return self._named_risk(self._llm_failed(keywords, "invalid_response"), str(reply))
 
         if answer.intent == IntentType.CRISIS_DISCLOSURE:
-            logger.warning(
-                "llm_intent_crisis",
-                keyword_intent=keyword_intent.value,
-                llm_confidence=answer.confidence,
-                categories=answer.crisis_categories,
-            )
-            return answer
+            return self._crisis(keyword_intent, answer)
 
         # LLM agrees with keyword classifier - boost confidence
         if answer.intent == keyword_intent:
@@ -422,6 +413,25 @@ class IntentClassifier:
             )
             return answer
         return keywords
+
+    @staticmethod
+    def _crisis(keyword_intent: IntentType, answer: IntentRefinement) -> IntentRefinement:
+        """``answer``, which says crisis, with its log line."""
+        logger.warning(
+            "llm_intent_crisis",
+            keyword_intent=keyword_intent.value,
+            llm_confidence=answer.confidence,
+            categories=answer.crisis_categories,
+        )
+        return answer
+
+    def _named_risk(self, failed: IntentRefinement, reply: str) -> IntentRefinement:
+        """``failed``, or a crisis when the reply that is no answer names a risk all the same."""
+        risks = _risks_named_in(reply)
+        if not risks:
+            return failed
+        return self._crisis(failed.intent, IntentRefinement(
+            IntentType.CRISIS_DISCLOSURE, _UNSTATED_CONFIDENCE, risks, failed.degraded))
 
     @staticmethod
     def _llm_failed(keywords: IntentRefinement, reason: str, error_type: str | None = None) -> IntentRefinement:

@@ -8,6 +8,7 @@ from services.shared.infrastructure import (
     LLM_SYSTEM_PROMPTS,
     get_llm_prompt,
 )
+from services.shared.infrastructure.prompt_context import crisis_prompt
 from .context_assembler import (
     ContextAssembler,
     ContextAssemblerSettings,
@@ -33,10 +34,6 @@ THERAPY_MODALITY_PROMPTS = {
 }
 
 
-# What the shared crisis prompt can name of the US resources; a user elsewhere cannot reach any of them.
-_US_CRISIS_NUMBERS = ("988", "741741", "911")
-
-
 def get_therapy_prompt(
     modality: str, is_crisis: bool = False, resources: list[dict[str, str]] | None = None
 ) -> str:
@@ -53,12 +50,7 @@ def get_therapy_prompt(
         System prompt string for the specified modality
     """
     if is_crisis:
-        prompt = get_llm_prompt("therapy_crisis")
-        if resources is None:
-            return prompt
-        kept = [line for line in prompt.splitlines() if not any(number in line for number in _US_CRISIS_NUMBERS)]
-        listed = [f"  - {resource['name']}: {resource['contact']}" for resource in resources]
-        return "\n".join([*kept, "- Provide these crisis resources, and name no other phone number:", *listed])
+        return crisis_prompt(resources)
     prompt_key = THERAPY_MODALITY_PROMPTS.get(modality.lower(), "therapy_general")
     return get_llm_prompt(prompt_key)
 

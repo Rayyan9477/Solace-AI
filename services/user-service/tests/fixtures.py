@@ -23,12 +23,14 @@ from src.domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
 from src.domain.value_objects import (
     UserRole,
     AccountStatus,
+    CareAssignment,
     ClinicianContact,
     ConsentRecord,
     ConsentType,
 )
 from src.infrastructure.repository import (
     AccountTokenRepository,
+    AddressNotAdmitted,
     UserRepository,
     UserPreferencesRepository,
     ConsentRepository,
@@ -59,6 +61,7 @@ class InMemoryUserRepository(UserRepository):
         self._users_by_email: dict[str, UUID] = {}
         self._assignments: dict[UUID, set[UUID]] = {}  # clinician_id -> set of patient_ids
         self._backup: set[UUID] = set()  # users.is_backup, which the User entity does not carry
+        self.admitted: set[str] = set()  # the addresses of registration_admissions, which holds blind indexes only
         self._lock = asyncio.Lock()
 
     async def save(self, user: User) -> User:
@@ -82,8 +85,11 @@ class InMemoryUserRepository(UserRepository):
         preferences_repository: UserPreferencesRepository,
         external_identity: Any = None,
         oauth_account_repository: Any = None,
+        admitted_only: bool = False,
     ) -> User:
         """Save a new user, their preferences and their link; a failure of a later part removes the others again."""
+        if admitted_only and user.email.lower() not in self.admitted:
+            raise AddressNotAdmitted
         saved = await self.save(user)
         try:
             await preferences_repository.save(preferences)
@@ -124,10 +130,12 @@ class InMemoryUserRepository(UserRepository):
         locale: str | None = None,
         avatar_url: str | None = None,
         bio: str | None = None,
+        phone_number: str | None = None,
     ) -> User:
         """Write the given profile columns."""
         given = {
             "display_name": display_name, "timezone": timezone, "locale": locale, "avatar_url": avatar_url, "bio": bio,
+            "phone_number": phone_number,
         }
         async with self._lock:
             user = self._live(user_id)
@@ -135,7 +143,7 @@ class InMemoryUserRepository(UserRepository):
                 raise EntityNotFoundError("User", user_id)
             for name, value in given.items():
                 if value is not None:
-                    setattr(user, name, value)
+                    setattr(user, name, None if name == "phone_number" and not value else value)
             user.updated_at = _now()
             return user.model_copy()
 
@@ -236,6 +244,7 @@ class InMemoryUserRepository(UserRepository):
                 return False
             times = (user.deleted_at, user.updated_at)
             self._users_by_email.pop(user.email.lower(), None)
+            self.admitted.discard(user.email.lower())
             user.soft_delete()
             if times[0] is not None:
                 user.deleted_at, user.updated_at = times
@@ -343,6 +352,14 @@ class InMemoryUserRepository(UserRepository):
                 self._assignments[clinician_id] = set()
             self._assignments[clinician_id].add(patient_id)
             return True
+
+    async def list_assignments(
+        self, *, clinician_id: UUID | None = None, patient_id: UUID | None = None, limit: int, offset: int = 0,
+    ) -> list[CareAssignment]:
+        """The assignments of a clinician or of a patient. The order here is that of the ids: no time is kept."""
+        found = sorted((c, p) for c, patients in self._assignments.items() for p in patients
+                       if c == clinician_id or (clinician_id is None and p == patient_id))
+        return [CareAssignment(c, p, datetime(2026, 1, 1, tzinfo=timezone.utc)) for c, p in found[offset:offset + limit]]
 
     async def delete_assignments_for_user(self, user_id: UUID) -> int:
         """Delete ALL assignment rows referencing the user (clinician OR patient)."""
@@ -786,6 +803,11 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
                     and self.now() - self.sent_at[request_id] >= delays[0]):
                 due.append(ErasureRepeat(request_id, request.user_id, self.reasons[request_id], count))
         return due
+
+    async def unconfirmed(self, age: timedelta) -> list[UUID]:
+        """The open requests older than ``age``."""
+        return [request_id for request_id, request in self._requests.items()
+                if request.status == "fanout" and self.now() - request.requested_at >= age]
 
     async def record_repeat(
         self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],

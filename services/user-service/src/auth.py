@@ -4,6 +4,8 @@ Solace-AI User Service - Authentication and Session Management.
 Handles user authentication workflows, session lifecycle, and token management.
 Integrates with JWT service for token operations.
 
+``AuthenticationService`` is no part of that: it is unused and waits for WS-12.13. A session begins in :func:`open_session`.
+
 Architecture Layer: Application
 Principles: Single Responsibility, Separation of Concerns
 """
@@ -1296,7 +1298,9 @@ class StepUpGuard:
 
 class AuthenticationService:
     """
-    High-level authentication service coordinating login/logout flows.
+    The sign-in path from before the second factor. Nothing in the service builds or calls it, and nothing may: it makes tokens
+    from a password alone, without a second factor, an audit row or the refresh rotation. Its deletion, with that of
+    :func:`create_authentication_service` and ``JWTService.refresh_access_token``, waits for the owner's word (WS-12.13).
 
     Integrates with:
     - JWTService for token operations
@@ -1608,7 +1612,7 @@ def create_authentication_service(
     jwt_service: Any | None = None,
     password_service: Any | None = None,
 ) -> AuthenticationService:
-    """Create authentication service instance."""
+    """Create the old sign-in path; unused, like the class, and waits for WS-12.13."""
     return AuthenticationService(
         session_manager=session_manager,
         jwt_service=jwt_service,

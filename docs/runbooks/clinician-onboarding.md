@@ -1,4 +1,4 @@
-# Runbook: clinician and admin onboarding
+# Runbook: clinician and admin onboarding, and who may register
 
 Only an operator creates CLINICIAN and ADMIN accounts, with a command inside the user-service container (D-13). No
 public route does it. Clinicians on the on-call roster get the crisis pages, so treat this as a safety procedure.
@@ -42,15 +42,17 @@ set_password_url=<frontend>/set-password?token=<token>
 
 ### An interrupted run
 
-Ctrl-C removes the unfinished account and exits 1. Press it once and wait for the last line. A second Ctrl-C abandons
-the removal and can leave the account behind.
+**Ctrl-C does not stop this command.** It ends only `docker compose exec` on the host: the command goes on in the container, to its
+end, and what it prints is lost, the link too. So read the address before you press Enter, and wait for the last line. After Ctrl-C there
+is no last line: do what the third point says.
 
 - "no account was created": rerun the command.
 - It names an account that may have been left behind, or says an account may exist: rerun the command. If the rerun
   exits 3, the account is there, but its link is lost. Follow "A lost or expired link", and check the on-call list in
   step 3, because that account can already be on it.
-- No last line, for example because the terminal closed: the command may still be running in the container. Wait a
-  minute, then do the same.
+- No last line, because of Ctrl-C or because the terminal closed: wait a minute, because the command is still running in the
+  container, and then rerun it as above. **Was the address or the name wrong?** Then do not only correct it: the account with the wrong
+  address exists by now, and with `--on-call` crisis pages go there. Look for it in the on-call list and take it off (step 3).
 
 If the two result lines were printed, the account is complete.
 
@@ -77,12 +79,18 @@ If the two result lines were printed, the account is complete.
 The clinician can ask for a new link themselves: "Forgot password" in the app, or
 `POST /api/v1/auth/password/forgot` with `{"email": "<the address of the account>"}`. It mails a link that works once, for
 30 minutes, and sets the first password as well. The answer is the same for every address, so if no mail comes, check the
-address with the clinician and look in the spam folder. Three mails an hour go to one address.
+address with the clinician and look in the spam folder. After three requests within an hour the next mail comes only when the
+last link has died, 30 minutes after it was sent at most: use the newest mail until then.
 
-Only if that mailbox cannot be reached any more, or the address was wrong, create a new account with another address of the
-clinician. Do that at once for a wrong address: crisis pages go to it. If the old account was on call, put the new one on
-call before you take the old one off (step 3); until then the old one still gets pages. Tell the engineering team about the
-unused account so that it can be removed.
+If the login refuses the new password right after a reset, somebody may be sending wrong passwords for that address: five of them
+lock the account for 30 minutes. The clinician resets again and logs in at once
+([known limits](../KNOWN-LIMITATIONS.md#28-data-and-accounts)).
+
+Only if that mailbox cannot be reached any more, or the address was wrong, the clinician needs a new account with another address.
+Prove who is asking first, with the checks 1 to 3 of [a lost second factor](#a-lost-second-factor): the new account gets their pages
+and patients. Then create a new account (step 1), without delay for a wrong address: crisis pages go to it. If the old account was
+on call, put the new one on call before you take the old one off (step 3); until then the old one still gets pages. Tell the
+engineering team about the unused account so that it can be removed.
 
 ## 3. On-call, backup and patients
 
@@ -96,11 +104,63 @@ authenticator app. If the admin cannot do that, crisis pages still go out to the
 | Put on call as a backup | the same with `{"on_call": true, "backup": true}` |
 | Take off call | the same with `{"on_call": false, "backup": false}` |
 | Assign a patient | `POST /api/v1/admin/assignments` `{"clinician_id": "...", "user_id": "..."}` |
+| End an assignment | `DELETE /api/v1/admin/assignments?clinician_id=...&user_id=...` |
+| See the patients of a clinician | `GET /api/v1/admin/assignments?clinician_id=...` |
+| See the clinicians of a patient | `GET /api/v1/admin/assignments?user_id=...` |
 | See who is on call | `GET /api/v1/users/on-call-clinicians` |
 
 Only an ACTIVE clinician can go on call or be assigned a patient. A patient's assigned clinicians are paged; without
 any, the on-call roster is, and without a roster, the fallback mailbox. After every change, read the on-call list and
-check that it still names at least two people. Put the replacement on call before you take anyone off.
+check that it still names at least one with `"backup": false` and one with `"backup": true`: the first is paged at once, the second when
+nobody answers. Without a backup the later pages go to the fallback mailbox alone. Put the replacement on call before you take anyone off.
+
+- **An answer with a `warning` instead of a plain 204** means that the change is made and that it took the last primary off call
+  (`NO_PRIMARY_ON_CALL`), or that the list could not be read (`ON_CALL_COVER_UNKNOWN`). Put a primary on call at once. The alert
+  [NoPrimaryOnCall](alerting.md#noprimaryoncall) says the same after 2 minutes.
+- **The end of an assignment counts at once:** the clinician's next request for the patient's data gets a 403, and the next crisis
+  page goes to the patient's other clinicians or to those on call. One thing stays: a clinician who acknowledged a crisis of the
+  patient in the last 72 hours still reaches the record for the rest of that time. A 404 with `ASSIGNMENT_NOT_FOUND` means that there
+  is no such assignment.
+- The lists have ids and dates only, 50 on a page. `limit` (100 at most) and `offset` turn the page while `has_more` is `true`.
+
+### A clinician who leaves
+
+1. Put the replacement on call, then take the clinician off call.
+2. List their patients, assign each one to somebody else first, and then end the old assignment. A patient without an assigned
+   clinician is covered by the people on call.
+3. The clinician deletes the account in the app. That is refused with `ON_CALL` while they are on call. If they cannot do it any more,
+   take the account over as [`compromised`](#a-lost-second-factor): that ends every session and makes the password unusable. No command
+   suspends an account.
+
+### A clinician with a new phone number
+
+The app refuses the change with 403 and `PHONE_SET_BY_OPERATOR`: whoever got into a session could otherwise move the number. An
+operator changes it with the command below. Until then pages still arrive, because they are emails, but the extra SMS (only with
+`SMS_ENABLED=true`) goes to the old number, so do it the same day.
+
+The clinic's own records need the new number too, because you call back on it before you reset
+[a lost second factor](#a-lost-second-factor). That makes this request worth as much as a reset to somebody who has the password:
+
+1. **Prove who is asking** before you write anything down. Call back on the old number, never on the new one or on a number from the request.
+   If the old number is not theirs any more, see them in person. In both cases a **second person** confirms it, as in point 3 of the reset.
+2. Only then write the new number into the records, with the date and who confirmed it, and strike the old one. From then on neither the old
+   number nor the number of the onboarding is good for a call back.
+3. Change it in the account. Take `USER_ID` from `GET /api/v1/users/on-call-clinicians`, which lists name, id and number, or from the
+   record of the onboarding, and compare the name there: the command prints no name. Without `--confirm` it changes nothing and shows
+   `role` and `on_call`: read them, then run it again with `--confirm`.
+
+   ```bash
+   docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.provision_clinician set-phone \
+     --user-id "<USER_ID>" --phone "+15555550100" --operator "<your operator name>"
+   ```
+
+   `result=changed` means that the next page uses the new number. Exit 1 says on the last line of stderr whether the number may be changed: run
+   it again, which does no harm. Exit 2 means a bad argument, or an id that is no clinician or admin: a patient sets their own number in
+   the app. The audit trail holds your operator name and the account, never the number.
+4. If the proof in point 1 fails, write nothing down, do not run the command and keep the old number. Somebody may have the password: ask
+   the clinician, in person, to set a new one.
+
+After a restore the account has the number of the restored time: run the command again for each number that the clinic's records show as newer.
 
 ## 4. Second factor
 
@@ -129,8 +189,9 @@ A reset leaves the account with its password alone until the new second factor i
 attacker who has that password. So **prove who is asking**, each time, also when you know the voice or are in a hurry:
 
 1. Hang up, or do not answer the message. Call back on a phone number that was **already on file** before the request: the
-   number of the account's onboarding, or the one that the clinic's own records have. **Never** use a number, a link or an
-   address from the request itself, or one that was changed in the last days.
+   one that the clinic's own records have, or the number of the account's onboarding, but that one only while no newer one was written
+   down. **Never** use a number, a link or an address from the request itself, a number that is struck, or one that was
+   written down in the last 14 days: then see them in person instead of the call.
 2. On that call, ask them to confirm the request, what was lost, and when.
 3. A **second person**, who is not the one asking and not you, confirms it: a supervisor of the clinician, or another operator
    who makes the same call. Write down who it was, and when, in the access record of your organisation. The audit trail holds
@@ -193,7 +254,11 @@ The audit rows count the links (`stores: oauth_accounts=<n>`):
 | 2 | Bad arguments. | Correct them and rerun. |
 | 3 | No such account. | Check the address with the clinician. |
 
-Press Ctrl-C once at most: a reset that has begun then still finishes and says so.
+**Do all the checks before `--confirm`: a reset cannot be called back.** Ctrl-C does not stop it. It ends only `docker compose exec` on
+the host, the reset goes on in the container to its end, and what it prints is lost. If you pressed it, or the terminal closed, wait a
+minute and run the command again without `--confirm`: `second_factor` says `no` when the reset is done. Then stay on the call and go on
+below, also when the reset was a mistake: until a new second factor is set up, the password alone opens the account. If somebody else may
+have the password, run it with `--reason compromised --confirm`. With `yes` it was not done, so begin again with the checks.
 
 **What the clinician does next,** while you are still on that call:
 
@@ -206,5 +271,48 @@ Press Ctrl-C once at most: a reset that has begun then still finishes and says s
 3. Keep the ten new recovery codes, not on the phone, and throw the old ones away.
 4. Confirm that they can see their patients, and put them on call again if you took them off.
 
-A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
-and can set a new second factor up in the app.
+A patient who lost their second factor gets the same checks and the same command. Call back on the number in the clinic's own records,
+never on the number in the patient's account: whoever is logged in can change that one. They then log in with the password alone,
+and can set a new second factor up in the app. Often "Forgot password" is enough and needs no operator: the first reset by email
+takes the second factor of a patient off, and the app says so. That of a clinician or an admin stays.
+
+## 5. Admit the people of the pilot
+
+Staging and production run with `REGISTRATION_ADMISSION=list` and refuse to start with `open`: only an address that an operator
+admitted gets an account, with a password or with Google. Everybody else gets the same answer as before, and no account and no mail.
+Admit nobody from a country without verified crisis resources
+([known limitations](../KNOWN-LIMITATIONS.md)). Clinicians and admins need no admission; step 1 makes their accounts.
+
+**Addresses never go on the command line.** Write them into a file, one on each line, that only you can read, or paste them into
+stdin and end with Ctrl-D. Keep the file outside the repository and off the host: the list in the database has no addresses, so
+your file is the only place that says who is who.
+
+```bash
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.admissions admit --addresses - --operator jane.doe < pilot.txt
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.admissions list
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.admissions withdraw --number 12 --operator jane.doe
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.admissions withdraw --addresses - --operator jane.doe < gone.txt
+```
+
+- `admit` prints for each `line` of your file its `number`. Write the numbers into your file. Running it again with the same file
+  changes nothing and prints the numbers again.
+- `list` shows each `number`, when and by whom it was admitted, and whether the address has an account.
+- **`withdraw` does not close an account.** It only stops a registration that has not happened yet. A line with `account=exists` says
+  that the person goes on. To close the account they delete it in the app; the operator's command `scripts.erase_accounts --user-id`
+  erases it for good. An address that is `not_on_the_list` shows its account too, a number does not: use the file of
+  addresses to ask again.
+- Somebody who registers while you withdraw the address either has the account by then, and the line says `account=exists`, or is
+  refused.
+- Whoever deletes their account is off the list too, and has to be admitted again before they can come back.
+- One line that is no address stops the whole run, and nothing is changed. Every change is in the audit trail with your operator name
+  and the number.
+- Google: admit the address of the Google account that the person will use.
+
+| Exit code | Meaning | Action |
+|---|---|---|
+| 0 | Done, or nothing to do. | Read `result`: `admitted`, `already_admitted`, `withdrawn` or `not_on_the_list`. |
+| 1 | Failed or interrupted; the last stderr line says why. | The lines that were printed are done. Run it again. |
+| 2 | Bad arguments, or a line that is no address. | Correct it and rerun. |
+
+**A person says that no mail came.** They got the same answer as everybody. Compare the address with your file, letter by letter, and
+admit the right one; then they register again.

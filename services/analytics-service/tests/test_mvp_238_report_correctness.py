@@ -260,7 +260,6 @@ async def test_the_session_average_is_over_the_sessions_that_have_a_duration(
     (ReportType.SESSION_SUMMARY, "Session Overview", "completion_rate", None),
     (ReportType.SAFETY_OVERVIEW, "Safety Overview", "crisis_rate", None),
     (ReportType.COMPLIANCE_AUDIT, "Safety Compliance", "escalation_rate", "escalation_rate_pct"),
-    (ReportType.COMPLIANCE_AUDIT, "Regulatory Compliance Status", "escalation_protocol_adherence", None),
 ])
 async def test_a_rate_of_nothing_has_no_value(report_service, report_type, title, rate, in_summary) -> None:
     report = await _report(report_service, report_type)

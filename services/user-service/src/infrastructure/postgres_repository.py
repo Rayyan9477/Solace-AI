@@ -48,6 +48,7 @@ from ..domain.entities import User, UserPreferences
 from ..domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
 from ..domain.value_objects import (
     AccountStatus,
+    CareAssignment,
     ClinicianContact,
     ConsentRecord,
     ConsentType,
@@ -58,6 +59,7 @@ from .oauth_account_repository import OAuthAccountRepository
 from .repository import (
     AccountTokenPurpose,
     AccountTokenRepository,
+    AddressNotAdmitted,
     ConsentRepository,
     DuplicateEntityError,
     EntityNotFoundError,
@@ -140,6 +142,19 @@ USER_INSERT_SQL = """
     )
     RETURNING *
 """
+
+# The same for an address on the list only (WS-14.F7). One statement, so that a refusal takes as long as a known address and
+# stores nothing. Row level security shows it the one row that ADMISSION_SCOPE_SQL names. That statement also locks the
+# address until the commit, against ADMISSION_WITHDRAWAL_LOCK_SQL. The EXISTS alone would miss a withdrawal that is not
+# committed yet, and the withdrawal would miss the new account. A lock on the row itself needs UPDATE, which is revoked.
+ADMISSION_SCOPE_SQL = ("SELECT set_config('app.admission_email_hash', $1::text, true), "
+                       "pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
+ADMISSION_WITHDRAWAL_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))"
+_USER_VALUES = USER_INSERT_SQL.split("VALUES (")[1].split(")")[0]
+ADMITTED_USER_INSERT_SQL = USER_INSERT_SQL.replace(f"VALUES ({_USER_VALUES})", f"""
+    SELECT {_USER_VALUES.replace("$22", "$22::varchar")}
+    WHERE EXISTS (SELECT 1 FROM {{schema}}.registration_admissions WHERE email_hash = $22::varchar)
+""")
 
 # The CASE reads the stored status, so a suspension made since the caller's read stays.
 MARK_EMAIL_VERIFIED_SQL = """
@@ -263,12 +278,17 @@ class PostgresUserRepository(UserRepository):
         preferences_repository: UserPreferencesRepository,
         external_identity: ExternalIdentity | None = None,
         oauth_account_repository: OAuthAccountRepository | None = None,
+        admitted_only: bool = False,
     ) -> User:
         """Save a new user, their preferences and their link in one transaction; ``preferences_repository`` is not used."""
         values = _user_insert_args(user)
         try:
             async with ConnectionPoolManager.transaction(self._pool_name) as conn:
-                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *values)
+                if admitted_only:
+                    await conn.execute(ADMISSION_SCOPE_SQL, values[-1])
+                insert = ADMITTED_USER_INSERT_SQL if admitted_only else USER_INSERT_SQL
+                if await conn.fetchrow(insert.format(schema=self._schema), *values) is None:
+                    raise AddressNotAdmitted
                 await conn.fetchrow(
                     PREFERENCES_INSERT_SQL.format(schema=self._schema),
                     *_preferences_insert_args(preferences),
@@ -334,6 +354,7 @@ class PostgresUserRepository(UserRepository):
         locale: str | None = None,
         avatar_url: str | None = None,
         bio: str | None = None,
+        phone_number: str | None = None,
     ) -> User:
         """Write the given profile columns in PostgreSQL.
 
@@ -342,9 +363,11 @@ class PostgresUserRepository(UserRepository):
         """
         codec = get_phi_codec()
         plain = {"timezone": timezone, "locale": locale, "avatar_url": avatar_url}
-        pii = {"display_name": display_name, "bio": bio}
+        pii = {"display_name": display_name, "bio": bio, "phone_number": phone_number}
         columns = {name: value for name, value in plain.items() if value is not None}
         pii = {name: value for name, value in pii.items() if value is not None}
+        if phone_number == "":
+            pii["phone_number"] = None
         read = f"""
             SELECT id, encryption_key_id, {", ".join(USER_PII_FIELDS)} FROM {self._table}
             WHERE id = $1 AND deleted_at IS NULL
@@ -462,12 +485,18 @@ class PostgresUserRepository(UserRepository):
     async def anonymize(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> bool:
         """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``.
 
-        The old ``email_hash`` goes too: it would keep the erased address linkable and stop it from registering.
+        The old ``email_hash`` goes too: it would keep the erased address linkable and stop it from registering. For the
+        same reason the address leaves the list of those that may register (WS-14.F7), which only the user themself may do:
+        a caller with ``conn`` acts as the user.
         """
         codec = get_phi_codec()
         scrubbed = _encrypted(codec, user_id, {
             "email": f"deleted_{user_id}@deleted.solace-ai.com", "display_name": "Deleted User"})
         query = f"""
+            WITH admission AS (
+                DELETE FROM {self._schema}.registration_admissions
+                WHERE email_hash = (SELECT email_hash FROM {self._table} WHERE id = $1)
+            )
             UPDATE {self._table} SET
                 email = $3,
                 email_hash = $4,
@@ -488,9 +517,10 @@ class PostgresUserRepository(UserRepository):
             RETURNING id
         """
         change = self._change if conn is None else conn.fetchrow
-        return await change(
-            query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
-            scrubbed["display_name"], codec.active_key_id) is not None
+        with acting_as_user(user_id):
+            return await change(
+                query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
+                scrubbed["display_name"], codec.active_key_id) is not None
 
     async def anonymize_with_links(
         self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository | None = None,
@@ -620,6 +650,20 @@ class PostgresUserRepository(UserRepository):
         async with self._acquire() as conn:
             result = await conn.execute(query, clinician_id, patient_id)
             return result == "DELETE 1"
+
+    async def list_assignments(
+        self, *, clinician_id: UUID | None = None, patient_id: UUID | None = None, limit: int, offset: int = 0,
+    ) -> list[CareAssignment]:
+        """The assignments of a clinician or of a patient from PostgreSQL, the oldest first."""
+        column, person = ("clinician_id", clinician_id) if clinician_id is not None else ("patient_id", patient_id)
+        query = f"""
+            SELECT clinician_id, patient_id, assigned_at FROM {self._schema}.clinician_patient_assignments
+            WHERE {column} = $1
+            ORDER BY assigned_at, id
+            LIMIT $2 OFFSET $3
+        """
+        async with self._acquire() as conn:
+            return [CareAssignment(**dict(row)) for row in await conn.fetch(query, person, limit, offset)]
 
     async def delete_assignments_for_user(self, user_id: UUID) -> int:
         """Delete ALL assignment rows referencing a user (GDPR / REV-17).
@@ -1209,6 +1253,15 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
         async with self._transaction() as conn:
             rows = await conn.fetch(query, delays[0], list(delays), finished_since)
         return [ErasureRepeat(row["id"], row["user_id"], row["reason"], row["repeat_count"]) for row in rows]
+
+    async def unconfirmed(self, age: timedelta) -> list[UUID]:
+        """The open requests older than ``age``, by the clock of the database."""
+        query = """
+            SELECT id FROM public.erasure_requests
+            WHERE status = 'fanout' AND requested_at <= now() - $1::interval ORDER BY requested_at
+        """
+        async with self._transaction() as conn:
+            return [row["id"] for row in await conn.fetch(query, age)]
 
     async def record_repeat(
         self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],

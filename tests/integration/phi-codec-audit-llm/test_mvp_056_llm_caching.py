@@ -50,7 +50,7 @@ async def test_mvp_056_cache_namespace_is_per_user():
 
         async def create(**_request):
             content = f"r:{kwargs.get('cache_namespace')}"
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")])
 
         return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
@@ -74,7 +74,7 @@ def _recording_factory(created, closed):
         ns = kwargs.get("cache_namespace")
 
         async def create(**_request):
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f"r:{ns}"))])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f"r:{ns}"), finish_reason="stop")])
 
         async def close():
             closed.append(ns)

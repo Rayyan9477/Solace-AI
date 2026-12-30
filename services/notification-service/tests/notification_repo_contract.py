@@ -24,6 +24,13 @@ async def open_episode(episodes, clock, *, user=None, level="CRITICAL", turn=Non
     return ep
 
 
+async def update_sent(episodes, alert_id, at) -> bool:
+    """An update that was sent for the acknowledgement that the episode has now."""
+    ep = await episodes.get(alert_id)
+    return await episodes.mark_update_sent(alert_id, now=at, acknowledged_at=ep.acknowledged_at,
+                                           acknowledged_by=ep.acknowledged_by)
+
+
 async def check_claim_is_idempotent_per_recipient_and_page(episodes, deliveries, clock) -> None:
     ep = await open_episode(episodes, clock)
     key = dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id)
@@ -235,7 +242,7 @@ async def check_save_writes_only_the_decision(episodes, deliveries, clock) -> No
     await episodes.claim_repage(ep.alert_id, expected_repage_count=0, now=clock())
     clinician, acked_at = uuid4(), clock()
     await episodes.acknowledge(ep.alert_id, clinician_id=clinician, now=acked_at)
-    await episodes.mark_update_sent(ep.alert_id, now=acked_at)
+    await update_sent(episodes, ep.alert_id, acked_at)
     clock.advance(60)
     stale = replace(ep, first_detected_at=clock(), opened_at=clock(), last_event_at=clock(), pages_requested=2,
                     correlation_ids=[*ep.correlation_ids, turn], sources=["safety-service", "orchestrator-service"],
@@ -576,14 +583,14 @@ async def check_owed_updates_are_listed_until_one_is_sent(episodes, deliveries, 
     for episode in (late, early, quiet, resolved):
         await acknowledged(episodes, clock, episode)
     assert await owed() == []                                                     # no detection since the acknowledgement
+    await episodes.resolve(resolved.alert_id, clinician_id=uuid4(), now=clock())
     for episode in (early, late, resolved, still_open):
         clock.advance(10)
         await detected(episode, clock())
-    await episodes.resolve(resolved.alert_id, clinician_id=uuid4(), now=clock())
     assert await owed() == [early.alert_id, late.alert_id]                         # the longest waiting first
     assert len(await episodes.owed_updates(window_seconds=window, limit=1)) == 1
     sent_at = clock()
-    await episodes.mark_update_sent(early.alert_id, now=sent_at)
+    await update_sent(episodes, early.alert_id, sent_at)
     assert await owed() == [late.alert_id]
     clock.advance(window)
     await detected(early, sent_at + timedelta(seconds=window))
@@ -820,7 +827,181 @@ async def check_after_a_rise_the_earlier_clinician_is_recorded_again(episodes, d
             assert await episodes.get(ep.alert_id) == replace(stored, acknowledged_by=now_there)
 
 
-CHECKS = [check_after_a_rise_the_earlier_clinician_is_recorded_again, check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
+async def newer_crisis(episodes, clock, ep: CrisisEpisode) -> None:
+    """What the pager does for a further detection at the same level: only the time of the last event moves."""
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, ep.user_id)
+        await episodes.save(tx, replace(await episodes.latest_for_user(tx, ep.user_id), last_event_at=clock()))
+
+
+async def _not_resolved(episodes, clock, ep: CrisisEpisode, outcome: AckOutcome, **shown) -> None:
+    """The refusal carries what the caller has to look at, as it was under the lock, and changes nothing."""
+    before = await episodes.get(ep.alert_id)
+    refused = await episodes.resolve(ep.alert_id, clinician_id=uuid4(), now=clock(), **shown)
+    assert (refused.outcome, await episodes.get(ep.alert_id)) == (outcome, before)
+    assert (refused.alert_id, refused.user_id, refused.max_level, refused.status, refused.last_event_at) == (
+        ep.alert_id, ep.user_id, before.max_level, before.status, before.last_event_at)
+
+
+async def check_a_rise_that_nobody_acknowledged_is_not_resolved(episodes, deliveries, clock) -> None:
+    """WS-13.F10: resolving ends every page, so it closes what was acknowledged and never a later rise."""
+    acked, never = [await open_episode(episodes, clock, level="HIGH") for _ in range(2)]
+    await episodes.acknowledge(acked.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
+    for ep in (never, acked):  # in the same moment: a rise is one whatever the clocks of two replicas say
+        await raise_level(episodes, clock, ep)
+        await _not_resolved(episodes, clock, ep, AckOutcome.EXPIRED, shown_level="HIGH")
+        for shown in ({}, {"shown_level": "CRITICAL"}, {"crisis_at": clock()}):  # knowing it does not acknowledge it
+            await _not_resolved(episodes, clock, ep, AckOutcome.NEWER_CRISIS, **shown)
+        clock.advance(60)
+        await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="CRITICAL")
+        done = await episodes.resolve(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="CRITICAL")
+        assert (done.outcome, done.at) == (AckOutcome.RESOLVED, clock())
+
+
+async def check_an_open_alert_with_a_further_crisis_is_acknowledged_first(episodes, deliveries, clock) -> None:
+    ep, single = await open_episode(episodes, clock), await open_episode(episodes, clock)
+    clock.advance(60)
+    await newer_crisis(episodes, clock, ep)
+    await _not_resolved(episodes, clock, ep, AckOutcome.NEWER_CRISIS, shown_level="CRITICAL")
+    await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock())
+    for each in (ep, single):  # one crisis that the caller knows needs no acknowledgement before
+        await episodes.claim_repage(each.alert_id, expected_repage_count=0, now=clock())
+        done = await episodes.resolve(each.alert_id, clinician_id=uuid4(), now=clock(), shown_level="CRITICAL")
+        assert done.outcome == AckOutcome.RESOLVED
+
+
+async def check_a_newer_crisis_at_the_same_level_is_resolved_only_by_its_time(episodes, deliveries, clock) -> None:
+    ep = await open_episode(episodes, clock, level="HIGH")
+    await episodes.acknowledge(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH")
+    clock.advance(60)
+    await newer_crisis(episodes, clock, ep)
+    first = clock()
+    await _not_resolved(episodes, clock, ep, AckOutcome.NEWER_CRISIS, shown_level="HIGH")
+    clock.advance(1)
+    await update_sent(episodes, ep.alert_id, clock())  # a mail that was accepted was not read yet
+    await newer_crisis(episodes, clock, ep)
+    for seen in (None, first, clock() + timedelta(days=1)):
+        await _not_resolved(episodes, clock, ep, AckOutcome.NEWER_CRISIS, shown_level="HIGH", crisis_at=seen)
+    await _not_resolved(episodes, clock, ep, AckOutcome.EXPIRED, shown_level="CRITICAL", crisis_at=clock())
+    # a browser keeps milliseconds only
+    done = await episodes.resolve(ep.alert_id, clinician_id=uuid4(), now=clock(), shown_level="HIGH",
+                                  crisis_at=clock() - timedelta(microseconds=999))
+    assert done.outcome == AckOutcome.RESOLVED
+
+
+async def check_nobody_closes_the_alert_about_themselves(episodes, deliveries, clock) -> None:
+    """WS-13.F10: whatever the status is, also as an admin, who has no ``clinician_id``."""
+    ep = await open_episode(episodes, clock, level="HIGH")
+    async def refused_all() -> None:
+        before = await episodes.get(ep.alert_id)
+        for answer in (await episodes.acknowledge(ep.alert_id, clinician_id=ep.user_id, now=clock(), shown_level="HIGH"),
+                       await episodes.acknowledge(ep.alert_id, clinician_id=None, caller_id=ep.user_id, now=clock()),
+                       await episodes.acknowledge(ep.alert_id, clinician_id=ep.user_id, now=clock(), shown_level="CRITICAL"),
+                       await episodes.resolve(ep.alert_id, clinician_id=ep.user_id, now=clock())):
+            assert (answer.outcome, answer.alert_id, answer.user_id) == (AckOutcome.OWN_ALERT, ep.alert_id, ep.user_id)
+        assert await episodes.get(ep.alert_id) == before
+    await refused_all()
+    await acknowledged(episodes, clock, ep)  # by link: the place for a name is free, and it is not theirs
+    await refused_all()
+    somebody = uuid4()
+    named = await episodes.acknowledge(ep.alert_id, clinician_id=somebody, caller_id=somebody, now=clock())
+    assert named.outcome == AckOutcome.ACKNOWLEDGED
+    await episodes.resolve(ep.alert_id, clinician_id=somebody, now=clock())
+    await refused_all()
+
+
+async def check_an_update_from_before_the_acknowledgement_covers_nothing_after_it(episodes, deliveries, clock) -> None:
+    """WS-13.F10: it went to who had the alert then."""
+    risen, by_link = await open_episode(episodes, clock, level="HIGH"), await open_episode(episodes, clock)
+    async def owed(ep: CrisisEpisode) -> bool:
+        return ep.alert_id in {e.alert_id for e in await episodes.owed_updates(window_seconds=900, limit=EVERYTHING)}
+    await episodes.acknowledge(risen.alert_id, clinician_id=uuid4(), now=clock())
+    await acknowledged(episodes, clock, by_link)
+    for ep in (risen, by_link):
+        clock.advance(60)
+        await newer_crisis(episodes, clock, ep)
+        assert await owed(ep)
+        clock.advance(1)
+        await update_sent(episodes, ep.alert_id, clock())
+        assert not await owed(ep)
+    clock.advance(60)
+    await raise_level(episodes, clock, risen)
+    clock.advance(60)
+    await episodes.acknowledge(risen.alert_id, clinician_id=uuid4(), now=clock())
+    assert not await owed(risen)  # nothing happened since
+    clock.advance(60)
+    await newer_crisis(episodes, clock, risen)
+    assert await owed(risen)
+    # Who signs in after a link was told nothing yet, not even what the update before said. Only once.
+    await episodes.acknowledge(by_link.alert_id, clinician_id=uuid4(), now=clock())
+    assert await owed(by_link)
+    await update_sent(episodes, by_link.alert_id, clock())
+    await episodes.acknowledge(by_link.alert_id, clinician_id=uuid4(), now=clock())
+    assert not await owed(by_link)
+
+
+async def check_an_update_is_recorded_only_for_the_acknowledgement_it_was_sent_for(episodes, deliveries, clock) -> None:
+    """WS-13.F10: somebody signs in, or acknowledges a rise, between the send and its record."""
+    by_link, risen = await open_episode(episodes, clock), await open_episode(episodes, clock, level="HIGH")
+    async def mark(sent_for: CrisisEpisode) -> bool:
+        clock.advance(1)
+        return await episodes.mark_update_sent(sent_for.alert_id, now=clock(), acknowledged_at=sent_for.acknowledged_at,
+                                               acknowledged_by=sent_for.acknowledged_by)
+    async def owed(ep: CrisisEpisode) -> bool:
+        return ep.alert_id in {e.alert_id for e in await episodes.owed_updates(window_seconds=900, limit=EVERYTHING)}
+    await acknowledged(episodes, clock, by_link)
+    await episodes.acknowledge(risen.alert_id, clinician_id=(first := uuid4()), now=clock())
+    for ep in (by_link, risen):
+        clock.advance(60)
+        await newer_crisis(episodes, clock, ep)
+    for_link, for_first = await episodes.get(by_link.alert_id), await episodes.get(risen.alert_id)
+    await episodes.acknowledge(by_link.alert_id, clinician_id=uuid4(), now=clock())  # the time stays, the name is new
+    await raise_level(episodes, clock, risen)
+    clock.advance(1)
+    await episodes.acknowledge(risen.alert_id, clinician_id=first, now=clock())       # the name stays, the time is new
+    for ep, sent_for in ((by_link, for_link), (risen, for_first)):
+        before = await episodes.get(ep.alert_id)
+        assert await mark(sent_for) is False and await episodes.get(ep.alert_id) == before
+    assert await owed(by_link)
+    clock.advance(60)
+    await newer_crisis(episodes, clock, risen)
+    assert await owed(risen)
+    for ep in (by_link, risen):
+        assert await mark(await episodes.get(ep.alert_id)) is True and not await owed(ep)
+        assert (await episodes.get(ep.alert_id)).last_update_sent_at == clock()
+    assert await mark(replace(by_link, alert_id=uuid4())) is False
+
+
+async def check_ended_links_are_deleted_in_steps_and_valid_ones_stay(episodes, deliveries, clock) -> None:
+    """WS-13.F10: a used link ends when it is used, any other one when it expires."""
+    ep, taken = await open_episode(episodes, clock), await open_episode(episodes, clock)
+    async def link(ttl_seconds: int) -> str:
+        return await episodes.issue_ack_token(ep.alert_id, recipient_hash="b" * 64, now=clock(), ttl_seconds=ttl_seconds)
+    async def answer(raw: str) -> AckOutcome:
+        return (await episodes.acknowledge_with_token(raw, now=clock())).outcome
+    expired, also_expired, later, valid = await link(60), await link(60), await link(61), await link(30 * 86_400)
+    used = await episodes.issue_ack_token(taken.alert_id, recipient_hash="b" * 64, now=clock(), ttl_seconds=30 * 86_400)
+    assert await answer(used) == AckOutcome.ACKNOWLEDGED
+    clock.advance(60)
+    async def purge(limit: int) -> int:
+        return await episodes.purge_ack_tokens(ended_before=clock(), limit=limit)
+    assert await purge(1) == 1
+    while await purge(1000):
+        pass
+    assert [await answer(raw) for raw in (expired, also_expired, used)] == [AckOutcome.INVALID] * 3
+    clock.advance(1)
+    assert (await answer(later), await answer(valid)) == (AckOutcome.EXPIRED, AckOutcome.ACKNOWLEDGED)
+    assert (await episodes.get(taken.alert_id)).status == "acknowledged"
+
+
+CHECKS = [check_a_rise_that_nobody_acknowledged_is_not_resolved,
+          check_an_open_alert_with_a_further_crisis_is_acknowledged_first,
+          check_a_newer_crisis_at_the_same_level_is_resolved_only_by_its_time,
+          check_nobody_closes_the_alert_about_themselves,
+          check_an_update_from_before_the_acknowledgement_covers_nothing_after_it,
+          check_an_update_is_recorded_only_for_the_acknowledgement_it_was_sent_for,
+          check_ended_links_are_deleted_in_steps_and_valid_ones_stay,
+          check_after_a_rise_the_earlier_clinician_is_recorded_again, check_an_admin_who_acknowledges_leaves_the_place_for_a_clinician,
           check_an_admin_after_a_link_changes_nothing, check_an_admin_must_have_seen_the_level_too,
           check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,

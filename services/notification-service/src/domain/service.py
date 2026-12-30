@@ -46,6 +46,9 @@ logger = structlog.get_logger(__name__)
 
 # How long a send waits for each write of its delivery record. The caller of the send endpoints gives up after 10 s.
 RECORD_TIMEOUT_SECONDS = 2.0
+# When the last attempt of a send ends, counted from its beginning. The record comes after it, so the caller has its
+# answer before those 10 s, and no later attempt can deliver what it was told has failed.
+SEND_DEADLINE_SECONDS = 7.0
 
 
 class NotificationPriority(str, Enum):
@@ -325,14 +328,16 @@ class NotificationService:
         subject_user_id: UUID | None,
     ) -> DeliveryResult:
         """Deliver to one channel and keep one record of it: codes, ids and times, never the address or the body."""
+        begun = time.monotonic()
         if self._deliveries is None:
-            return await self._deliver_to_channel(channel_type, recipient, rendered, metadata)
+            return await self._deliver_to_channel(channel_type, recipient, rendered, metadata, SEND_DEADLINE_SECONDS)
         claim: DeliveryClaim | None = await self._record(self._deliveries.claim(
             kind=kind, channel=channel_type.value, template_id=rendered.template_type.value,
             subject_user_id=subject_user_id))
         started = time.monotonic()
         try:
-            result = await self._deliver_to_channel(channel_type, recipient, rendered, metadata)
+            result = await self._deliver_to_channel(channel_type, recipient, rendered, metadata,
+                                                    SEND_DEADLINE_SECONDS - (started - begun))
         except Exception as exc:
             logger.error("notification_delivery_exception",
                        request_id=metadata["request_id"], error_type=type(exc).__name__)
@@ -362,8 +367,9 @@ class NotificationService:
         recipient: str,
         rendered: RenderedTemplate,
         metadata: dict[str, Any],
+        timeout_seconds: float,
     ) -> DeliveryResult:
-        """Deliver notification to a specific channel."""
+        """Deliver notification to a specific channel, with all its attempts, within ``timeout_seconds``."""
         channel = self._channels.get_channel(channel_type)
         if channel is None or not channel.is_available:
             error = "ChannelNotConfigured" if channel is None else "ChannelUnavailable"
@@ -376,6 +382,7 @@ class NotificationService:
             body=rendered.body,
             html_body=rendered.html_body,
             metadata=metadata,
+            total_timeout_seconds=timeout_seconds,
         )
 
     async def send_email(

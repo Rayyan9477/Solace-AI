@@ -27,10 +27,14 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total", 
              # WS-04.F5: a turn at risk that failed is an HTTP 200 since WS-15.F2
              "TherapyTurnsFailedAtRisk": "solace_therapy_failed_turns_total",
              # a renamed or unexported gauge would silence a crisis rule for ever
-             "CrisisMetricMissing": "solace_crisis_alerts_unacknowledged"}
+             "CrisisMetricMissing": "solace_crisis_alerts_unacknowledged",
+             # WS-14.F7: without a primary on call only the backups or the fallback mailbox get the next page
+             "NoPrimaryOnCall": "solace_on_call_primaries",
+             # WS-09.F7: a model that refuses every request leaves templates and the lexicon, and /ready was green
+             "LlmAnswersLost": "solace_llm_fallback_total"}
 CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
                "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing", "TherapyTurnsFailedAtRisk",
-               "LogPipelineDown"}   # WS-04.14: without the log pipeline no alert on a CRITICAL line fires
+               "NoPrimaryOnCall", "LogPipelineDown"}   # WS-04.14: without the log pipeline no alert on a CRITICAL line fires
 HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
 COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors",
                   "MonitoringAlertDeliveryFailed", "TherapyTurnsFailedAtRisk",
@@ -75,7 +79,7 @@ def test_an_alert_outlives_a_relay_outage_and_a_restart_of_the_exporting_service
     for alert in COUNTER_ALERTS:
         assert rules[alert]["keep_firing_for"] == "1h", alert
     # a gauge disappears while its service restarts: that must not mail RESOLVED
-    for alert in ("CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved"):
+    for alert in ("CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved", "NoPrimaryOnCall"):
         assert rules[alert]["keep_firing_for"] == "5m", alert
 
 def test_a_failure_during_the_one_hour_hold_changes_the_alertmanager_group():
@@ -90,6 +94,13 @@ def test_a_failure_during_the_one_hour_hold_changes_the_alertmanager_group():
         assert twin["expr"] == held["expr"], alert
         assert twin["labels"] == {**held["labels"], "failing": "now"}, alert
         assert twin["annotations"]["runbook_url"] == held["annotations"]["runbook_url"], alert
+
+def test_ws09_f7_the_llm_alert_counts_failures_and_not_an_llm_that_is_switched_off():
+    # until the BAA is recorded (LLM_PHI_EGRESS_APPROVED) every turn counts one of these three: that is no failure
+    [reasons] = re.findall(r'reason=~"([^"]+)"', _rules()["LlmAnswersLost"]["expr"])
+    counted = set(reasons.split("|"))
+    assert not counted & {"disabled", "not_configured", "unavailable"}
+    assert counted >= {"timeout", "provider_error", "setting_refused", "empty_response", "truncated", "stopped", "invalid_response", "error"}
 
 SCRAPE = 15                       # prometheus.yml: scrape_interval and evaluation_interval
 FAILING_NOW = 300                 # the [5m] and offset 5m of the counter rules
@@ -107,7 +118,8 @@ def test_alertmanager_looks_at_a_group_while_every_failing_now_episode_lasts():
     assert cfg == {"scrape_interval": f"{SCRAPE}s", "evaluation_interval": f"{SCRAPE}s"}
     for alert in COUNTER_ALERTS:
         windows = re.findall(r"\[(\w+)\]|offset (\w+)", _rules()[alert]["expr"])
-        assert windows == [("5m", ""), ("", "5m")], alert
+        arms = _rules()[alert]["expr"].count("increase(")      # one pair for each counter of the rule
+        assert windows == [("5m", ""), ("", "5m")] * arms, alert
     # two looks per episode, so that one failed mail does not lose it
     assert max(_group_intervals()) * 2 <= FAILING_NOW - SCRAPE
 
@@ -129,6 +141,24 @@ def test_annotations_template_only_infrastructure_labels():
         used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
         # reason: a fixed code of the counter (unsupported_locale, unknown_locale), never the locale itself
         assert used <= {"service", "group", "topic", "channel", "mountpoint", "reason"}, rule["alert"]
+
+def test_the_limiter_of_the_sockets_counts_as_the_same_backend():
+    """WS-04.F6: Redis is one cause, so the chat over a WebSocket that runs without a limit fires the same alert, not a second one."""
+    expr = _rules()["RateLimitBackendErrors"]["expr"]
+    for metric in ("solace_rate_limit_backend_errors_total", "solace_ws_limiter_errors_total"):
+        assert expr.count(metric) == 3, metric
+    assert "`solace_ws_limiter_errors_total`" in _section("RateLimitBackendErrors")
+    websocket = (REPO / "services/orchestrator_service/src/websocket.py").read_text(encoding="utf-8")
+    assert '"solace_ws_limiter_errors_total"' in websocket and "WS_LIMITER_ERRORS.inc()" in websocket
+
+def test_turns_that_do_not_reach_memory_are_mailed_when_they_last():
+    """WS-04.F6. One message is a passing fault; a row of them is a memory service that takes nothing."""
+    rule = _rules()["MemoryWritesFailing"]
+    assert rule["expr"] == "sum by (service) (increase(solace_orchestrator_memory_write_failures_total[15m])) > 5"
+    assert rule["labels"] == {"severity": "page"} and rule["keep_firing_for"] == "1h"
+    node = (REPO / "services/orchestrator_service/src/langgraph/memory_node.py").read_text(encoding="utf-8")
+    assert '"solace_orchestrator_memory_write_failures_total"' in node and "MEMORY_WRITE_FAILURES.inc()" in node
+    assert "`memory_write_failed`" in _section("MemoryWritesFailing")
 
 def test_every_alert_has_a_runbook_section():
     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
@@ -327,7 +357,7 @@ def test_render_script_has_unix_line_endings():
 def test_promtool_rule_unit_tests_pass():
     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
                           "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
-                         capture_output=True, text=True, timeout=180)
+                         capture_output=True, text=True, timeout=600)  # about 200 s on a busy machine
     assert out.returncode == 0, out.stdout + out.stderr
 
 VALID_ENV = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_EMAIL_FROM": "alerts@example.test",

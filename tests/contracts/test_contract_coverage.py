@@ -53,6 +53,7 @@ CHAT_BODY = {"response": "example reply", "thread_id": THREAD, "session_id": SES
 FOREIGN_BODY = {"error": {"code": "THREAD_NOT_FOUND", "message": "Thread not found", "request_id": "example-request"}}
 HISTORY_BODY = {"thread_id": THREAD, "messages": [{"role": "user", "content": "example message"}], "message_count": 1,
                 "last_activity": "2026-01-01T00:00:00+00:00"}
+CONSENT_BODY = {"error": {"code": "CONSENT_REQUIRED", "message": "Consent is missing", "request_id": "example-request"}}
 ABSENT = object()  # as a value in the tables below: the key is left out
 
 
@@ -179,7 +180,10 @@ def test_only_a_real_call_with_the_pair_counts(source, expected):
     ("client__orchestrator/chat.foreign-thread.post.json", "chat-foreign-thread", "POST", "/api/v1/orchestrator/chat", 404),
     ("client__orchestrator/history.get.json", "history", "GET", "/api/v1/orchestrator/sessions/{session_id}/history", 200),
     ("therapy__memory/context.json", "context", "POST", "/api/v1/memory/context", 200),
-], ids=["chat", "foreign-thread", "history", "therapy-context"])
+    ("client__orchestrator/batch.post.json", "batch", "POST", "/api/v1/orchestrator/batch", 200),
+    ("client__orchestrator/chat.consent-required.post.json", "chat-consent-required", "POST",
+     "/api/v1/orchestrator/chat", 403),
+], ids=["chat", "foreign-thread", "history", "therapy-context", "batch", "consent-required"])
 def test_rest_contract_pins_the_request_line_the_token_and_the_status(name, interaction, method, path, status):
     contract = _contract(name)
     request = contract["request"]
@@ -197,7 +201,23 @@ CRISIS_FIELDS = {
     "crisis.resources.0.name": TEXT, "crisis.resources.0.contact": TEXT, "crisis.resources_version": TEXT,
     "crisis.resources.0.kind": (["phone", "text", "url"], ["fax", ABSENT]),
 }
+BATCH_BODY = [CHAT_BODY, FOREIGN_BODY]
+BATCH_FIELDS = {
+    "": ([], [{}, [], [CHAT_BODY], [FOREIGN_BODY, CHAT_BODY], [*BATCH_BODY, CHAT_BODY]]),
+    **{f"0.{path}": case for path, case in CRISIS_FIELDS.items()},
+    **{f"0.{key}": TEXT for key in ("response", "thread_id", "session_id", "request_id")},
+    "0.turn_id": ([], ["not-a-uuid", 1, f"0{THREAD}", f"{THREAD}0", ABSENT]),
+    "0.degraded": ([["x"]], [[""], [1], {}, ABSENT]), "0.agents": ([["x"]], [[""], [1], {}, ABSENT]),
+    "1.error": ([], [[], ABSENT]), "1.error.code": ([], ["NOT_FOUND", ABSENT]),
+    "1.error.message": TEXT, "1.error.request_id": TEXT,
+    "1.crisis": ([None, CRISIS], [{}, {**CRISIS, "level": "high"}, {**CRISIS, "resources": []}]),
+}
 FIELDS = {
+    "batch.post": ([{**CHAT_BODY, "crisis": CRISIS}, {**FOREIGN_BODY, "crisis": CRISIS}], BATCH_FIELDS),
+    "chat.consent-required.post": ({**CONSENT_BODY, "crisis": CRISIS}, {
+        "": ([], [[]]), **CRISIS_FIELDS, "error": ([], [[], ABSENT]),
+        "error.code": ([], ["FORBIDDEN", ABSENT]), "error.message": TEXT, "error.request_id": TEXT,
+    }),
     "chat.post": ({**CHAT_BODY, "crisis": CRISIS}, {
         "": ([], [[]]), **CRISIS_FIELDS, "response": TEXT, "thread_id": TEXT, "session_id": TEXT, "request_id": TEXT,
         "turn_id": ([], ["not-a-uuid", 1, f"0{THREAD}", f"{THREAD}0", ABSENT]),
@@ -303,10 +323,17 @@ def test_client_history_reads_the_seed_thread_of_the_seed_session():
     assert not _accepts(name, {**empty, "messages": [{"role": "user"}]})
 
 
-def test_client_crisis_object_is_the_same_in_both_chat_files_and_uses_the_lexicon_codes():
-    chat, foreign = (_contract(f"client__orchestrator/chat.{name}.json")["response"]["body_schema"]["$defs"]["crisis"]
-                     for name in ("post", "foreign-thread.post"))
-    assert chat == foreign
+def test_client_batch_and_consent_requests_are_what_their_answers_need():
+    batch = _contract("client__orchestrator/batch.post.json")["request"]["body_example"]
+    assert [set(item) for item in batch] == [{"message", "thread_id"}] * 2
+    assert [item["thread_id"][-1] for item in batch] == ["1", "2"]  # the sender's thread, then another user's
+    assert set(_contract("client__orchestrator/chat.consent-required.post.json")["request"]["body_example"]) == {"message"}
+
+
+def test_client_crisis_object_is_the_same_in_every_client_file_and_uses_the_lexicon_codes():
+    chat, *others = (_contract(f"client__orchestrator/{name}.json")["response"]["body_schema"]["$defs"]["crisis"]
+                     for name in ("chat.post", "chat.foreign-thread.post", "batch.post", "chat.consent-required.post"))
+    assert others == [chat] * 3
     assert set(chat["properties"]["categories"]["items"]["enum"]) == CATEGORIES
 
 

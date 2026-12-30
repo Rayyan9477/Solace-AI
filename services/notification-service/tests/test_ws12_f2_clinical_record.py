@@ -19,6 +19,7 @@ DOC = (Path(__file__).resolve().parents[3] / "docs" / "CLINICAL-VALIDATION.md").
 PLACEHOLDERS = {
     "level": "<level>", "categories": "<categories>", "sources": "<services>", "detected_at": "<time>",
     "patient_line": "<patient>", "alert_id": "<alert id>", "alert_ref": "<ref>",
+    "sign_in_url": "https://<page>#<alert id>",
 }
 
 
@@ -93,7 +94,9 @@ def test_the_whole_sms_is_in_the_record() -> None:
     None,
     CareTeam(user_id=uuid4(), display_name="<name>", contact_email=None, contact_phone_e164=None,
              crisis_contact_consent=False, clinicians=()),
-], ids=["lookup_failed", "no_consent"])
+    CareTeam(user_id=uuid4(), display_name=None, contact_email=None, contact_phone_e164=None,
+             crisis_contact_consent=False, clinicians=(), known=False),
+], ids=["lookup_failed", "no_consent", "closed_account"])
 def test_the_texts_that_replace_the_patient_are_in_the_record(team: CareTeam | None) -> None:
     assert crisis_paging._patient_line(team) in _section("11.10")
 
@@ -108,11 +111,15 @@ STATEMENTS = [
     "A higher level always pages again and starts the count of re-pages anew. It also reopens an acknowledged episode:",
     "the link that was used no longer acknowledges, and an unused link asks for a new confirmation of the higher level",
     "an open episode sends nothing more, and an acknowledged one sends one update per 900 s and no page",
+    "An update from before the current acknowledgement does not count for the time after it",
+    "An episode is not resolved while a rise or another crisis is not acknowledged. An open episode is acknowledged first.",
     "After the third re-page the service is silent until a new detection comes. That detection starts a new page",
     "once the last page is older than the window",
     "ELEVATED pages nobody. The primary clinicians on call, or else the fallback mailbox, get one monitoring summary",
     # Who gets them
     "Page 1 goes to the care team. A patient without a care team: to the primaries on call.",
+    "Nobody is paged about themselves, and nobody acknowledges or resolves the episode about themselves, also not an admin.",
+    "A tier that is empty without that person passes the page on at once",
     "When no mail of this first tier was accepted, page 1 goes to the primaries on call who were not tried yet.",
     "The fallback mailbox gets page 1 too, as soon as the first tier fails.",
     "When a care-team mailbox accepted page 1, the primary on call is not paged",

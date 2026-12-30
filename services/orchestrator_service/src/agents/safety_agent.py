@@ -312,7 +312,8 @@ class SafetyAgent:
             flags["monitoring_level"] = "enhanced"
         if flags["requires_escalation"] and not flags["escalation_reason"]:
             flags["escalation_reason"] = f"Crisis level {level} detected"
-        crisis_detected, fallback = flags["crisis_detected"], bool(screen.degraded)
+        crisis_detected = flags["crisis_detected"]
+        fallback = remote is not None and remote.status != "ok"
         # No response_content: the crisis handler writes the reply and its resources.
         agent_result = AgentResult(
             agent_type=AgentType.SAFETY,

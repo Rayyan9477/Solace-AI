@@ -104,9 +104,9 @@ class SlowRegistry(InMemoryThreadRegistry):
         await self._wait("get")
         return await super().get_binding(thread_id, user_id)
 
-    async def record_turn(self, thread_id, user_id, turn_id):
+    async def record_turn(self, thread_id, user_id, turn_id, **took):
         await self._wait("record")
-        await super().record_turn(thread_id, user_id, turn_id)
+        return await super().record_turn(thread_id, user_id, turn_id, **took)
 
 
 def _app(user, registry, builder):
@@ -357,8 +357,8 @@ class LateRegistry(SlowRegistry):
                 self.answered.set()
         return await InMemoryThreadRegistry.bind_or_verify(self, **kw)
 
-    async def record_turn(self, *args):
-        await InMemoryThreadRegistry.record_turn(self, *args)
+    async def record_turn(self, *args, **took):
+        return await InMemoryThreadRegistry.record_turn(self, *args, **took)
 
     async def get_binding(self, *args):
         return await InMemoryThreadRegistry.get_binding(self, *args)
@@ -452,9 +452,9 @@ async def test_mvp_070_the_last_turn_is_recorded_and_the_answer_does_not_wait_fo
     class SlowRecord(InMemoryThreadRegistry):
         go = asyncio.Event()
 
-        async def record_turn(self, *args):
+        async def record_turn(self, *args, **took):
             await self.go.wait()
-            await super().record_turn(*args)
+            return await super().record_turn(*args, **took)
 
     reg = SlowRecord()
     async with _http(VICTIM, reg, FakeBuilder()) as client:
@@ -1015,7 +1015,7 @@ def test_mvp_070_a_frame_acts_as_its_user(signed_in):
     seen = []
 
     class Watching(InMemoryThreadRegistry):
-        async def record_turn(self, *args):
+        async def record_turn(self, *args, **took):
             seen.append(get_current_user_id())
 
     class Builder(FakeBuilder):

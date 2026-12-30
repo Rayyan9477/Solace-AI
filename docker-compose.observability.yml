@@ -168,11 +168,14 @@ services:
       # compose sets it: other stacks can run on this host
       AUTOHEAL_PROJECT: ${COMPOSE_PROJECT_NAME:?set by docker compose}
       AUTOHEAL_INTERVAL: "10"
-      AUTOHEAL_START_PERIOD: "90"
-      # The stop_grace_period of the app services, which a restart through the API ignores: safety-service and
-      # orchestrator-service hold crisis events in memory and write them while they stop. curl must wait longer than that.
+      AUTOHEAL_START_PERIOD: "215"
+      # A restart through the API needs the stop_grace_period of the service with it: safety-service and
+      # orchestrator-service hold crisis events in memory and write them while they stop. The loop reads it from the
+      # container. The default is for one that has none; the longest is that of orchestrator-service, and curl must wait
+      # longer than that.
       AUTOHEAL_DEFAULT_STOP_TIMEOUT: "60"
-      CURL_TIMEOUT: "120"
+      AUTOHEAL_LONGEST_STOP_TIMEOUT: "185"
+      CURL_TIMEOUT: "215"
       # a unix socket, so it needs no network at all
       DOCKER_SOCK: /sock/proxy.sock
     # the stop signals that it has seen
@@ -182,7 +185,7 @@ services:
       - docker_proxy_sock:/sock:ro
       - ./infrastructure/autoheal/autoheal.sh:/autoheal.sh:ro
     # longer than CURL_TIMEOUT: it stops only after the restarts that have begun
-    stop_grace_period: 130s
+    stop_grace_period: 225s
     depends_on:
       docker-socket-proxy:
         condition: service_healthy
@@ -204,7 +207,11 @@ services:
   # reaches Loki reads every line, user ids included, and can stop it with one request.
   loki:
     image: grafana/loki:3.1.1@sha256:e689cc634841c937de4d7ea6157f17e29cf257d6a320f1c293ab18d46cfea986
+    # it starts Loki, and deletes the oldest lines early when the volume would become too large (WS-03.F11)
+    entrypoint: ["/bin/sh", "/etc/loki/keep-size.sh"]
     command: ["-config.file=/etc/loki/loki-config.yml"]
+    environment:
+      LOKI_KEEP_MB: "6000"
     user: "10001:10001"
     <<: *hardening
     read_only: true
@@ -216,6 +223,7 @@ services:
           pids: 256
     volumes:
       - ./infrastructure/grafana/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - ./infrastructure/grafana/loki/keep-size.sh:/etc/loki/keep-size.sh:ro
       # "fake" is the name of the only tenant when there is no login
       - ./infrastructure/grafana/loki/rules:/etc/loki/rules/fake:ro
       - loki_data:/loki
@@ -321,7 +329,7 @@ volumes:
   alertmanager_data:
   # the socket of docker-socket-proxy for autoheal
   docker_proxy_sock:
-  # 31 days of logs, and how far alloy has read
+  # 31 days of logs, fewer when they are more than LOKI_KEEP_MB, and how far alloy has read
   loki_data:
   alloy_data:
   # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)

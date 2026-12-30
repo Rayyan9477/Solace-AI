@@ -11,6 +11,13 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-30 (01:30 UTC): the final round landed on the session branch, 21 of 22 fix lanes
+- Tree `c87f12c` of `w4fix`, 406 files. Lanes: WS-13.F10 to F12, WS-03.F8 to F11, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6 and F7, WS-09.F6 and F7, WS-06.F10, WS-15.F7, WS-01.F6, WS-12.F6 and F7, WS-04.F6.
+- Unit suites 54,935 passed (one red, `test_mvp_008 [.venv/x]`, comes from the linked `.venv` of a worktree; a second red, the client contract, was corrected in `c87f12c`); coverage 88.7, every floor holds. Container groups about 6,200 passed; two reds, both corrected (`2714002`, `c7917da`). Live: strict 149, dev 92; no product fault.
+- New in OPEN-ITEMS: X-16 (accepted advisories end on 2027-01-31 and 2027-02-28), X-17 (may the unused files be deleted), and R-16 brought up to date. The program has 337 tasks now (WS-12.F7 added three rows).
+- Still running: WS-12.F8 (ages in other spellings in the crisis word list), an increment.
+- Links: `exec-state/ledger/progress.md`, `exec-state/HANDOVER.md`.
+
 ## 2026-12-29 (19:15 UTC): 22 fix lanes; 16 joined in `w4fix` (HEAD `d6ba703`); six running; none waiting
 - HEAD `00e4870`. Joined in `w4fix`, not landed: 16 of 22 fix lanes. New since 15:00: WS-01.F6 (image security, `3d1084e`, `1ddd075`), WS-11.F7 (session events, `5f6994e`), WS-12.F6 (word list 1.2, `5e42f67`; its merge tests are running). Merge tests of all others green.
 - Early live run of the joined tree `5f6994e`: strict 147 passed, 1 failed (an outdated list in a test, corrected in `3090baf`, still to be shown live); dev 60 passed.

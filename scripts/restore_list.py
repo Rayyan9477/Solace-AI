@@ -132,7 +132,12 @@ _ALERTS_NOW_SQL = """
 """
 # What was decided since a list was written, in the database that was restored after it.
 _DUTIES_SQL = "SELECT DISTINCT subject_user_id AS user_id FROM audit_events WHERE occurred_at >= $1 AND event_type = 'admin_oncall_changed'"
-_NEW_PAIRS_SQL = "SELECT clinician_id, patient_id AS user_id FROM clinician_patient_assignments WHERE assigned_at >= $1"
+# An assignment that was ended has no row any more; the audit trail names it (WS-14.F7).
+_CHANGED_PAIRS_SQL = """
+    SELECT clinician_id::text AS clinician_id, patient_id AS user_id FROM clinician_patient_assignments WHERE assigned_at >= $1
+    UNION SELECT resource_id, subject_user_id FROM audit_events
+    WHERE occurred_at >= $1 AND event_type = 'admin_assignment_changed' AND action = 'DELETE /api/v1/admin/assignments'
+"""
 # A recovery ends on a timeline of its own, and the statistics begin anew with it.
 _RESTORED_SQL = """
     SELECT timeline_id > 1 AND (SELECT stats_reset FROM pg_stat_archiver) >= $1 FROM pg_control_checkpoint()
@@ -221,7 +226,7 @@ def merge(old: Mapping[str, Any], new: Mapping[str, Any], *, duties: Collection[
 
     What either one knows is kept. Where both know something, ``new`` counts when it was decided after ``old`` was written, and
     ``old`` otherwise: the restore had put it back. ``duties`` are the people whose on-call duty, and ``pairs`` the assignments of a
-    patient to a clinician, that were changed since ``old`` was written.
+    patient to a clinician, that were made or ended since ``old`` was written.
     """
     written = datetime.fromisoformat(old["written_at"])
     erased = _by(old["erased"], "user_id") | _by(new["erased"], "user_id")
@@ -232,7 +237,7 @@ def merge(old: Mapping[str, Any], new: Mapping[str, Any], *, duties: Collection[
 
     staff = _by(new["staff"], "user_id") | _by(old["staff"], "user_id")
     staff |= {ids: row for ids, row in _by(new["staff"], "user_id").items() if ids[0] in duties}
-    teams = _by(old["care_teams"], "clinician_id", "user_id")
+    teams = {ids: row for ids, row in _by(old["care_teams"], "clinician_id", "user_id").items() if ids not in pairs}
     teams |= {ids: row for ids, row in _by(new["care_teams"], "clinician_id", "user_id").items() if ids in pairs}
     consents = _by(new["consents"], "user_id", "consent_type") | _by(old["consents"], "user_id", "consent_type")
     consents |= {ids: row for ids, row in _by(new["consents"], "user_id", "consent_type").items()
@@ -256,7 +261,7 @@ def merge(old: Mapping[str, Any], new: Mapping[str, Any], *, duties: Collection[
 async def _joined(conn: Any, old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
     written = datetime.fromisoformat(old["written_at"])
     return merge(old, new, duties={str(row["user_id"]) for row in await conn.fetch(_DUTIES_SQL, written)},
-                 pairs={(str(row["clinician_id"]), str(row["user_id"])) for row in await conn.fetch(_NEW_PAIRS_SQL, written)})
+                 pairs={(str(row["clinician_id"]), str(row["user_id"])) for row in await conn.fetch(_CHANGED_PAIRS_SQL, written)})
 
 
 # --- The comparison ---

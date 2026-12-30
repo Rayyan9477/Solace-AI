@@ -41,7 +41,7 @@ from solace_infrastructure.runtime import (
 )
 from solace_security import audit_runtime
 
-from .config import ServiceConfig, UserServiceSettings, allow_special_use_tlds
+from .config import RegistrationConfig, ServiceConfig, UserServiceSettings, allow_special_use_tlds
 from .api import router as api_router
 from .api_auth import auth_router
 from .internal_api import internal_router
@@ -61,8 +61,9 @@ from .infrastructure.repository import (
 )
 from .domain.consent import ConsentPolicySettings
 from .domain.erasure import ERASURE_REPEAT_TASK, ERASURE_TRACKER_GROUP, repeat_erasures_forever
+from .domain.on_call_cover import ON_CALL_COVER_TASK, watch_on_call_cover
 from .domain.service import ServiceIntegrationSettings, UserService
-from .auth import AuthenticationService, FailureCounter, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
+from .auth import FailureCounter, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
 
 logger = structlog.get_logger(__name__)
 
@@ -79,6 +80,7 @@ SPEC = ServiceRuntimeSpec(
     audited=True,
     rate_limited=True,
     edge=True,
+    max_request_body_bytes=65_536,  # the longest field is 4 KB; a stranger could fill the memory with larger bodies (WS-13.F11)
 )
 
 
@@ -119,7 +121,6 @@ class ServiceState:
         self.rotation_store: RefreshRotationStore | None = None
         self.step_up_guard: StepUpGuard | None = None
         self.failure_counter: FailureCounter | None = None
-        self.auth_service: AuthenticationService | None = None
 
         # OAuth (REV-22) — inert unless Google OAuth is configured. When
         # oauth_settings is None the /auth/oauth/google/* routes return 404.
@@ -205,7 +206,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
 
     Raises:
         StartupDependencyError: in a strict environment when ``runtime.redis`` is None or
-            ``USER_SERVICE_FRONTEND_URL`` is a local address or not https.
+            ``USER_SERVICE_FRONTEND_URL`` is a local address or not https, and with ``REGISTRATION_ADMISSION=open``.
         ValueError: when ``USER_EMAIL_ALLOW_SPECIAL_USE_TLDS`` names a non-special-use TLD.
         RuntimeError: when ``FERNET_TOKEN_KEY`` is unset.
     """
@@ -218,6 +219,13 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     # special-use TLDs (the e2e harness registers at @test.invalid). Empty by default; a name that is not
     # a special-use name fails startup here, before any I/O.
     allow_special_use_tlds(settings.email_validation.allow_special_use_tlds)
+
+    # Who may register (WS-14.F7): everybody, or whom an operator admitted. Checked before any I/O as well.
+    registration = RegistrationConfig()
+    try:
+        registration.validate_for_environment(SPEC.environment)
+    except ValueError as exc:
+        raise StartupDependencyError("registration_admission", str(exc)) from None
 
     # MVP-107: the identity stores (blacklist, sessions, OAuth state) and the JWT, password, session
     # and auth services are composed by identity_wiring (WS-14.3) on the runtime's Redis client;
@@ -289,6 +297,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         password_reset_store=state.password_reset_store,  # likewise (WS-08.18)
         strict=_is_strict(SPEC.environment),
         consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
+        admitted_only=registration.admission == "list",
     )
 
     # --- Store in App State ---
@@ -301,7 +310,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     state.password_reset = PasswordResetService(
         state.password_reset_store, user_repository, password_service, state.session_revoker,
         PasswordResetMailer(settings=integration_settings, http_client_factory=shared_mail_client),
-        oauth_account_repository=state.oauth_account_repository,
+        oauth_account_repository=state.oauth_account_repository, mfa_repository=state.mfa_repository,
     )
 
     state.initialized = True
@@ -369,6 +378,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 interval_seconds=repeats.check_seconds), name=ERASURE_REPEAT_TASK))
         elif _is_strict(SPEC.environment):
             raise StartupDependencyError("event_plane", "account erasure needs a running event plane")
+
+        # How many primaries are on call, for the alert at zero (WS-14.F7). It only reads.
+        runtime.register_background_task(ON_CALL_COVER_TASK, asyncio.create_task(
+            watch_on_call_cover(state.user_service.count_on_call_primaries), name=ON_CALL_COVER_TASK))
 
         # The one service that checks the audit chain, which all services share. Without a configured trail
         # (outside strict, already a failed readiness check) it would report a broken chain.

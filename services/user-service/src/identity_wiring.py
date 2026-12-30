@@ -3,7 +3,7 @@ Solace-AI User Service - identity composition.
 
 Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
 token blacklist, the password service, the session manager, the refresh rotation store, the
-step-up guard, the authentication service, the links to external accounts, the second factors and the password reset tokens (on the
+step-up guard, the links to external accounts, the second factors and the password reset tokens (on the
 runtime's Postgres pool), the Google OAuth state and code stores and the cache of Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
 (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
 
@@ -37,7 +37,6 @@ from .infrastructure.mfa_repository import InMemoryMFARepository, PostgresMFARep
 from .infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository, PostgresOAuthAccountRepository
 from .infrastructure.password_service import PasswordService, PasswordConfig
 from .auth import (
-    AuthenticationService,
     FailureCounter,
     InMemoryFailureCounter,
     InMemoryRefreshRotationStore,
@@ -229,12 +228,6 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     )
     password_service = PasswordService(password_config)
 
-    auth_service = AuthenticationService(
-        session_manager=security.session_manager,
-        jwt_service=jwt_service,
-        password_service=password_service,
-    )
-
     state.jwt_service = jwt_service
     state.password_service = password_service
     state.token_blacklist = security.blacklist
@@ -243,7 +236,6 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     state.rotation_store = security.rotation_store
     state.failure_counter = security.failure_counter
     state.step_up_guard = security.step_up_guard
-    state.auth_service = auth_service
 
     # Which account a Google identity signs in to (MVP-102). Also with Google sign-in off: the links that an earlier
     # configuration stored are erased with their account. And the second factors (MVP-344) and the password reset tokens
@@ -262,7 +254,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
         logger.warning("mfa_store_in_memory", hint="Second factors are lost on restart (dev/test only)")
         state.mfa_repository = InMemoryMFARepository()
         logger.warning("password_reset_store_in_memory", hint="Password reset links are lost on restart (dev/test only)")
-        state.password_reset_store = InMemoryPasswordResetTokenStore()
+        state.password_reset_store = InMemoryPasswordResetTokenStore(oauth_accounts=state.oauth_account_repository)
     state.mfa_service = MFAService(state.mfa_repository)
 
     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +

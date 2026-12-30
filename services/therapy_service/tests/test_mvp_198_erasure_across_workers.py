@@ -324,7 +324,7 @@ class _WaitingAssembler(_Waiting):
         await self.wait()
         return SimpleNamespace(unavailable=False)
 
-    def pinned_context(self, context) -> list:
+    def pinned_context(self, context, history=None) -> list:
         return []
 
     def clear_cache(self, user_id=None) -> None:

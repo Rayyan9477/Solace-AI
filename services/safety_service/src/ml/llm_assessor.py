@@ -29,6 +29,9 @@ except ImportError:
             return func
         return decorator
 
+from services.shared.infrastructure.llm_client import LLMUnavailableError
+from solace_infrastructure.runtime.metrics import LLM_FALLBACK
+
 logger = structlog.get_logger(__name__)
 
 _T = TypeVar("_T")
@@ -87,6 +90,10 @@ class RiskAssessment(BaseModel):
         default=True,
         description="False when the LLM gave no answer, or one that is low in confidence or malformed. "
         "Such a result may raise a risk level but must never lower one.",
+    )
+    lost: bool = Field(
+        default=False,
+        description="The LLM gave no whole answer that can be read, so this message had no LLM layer. Never reliable.",
     )
 
 
@@ -199,8 +206,10 @@ Be conservative: when uncertain, err on the side of caution and assess higher ri
         """
         try:
             client = self._unified_llm_client
-            if not text or not text.strip() or client is None or not client.is_available:
+            if not text or not text.strip():
                 return self._create_minimal_assessment("llm_unavailable")
+            if client is None or not client.is_available:
+                return self._lost("not_configured")
             reply = await asyncio.wait_for(
                 client.generate(
                     system_prompt=self._build_system_prompt(),
@@ -211,13 +220,34 @@ Be conservative: when uncertain, err on the side of caution and assess higher ri
                 ),
                 timeout=self._config.timeout_seconds,
             )
+        except LLMUnavailableError as e:
+            return self._lost(e.reason, e.partial_text)
+        except TimeoutError:
+            return self._lost("timeout")
+        except Exception as e:
+            return self._lost("error", error_type=type(e).__name__)
+        try:
             assessment = self._read_reply(reply)
         except Exception as e:
-            # The class name only: exception text can quote the message or the reply.
-            logger.warning("llm_assessment_unavailable", reason=type(e).__name__)
-            return self._create_minimal_assessment("llm_unavailable")
+            return self._lost("invalid_response", error_type=type(e).__name__)
         logger.info("llm_assessment_completed", risk_level=assessment.risk_level.value, reliable=assessment.reliable)
         return assessment
+
+    def _lost(self, cause: str, partial_text: str = "", error_type: str | None = None) -> RiskAssessment:
+        """Log and count that a message had no LLM layer, and return what is left of it.
+
+        A reply that was cut or stopped is no answer. But a level that it has already named still raises the level, so
+        that is read; it never vouches for a lower one. The log has codes and the class name only: the text of an
+        exception can quote the message or the reply.
+        """
+        # The log policy hides ``reason``, so the code stands under ``cause`` too.
+        logger.warning("llm_assessment_unavailable", reason=error_type or cause, cause=cause, error_type=error_type)
+        LLM_FALLBACK.labels(service="safety-service", reason=cause).inc()
+        try:
+            left = self._read_reply(partial_text)
+        except Exception:
+            left = self._create_minimal_assessment("llm_unavailable")
+        return left.model_copy(update={"reliable": False, "lost": True})
 
     def _read_reply(self, reply: str) -> RiskAssessment:
         """Read the reply: one JSON object, optionally in one fenced block.

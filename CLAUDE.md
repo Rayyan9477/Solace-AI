@@ -42,7 +42,7 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
 
 ## The MVP remediation program (current work)
 
-- **Plan:** `docs/superpowers/plans/2026-10-18-mvp-remediation.md`, with 18 workstream plans in `docs/superpowers/plans/2026-10-18-mvp-remediation/`. There are 334 tasks in waves W0 to W5 (`TRACKER.md` has the live count).
+- **Plan:** `docs/superpowers/plans/2026-10-18-mvp-remediation.md`, with 18 workstream plans in `docs/superpowers/plans/2026-10-18-mvp-remediation/`. There are 337 tasks in waves W0 to W5 (`TRACKER.md` has the live count).
 - **Tracking:**
   - `docs/mvp/TRACKER.md` holds task statuses. Update it with `python docs/mvp/tools/mvp_docs.py set WS-NN.K <status> --note "..."`.
   - Also see `docs/mvp/README.md`, `DECISIONS.md`, `OPEN-ITEMS.md` and `LOG.md`.
@@ -58,9 +58,9 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - The clean-up of W1 to W3 is on the branch too (2026-12-26): the last audit rows, the follow-ups, all seven important findings of the bug round (`reviews/w1-w3-bug-round-2026-12-25.json`) and word list 1.1 (WS-12.F5). Testing round: 747 test files with containers; live: 169 of 169 in strict and dev. The last findings of WS-12.F5 (one important: negated forms of SI-NO-REASON; the rest minor) follow as an increment.
   - W4 is done and on the branch (2026-12-27), and with it every finished W5 task: final strict live run 61 of 61 and the crisis parts once more on the landed tree 18 of 18, the last testing round with containers, and a check that nothing of W1 to W3 was lost. It fixed one more bug of W1 to W3: a service whose Kafka client died at a boot of the broker polled it for ever (WS-06.F9).
   - W5 is on the branch (2026-12-27) with the bug round over W4 and W5 (`reviews/w4-w5-bug-round-2026-12-27.json`: WS-18.F2, WS-13.F9, WS-03.F7, WS-15.F5 and their follow-ups WS-08.F4, WS-08.F5, WS-15.F6), the word list increment (WS-12.F5) and the coverage floors (WS-01.11, `pyproject.toml`). Last checks on the final tree: live 166 of 166, all container groups, all unit suites.
-  - Final round after W5 (completeness audit, critical bug hunt, AWS groundwork; `reviews/final-round/`): under way. Its fixes are NOT landed: read the first block of `HANDOVER.md` before anything else. Only the patches that `wip/README.md` names are open; all others in `wip/` and `pending/` have landed.
+  - Final round after W5 is on the branch (2026-12-30): completeness audit over 398 tasks, critical bug hunt and AWS groundwork (`reviews/final-round/`), 21 of its 22 fix lanes. Last checks on the joined tree: unit suites 54,935 passed with coverage 88.7 and every floor, container groups about 6,200, live strict 149 and dev 92, no product fault. WS-12.F8 (ages in other spellings in the crisis word list) is the last lane and follows as an increment; its state is in the first block of `HANDOVER.md`. All other patches in `wip/` and `pending/` have landed.
   - Left of W5, all for the owner: the release gate on AWS (WS-05.19, waits for X-01 and X-07) and the deletion of unused files and settings (WS-12.13, with the removal half of WS-03.15).
-  - Release therapy-service before or together with the orchestrator, memory-service together with the orchestrator, and analytics together with user-service.
+  - Release therapy-service before or together with the orchestrator, memory-service together with the orchestrator, and analytics together with user-service. Release notification-service together with `docker-compose.prod.yml` and the Caddyfile (the clinicians' page needs the new edge rules, and strict needs `CORS_ALLOWED_ORIGINS`).
   - Lessons: the merge groups of a lane that names a shared table or adds a CRITICAL log line include `tests/solace_events`, `tests/solace_security` and `tests/bootstrap`.
   - WS-12.13 deletes unused files and waits for the owner's word.
   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.

@@ -18,7 +18,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 import structlog
 from solace_common.enums import CrisisLevel
 from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
@@ -48,9 +48,10 @@ from .domain import (
     TemplateRenderError,
 )
 from .domain.ack_pages import ACK_RESPONSE_HEADERS, render_confirm_page, render_result_page, render_unavailable_page
+from .domain.alert_page import ALERT_PAGE, ALERT_PAGE_HEADERS
 from .domain.channels import _validate_email_address
 from .domain.episodes import AckOutcome, CrisisEpisode
-from .infrastructure.crisis_alert_repository import CrisisAlertRepository
+from .infrastructure.crisis_alert_repository import CrisisAlertRepository, Refused
 
 logger = structlog.get_logger(__name__)
 
@@ -470,6 +471,13 @@ class AcknowledgeRequest(BaseModel):
     level: CrisisLevel = Field(default=None, description="The level of the alert as it was shown. Clients should send it.")
 
 
+class ResolveRequest(AcknowledgeRequest):
+    """What the clinician saw of the alert that they close."""
+
+    crisis_at: AwareDatetime = Field(
+        default=None, description="The time of the latest crisis, as the refusal ALERT_NEWER_CRISIS gave it.")
+
+
 def _crisis_alerts(request: Request) -> CrisisAlertRepository:
     """The episode store the lifespan composed on ``app.state``.
 
@@ -571,14 +579,15 @@ async def _audit_refusal(
 ) -> AsyncIterator[None]:
     """Dependency: a refusal leaves a DENIED row, before the answer and for a second at most. It must come first.
 
-    Refusals are a 403 and a confirmed level that is not the current one; only the latter names the patient.
+    Refusals are a 403, a confirmed level that is not the current one and a resolution while a crisis is not acknowledged.
+    The row names the patient when the alert was read: for the last two, and for a caller who is the patient.
 
     It is a write and not an acknowledgement, so that the count of those stays right. What was done has its own row.
     """
     try:
         yield
     except HTTPException as exc:
-        subject = getattr(request.state, "level_refused_for", None)
+        subject = getattr(request.state, "refused_about", None)
         if exc.status_code == status.HTTP_403_FORBIDDEN or subject is not None:
             route = request.scope["route"].path
             actor, acting_for = _audit_actor(caller)
@@ -637,6 +646,33 @@ def _report_rows_lost(count: int) -> None:
                     error_type="NotBegun", count=count)
 
 
+def _refuse(request: Request, refused: Refused, code: str, message: str | None = None, *,
+            status_code: int = status.HTTP_409_CONFLICT, **shown: Any) -> HTTPException:
+    """The answer to a request by id that the store refused. The DENIED row of ``_audit_refusal`` names the patient."""
+    request.state.refused_about = refused.user_id
+    return HTTPException(status_code, {"code": code, **shown, **({} if message is None else {"message": message})})
+
+
+def _own_alert(request: Request, refused: Refused) -> HTTPException:
+    return _refuse(request, refused, "OWN_ALERT", "This alert is about you, so another clinician has to take it over.",
+                   status_code=status.HTTP_403_FORBIDDEN)
+
+
+def _not_resolved(request: Request, refused: Refused) -> HTTPException:
+    """409: the alert is not what the caller saw, or it holds a crisis that nobody acknowledged. It says what to do."""
+    if refused.outcome is AckOutcome.EXPIRED:
+        return _refuse(request, refused, "ALERT_LEVEL_CHANGED",
+                       "The alert is at another level. Check the patient. If the alert is open, acknowledge it at this level. "
+                       "Then resolve it with this level.", level=refused.max_level)
+    if refused.status == "open":
+        return _refuse(request, refused, "ALERT_NEWER_CRISIS",
+                       "Nobody has acknowledged the latest crisis of this alert. Check the patient, acknowledge the alert at "
+                       "this level, then resolve it.", level=refused.max_level, crisis_at=None)
+    return _refuse(request, refused, "ALERT_NEWER_CRISIS",
+                   "There was another crisis after the acknowledgement. Check the patient, then resolve the alert again with "
+                   "this crisis_at.", level=refused.max_level, crisis_at=refused.last_event_at.isoformat())
+
+
 def _link_response(page: str, status_code: int = status.HTTP_200_OK) -> HTMLResponse:
     return HTMLResponse(page, status_code=status_code, headers=ACK_RESPONSE_HEADERS)
 
@@ -654,7 +690,7 @@ def _link_unavailable(exc: Exception) -> HTMLResponse:
 def _episode_response(episode: CrisisEpisode, *, refused: bool = False) -> HTMLResponse:
     """The confirm form of an open episode, or what already happened to it."""
     if episode.status == "acknowledged":
-        return _link_response(render_result_page(AckOutcome.ALREADY_ACKNOWLEDGED))
+        return _link_response(render_result_page(AckOutcome.ALREADY_ACKNOWLEDGED, alert_id=episode.alert_id))
     if episode.status == "resolved":
         return _link_response(render_result_page(AckOutcome.ALREADY_RESOLVED))
     return _link_response(render_confirm_page(episode, refused=refused),
@@ -670,6 +706,16 @@ def _shown_level(body: bytes, episode: CrisisEpisode) -> str:
     posted = parse_qs(body.decode("latin-1"), keep_blank_values=True).get("level")
     current = episode.pages_requested <= 1 if posted is None else posted == [episode.max_level]
     return episode.max_level if current else "NONE"
+
+
+@crisis_router.get("/sign-in", response_class=HTMLResponse)
+async def show_alert_page() -> HTMLResponse:
+    """The page on which a clinician signs in, lists the alerts, and acknowledges and resolves one by its id (WS-13.F12).
+
+    It is the same for everybody and needs no login: it only calls the routes that do. The path is public, so its requests
+    are limited for each address, like the other crisis-alert routes without a login.
+    """
+    return HTMLResponse(ALERT_PAGE, headers=ALERT_PAGE_HEADERS)
 
 
 # The link routes have no authentication: the one-time token is the credential (D-08). It is part of the URL, so neither
@@ -707,7 +753,7 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
         _log_acknowledged(episode.alert_id, "link")
         await bounded(_audit_change("acknowledge", episode.alert_id, actor_id="ack_link", actor_type="system",
                                     subject=episode.user_id))
-    return _link_response(render_result_page(result.outcome))
+    return _link_response(render_result_page(result.outcome, alert_id=episode.alert_id))
 
 
 @crisis_router.get("", response_model=CrisisAlertList, dependencies=[
@@ -717,14 +763,15 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
 async def list_crisis_alerts(
     request: Request,
     status_filter: Literal["open", "acknowledged"] = Query(alias="status"),
-    _: UUID = Depends(_clinician_id),
+    clinician_id: UUID = Depends(_clinician_id),
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
 ) -> CrisisAlertList:
     """List the open or the acknowledged crisis alerts. Requires clinician or admin role and a second factor.
 
-    The audit trail names every patient shown.
+    The audit trail names every patient shown. An alert about the caller is left out: somebody else has to take it over.
     """
-    episodes = await alerts.list_episodes(statuses=[status_filter], limit=CRISIS_ALERT_LIST_LIMIT)
+    episodes = [episode for episode in await alerts.list_episodes(statuses=[status_filter], limit=CRISIS_ALERT_LIST_LIMIT)
+                if episode.user_id != clinician_id]
     shown = CrisisAlertList(alerts=[CrisisAlertInfo.model_validate(episode) for episode in episodes])
     request.state.alerts_shown = episodes  # last: a list that could not be built showed nobody
     return shown
@@ -757,16 +804,19 @@ async def acknowledge_crisis_alert(
     recorded, which gives the access to the patient (D-21); ``acknowledged_at`` stays the time of the first acknowledgement.
     An admin never gets that access, so an admin's acknowledgement ends the re-pages and leaves the place free (WS-13.F9).
     After a rise the place is free again: the clinician who had it acknowledges once more to keep the access.
+
+    Nobody acknowledges the alert about themselves, also not an admin: 403 ``OWN_ALERT`` (WS-13.F10).
     """
     shown_level = None if body is None or body.level is None else body.level.value
     is_clinician = Role.CLINICIAN in caller.roles
     async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
             "acknowledge", alert_id, clinician_id=clinician_id, lookup=_look_up_episode(alert_id, alerts), confirmed=False)):
         result = await alerts.acknowledge(alert_id, clinician_id=clinician_id if is_clinician else None, now=now,
-                                          shown_level=shown_level)
+                                          shown_level=shown_level, caller_id=clinician_id)
+    if result.outcome is AckOutcome.OWN_ALERT:
+        raise _own_alert(request, result)
     if result.outcome is AckOutcome.EXPIRED:
-        request.state.level_refused_for = result.user_id
-        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "ALERT_LEVEL_CHANGED", "level": result.max_level})
+        raise _refuse(request, result, "ALERT_LEVEL_CHANGED", level=result.max_level)
     if result.outcome is AckOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
     if result.outcome is AckOutcome.ALREADY_RESOLVED:
@@ -790,18 +840,40 @@ async def acknowledge_crisis_alert(
 
 @crisis_router.post("/{alert_id}/resolve", dependencies=[Depends(_audit_refusal)])
 async def resolve_crisis_alert(
+    request: Request,
+    response: Response,
     alert_id: UUID,
+    body: ResolveRequest | None = None,
     clinician_id: UUID = Depends(_clinician_id),
     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
     now: datetime = Depends(_now),
 ) -> dict[str, Any]:
-    """Resolve an alert by id. Requires clinician or admin role and a second factor."""
+    """Resolve an alert by id. Requires clinician or admin role and a second factor.
+
+    A resolution ends every page and update about the alert, so it closes only what was seen (WS-13.F10). A refusal is a
+    409 that changes nothing and says what to do in ``message``:
+
+    - ``ALERT_LEVEL_CHANGED``: the alert is not at ``level``, the level that was shown. Clients should send it; without it
+      the ``X-Advice`` header of the answer asks for it.
+    - ``ALERT_NEWER_CRISIS``: there was a rise or another crisis that nobody acknowledged. An open alert is acknowledged
+      first (``crisis_at`` is null). One that was acknowledged before is resolved with the ``crisis_at`` of this answer.
+
+    Nobody resolves the alert about themselves, also not an admin: 403 ``OWN_ALERT``.
+    """
+    shown_level = None if body is None or body.level is None else body.level.value
     async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
             "resolve", alert_id, clinician_id=clinician_id, lookup=_look_up_episode(alert_id, alerts), confirmed=False)):
-        result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
+        result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now, shown_level=shown_level,
+                                      crisis_at=None if body is None else body.crisis_at)
+    if result.outcome is AckOutcome.OWN_ALERT:
+        raise _own_alert(request, result)
+    if result.outcome in (AckOutcome.EXPIRED, AckOutcome.NEWER_CRISIS):
+        raise _not_resolved(request, result)
     if result.outcome is AckOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
     if result.outcome is AckOutcome.RESOLVED:
         await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id,
                                               lookup=_look_up_episode(alert_id, alerts)))
+    if shown_level is None:
+        response.headers["X-Advice"] = "Send 'level', the level that was shown, so that a later rise is not resolved unseen."
     return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}

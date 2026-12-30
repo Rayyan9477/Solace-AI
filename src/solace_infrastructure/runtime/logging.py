@@ -99,8 +99,8 @@ SILENCED_STDLIB_LOGGERS: tuple[str, ...] = ("uvicorn.access",)
 # error types and field names only. Any other lifespan failure keeps its traceback for
 # diagnosis; credential redaction and the PHI sanitizer still run on it.
 ASGI_EXCEPTION_LOGGERS: tuple[str, ...] = ("uvicorn", "uvicorn.error")
-# These prefixes are uvicorn's and Starlette's own wording. A uvicorn upgrade must re-run
-# WS-04.3's probe (D:\tmp\mvp-exec\ws04\ws043_uvicorn_probe.py) to confirm they still match.
+# These prefixes are uvicorn's and Starlette's own wording.
+# tests/bootstrap/test_ws04_f6_uvicorn_wording.py runs a real uvicorn, so an upgrade that rewords them fails there.
 _ASGI_EXCEPTION_PREFIX = "Exception in ASGI application"
 _LIFESPAN_EXCEPTION_PREFIX = "Exception in 'lifespan' protocol"
 _LIFESPAN_FAILURE_TEXT_PREFIX = "Traceback (most recent call last):"

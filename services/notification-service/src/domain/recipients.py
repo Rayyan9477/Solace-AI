@@ -47,7 +47,10 @@ class Clinician:
 
 @dataclass(frozen=True)
 class CareTeam:
-    """A user's assigned clinicians, plus the user's identity when they consented to share it."""
+    """A user's assigned clinicians, plus the user's identity when they consented to share it.
+
+    ``known`` is False when user-service has no such account (any more): then nobody refused anything.
+    """
 
     user_id: UUID
     display_name: str | None = field(repr=False)
@@ -55,6 +58,7 @@ class CareTeam:
     contact_phone_e164: str | None = field(repr=False)
     crisis_contact_consent: bool
     clinicians: tuple[Clinician, ...]
+    known: bool = True
 
 
 @dataclass(frozen=True)
@@ -156,14 +160,14 @@ class RosterClient:
         return await self._lookup(_ON_CALL_ROUTE, _ON_CALL_ROUTE, parse)
 
     async def care_team(self, user_id: UUID) -> CareTeam:
-        """The user's care team; an unknown user has one with no clinicians.
+        """The user's care team; an unknown user has one with no clinicians and ``known`` False.
 
         Raises:
             RosterUnavailable: the care team could not be read.
         """
         def parse(response: httpx.Response) -> CareTeam:
             if response.status_code == 404:
-                return CareTeam(user_id, None, None, None, False, ())
+                return CareTeam(user_id, None, None, None, False, (), known=False)
             body = _CareTeamBody.model_validate(response.json())
             if body.user_id != user_id:
                 raise ValueError("the care team belongs to another user")

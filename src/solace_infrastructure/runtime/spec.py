@@ -28,6 +28,10 @@ class ServiceRuntimeSpec:
     ``settings.environment``). ``docs_enabled=None`` means ``/docs`` and ``/openapi.json``
     are served only outside strict environments. ``max_request_body_bytes`` caps every HTTP
     request body (1 MiB by default); a larger one is refused with 413 ``REQUEST_TOO_LARGE``.
+
+    ``edge`` is for a service whose whole API the edge publishes. ``public_paths`` is for one of which the edge publishes
+    only some paths (WS-13.F11): each entry stands for itself and everything below it, as in the Caddyfile. CORS and the
+    rate limiter then cover those paths and no others, and ``max_public_body_bytes`` is their body limit when it is set.
     """
 
     service_name: str
@@ -44,6 +48,8 @@ class ServiceRuntimeSpec:
     edge: bool = False
     docs_enabled: bool | None = None
     max_request_body_bytes: int = 1_048_576
+    public_paths: tuple[str, ...] = ()
+    max_public_body_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.event_plane not in EVENT_PLANE_MODES:
@@ -55,6 +61,15 @@ class ServiceRuntimeSpec:
             raise ValueError(
                 f"max_request_body_bytes must be a positive int, got {limit!r}"
             )
+        limit = self.max_public_body_bytes
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise ValueError(f"max_public_body_bytes must be a positive int or None, got {limit!r}")
+        if not isinstance(self.public_paths, tuple) or any(
+            not path.startswith("/") or path.endswith("/") for path in self.public_paths
+        ):
+            raise ValueError("public_paths must be a tuple of paths that start with '/' and do not end with it")
+        if self.edge and self.public_paths:
+            raise ValueError("an edge service is public as a whole: leave public_paths empty")
 
 
 class StartupDependencyError(RuntimeError):

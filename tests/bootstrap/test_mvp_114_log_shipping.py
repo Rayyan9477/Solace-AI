@@ -52,7 +52,11 @@ LOG_ALERTS = {
     "UserPiiUnreadable": ("user_pii_unreadable", True),
     "CareTeamPatientUnreadable": ("care_team_patient_unreadable", True),
     "ErasedAccountSessionsNotRevoked": ("erased_account_sessions_not_revoked", False),
+    "KafkaRetentionNotShortened": ("kafka_topic_retention_not_shortened", False),
     "ConsentClaimUnavailable": ("consent_claim_unavailable", False),
+    # WS-04.F6: the data of an erased user that is still there, and nobody hears of it (D-24)
+    "ErasureNotConfirmed": ("erasure_not_confirmed", False),
+    "ErasureRepeatFailing": ("erasure_repeat_(failed|pass_failed)", False),
 }
 
 
@@ -69,6 +73,10 @@ NO_LOG_ALERT = {
     "dead_letter_write_failed_not_committing": ("CrisisConsumerStalled", "nothing is committed: the message is read again, and the lag stays"),
     "event_dead_lettered": ("DLQUnresolved", "stored"),
     "risk_alert_undeliverable": ("MonitoringAlertDeliveryFailed", "every failed attempt is counted there, and the summary stays owed"),
+    # no page: the event that puts an ELEVATED check into the monitoring summary (WS-06.F10). Step 6 of the runbook names it.
+    "safety_assessment_publish_retry_abandoned": ("CrisisEventPublishFailures", "every failed attempt is counted there"),
+    "safety_assessment_publish_retry_full": ("CrisisEventPublishFailures", "it holds what failed, and each failure is counted there"),
+    "safety_assessment_publish_retry_error": (None, "not written: safety-service starts the attempts itself, and nothing is dropped"),
     # the page goes out
     "orchestrator_safety_flags_unreadable": (None, "the level is still the highest that was found, with its categories, and pages"),
     "safety_crisis_correlation_reused": (None, "the crisis is stored and paged under an id of its own"),
@@ -229,6 +237,13 @@ def test_every_log_alert_exists_in_two_parts_and_matches_the_event_field_only():
             # the twin needs the same number of lines (WS-13.F9): one passing fault mails nobody through either of them
             assert "[10m])) > 5" in rule["expr"]
             assert twin["expr"] == f'{rule["expr"]} and {rule["expr"].replace("[10m])) > 5", "[5m])) > 0")}'
+        elif alert == "ErasureNotConfirmed":
+            # a pass writes the line every 5 minutes: with [5m] the twin would come and go, and mail each time
+            assert "[1h])) > 0" in rule["expr"] and twin["expr"] == rule["expr"].replace("[1h]", "[15m]")
+        elif alert == "ErasureRepeatFailing":
+            # one fault passes, because the next pass tries again: three of them do not
+            assert "[1h])) > 2" in rule["expr"]
+            assert twin["expr"] == f'{rule["expr"]} and {rule["expr"].replace("[1h])) > 2", "[15m])) > 0")}'
         else:
             # an hour, so that a line that was shipped late, or a restart of Loki, loses no alert
             assert "[1h])) > 0" in rule["expr"] and twin["expr"] == rule["expr"].replace("[1h]", "[5m]"), alert
@@ -263,7 +278,8 @@ def test_every_watched_event_is_logged_by_the_code():
         for name in _names(event) if not event.startswith(RETRY) else ():
             assert re.search(rf'log(?:ger)?\.(?:critical|error|warning)\(\s*"{name}"', code), alert
     prefixes = set(re.findall(r'log_prefix="(\w+)"', code))
-    assert prefixes == {"orchestrator_crisis", "therapy_crisis", "diagnosis_crisis"}
+    # safety_assessment keeps notices for the monitoring summary only, see NO_LOG_ALERT (WS-06.F10)
+    assert prefixes == {"orchestrator_crisis", "therapy_crisis", "diagnosis_crisis", "safety_assessment"}
     for suffix in ("abandoned", "full", "error"):
         assert f'f"{{self._log_prefix}}_publish_retry_{suffix}"' in code
     for name in ("orchestrator", "therapy", "diagnosis"):
@@ -753,9 +769,11 @@ def test_every_log_alert_reaches_alertmanager_without_a_field_of_the_line(pipeli
     ids = {"user_id": "00000000-0000-4000-8000-00000000c0de", "session_id": "synthetic-session", "level": "critical"}
     records = [{"event": event, **ids} for matcher, _ in LOG_ALERTS.values() for event in _names(matcher)]
     records += [{"event": "consent_claim_unavailable", **ids, "n": n} for n in range(6)]
+    records += [{"event": "erasure_repeat_failed", **ids, "n": n} for n in range(3)]
     pipeline.emit("safety-service", _say(*records) + "; sleep 600")
     # five in ten minutes are passing faults (WS-13.F9): neither part of the alert may speak of them
-    pipeline.emit("personality-service", _say(*({"event": "consent_claim_unavailable", **ids, "n": n} for n in range(5))) + "; sleep 600")
+    pipeline.emit("personality-service", _say(*({"event": "consent_claim_unavailable", **ids, "n": n} for n in range(5)),
+                                               *({"event": "erasure_repeat_failed", **ids, "n": n} for n in range(2))) + "; sleep 600")
     # an event name anywhere but in the event field pages nobody
     pipeline.emit("analytics-service", _say({"event": "request_completed", "request_id": "safety_crisis_record_lost"}) + "; sleep 600")
 

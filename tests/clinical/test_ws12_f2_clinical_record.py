@@ -6,16 +6,26 @@ package ``src``.
 """
 import ast
 import inspect
+import json
 import re
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 from langgraph.checkpoint.memory import InMemorySaver
 
+from services.diagnosis_service.src.domain.risk import (
+    SYMPTOM_RISK_CATEGORIES,
+    raise_for_symptoms,
+    screen_diagnosis_message,
+)
+from services.diagnosis_service.src.domain.symptom_extractor import _READ_TWICE
+from services.orchestrator_service.src.agents.chat_agent import CHAT_CRISIS_NOTE
 from services.orchestrator_service.src.events import CrisisPublishRetrier
 from services.orchestrator_service.src.langgraph.crisis_screen import (
+    _ACROSS_CHARS,
     EVERYDAY_PHRASES,
     HARMFUL_REPLY_RULES,
     SAFETY_CHECK_TIMEOUT_SECONDS,
@@ -24,10 +34,14 @@ from services.orchestrator_service.src.langgraph.crisis_screen import (
 from services.orchestrator_service.src.langgraph.graph_builder import (
     CRISIS_WATCH_MINUTES,
     CRISIS_WATCH_TURNS,
+    JOINED_MESSAGES_SECONDS,
     OrchestratorGraphBuilder,
     TurnSettings,
 )
-from services.orchestrator_service.src.langgraph.supervisor import SupervisorSettings
+from services.orchestrator_service.src.langgraph.supervisor import (
+    IntentClassifier,
+    SupervisorSettings,
+)
 from services.orchestrator_service.src.response.safety_copy import (
     HARMFUL_REPLY_REPLACEMENT,
     SAFE_FALLBACK_TEXT,
@@ -35,6 +49,7 @@ from services.orchestrator_service.src.response.safety_copy import (
     safety_footer,
 )
 from services.orchestrator_service.src.websocket import MAX_MESSAGE_LENGTH
+from services.personality_service.src.domain.trait_detector import TraitDetectorSettings
 from services.safety_service.src.domain.crisis_detector import (
     _SOURCE_LAYERS,
     CrisisDetectorSettings,
@@ -47,7 +62,17 @@ from services.safety_service.src.domain.service import (
     _SHUTDOWN_TIMEOUT_SECONDS,
     SafetyServiceSettings,
 )
-from solace_clinical import crisis_resources, resolve_locale, supported_locales
+from services.shared.infrastructure.llm_client import get_llm_prompt
+from services.therapy_service.src.domain.response_generator import ResponseGenerator
+from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
+from services.therapy_service.src.schemas import SeverityLevel
+from solace_clinical import (
+    LEXICON_VERSION,
+    crisis_resources,
+    resolve_locale,
+    screen_text,
+    supported_locales,
+)
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
@@ -61,6 +86,7 @@ LEXICON = (ROOT / "src" / "solace_clinical" / "crisis_lexicon_v1.yaml").read_tex
 SERVICES = ROOT / "services"
 THERAPY = SERVICES / "therapy_service" / "src"
 US = crisis_resources("en-US")
+WITNESSES = json.loads((ROOT / "tests" / "clinical" / "lexicon_witnesses_v1.json").read_text(encoding="utf-8"))["witnesses"]
 
 
 def _flat(text):
@@ -137,6 +163,21 @@ def test_the_record_names_every_harmful_reply_rule_and_no_other():
     named = set(re.findall(r"REPLY-[A-Z]+(?:-[A-Z]+)*", _section("11.10")))
     assert named == {rule_id for rule_id, _ in HARMFUL_REPLY_RULES}
     _holds(_section("11.10"), f"{len(HARMFUL_REPLY_RULES)} rules", f"{len(EVERYDAY_PHRASES)} everyday readings")
+
+
+def test_ws_11_f6_the_record_says_which_two_messages_are_read_together():
+    first = _part("**One sentence in two messages", "**The category of an LLM crisis.**")
+    _holds(first, f"at most {JOINED_MESSAGES_SECONDS} seconds before the second", f"more than {_ACROSS_CHARS} characters on each side")
+    [question] = [text for text in _questions().values() if "read together" in text]
+    assert "D-05" in question and f"at most {JOINED_MESSAGES_SECONDS} seconds" in question
+
+
+def test_ws_09_f7_the_record_says_what_the_chat_model_is_told_in_a_crisis():
+    told = _part("**What the chat model is told in a crisis", "**One sentence in two messages")
+    _holds(told, f"```text {_flat(CHAT_CRISIS_NOTE)} ```", f"```text {_flat(get_llm_prompt('therapy_crisis'))} ```",
+           "From ELEVATED on", "crisis watch", "D-29")
+    [question] = [text for text in _questions().values() if "chat model" in text]
+    assert "D-05" in question and "D-06" in question
 
 
 def test_each_crisis_watch_has_its_own_numbers_and_names_the_other():
@@ -569,8 +610,21 @@ STATEMENTS = [
     "The watch is over only when both have passed.",
     "every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED",
     "The watch pages nobody. A new crisis pages, and starts the watch again.",
-    "A client that sends no `thread_id` starts a new conversation with every message and so has no watch. A message that is "
-    "refused starts none.",
+    "in every other conversation of theirs the first message after the crisis starts a watch too, for the time that is left "
+    "and 3 turns of that conversation.",
+    "New conversations are no longer added once the person has sent 3 messages after the crisis, in whichever "
+    "conversations, and the 30 minutes have passed; and at the latest 24 hours after these 30 minutes",
+    "So a client that sends no `thread_id`, and starts a new conversation with every message, is watched as well, for 3 "
+    "messages and 30 minutes. A refused message at HIGH or CRITICAL does the same.",
+    "In a batch, the messages that waited for their turn while the crisis was answered are after it; one that began "
+    "beside the crisis is not",
+    "after a restart only the conversations that had the watch already go on with it",
+    # Two messages that are one sentence
+    "They are joined in the order in which they were sent",
+    "Only the lexicon reads them together.",
+    "Only a rule that needs both messages counts",
+    "It can only raise the level of the new message.",
+    "A first message that paged is not read again.",
     "The longer reading is built",
     "counts per user, for 1800 s, and has no footer",
     # Raises of the safety service
@@ -711,6 +765,184 @@ def test_the_rev_25_row_claims_nothing_that_is_gone():
     assert "Layer-1 gate SLO test" not in row and "< 10 ms" not in row and "now floors to **CRITICAL**" not in row
     assert "lone-keyword→CRITICAL" not in row
     _holds(row, "0.85", "§11.10", "test_rev25_reconcile.py")
+
+
+# --- What the final round found (WS-12.F7) ---------------------------------------------------------------------------
+
+THERAPY_TEXTS = "**The texts of the therapy service"
+DIAGNOSIS_RULES = "**What the diagnosis service adds"
+
+
+def _asks(marker):
+    """The one question of 11.12 with ``marker``."""
+    listed = re.findall(r"^\d+\. (.*?)(?=^\d+\. |^\| )", _section("11.12"), re.MULTILINE | re.DOTALL)
+    [question] = [_flat(text) for text in listed if marker in _flat(text)]
+    return question
+
+
+def test_ws_12_f7_the_questions_of_the_sign_off_are_numbered():
+    numbers = [int(number) for number in re.findall(r"^(\d+)\. ", _section("11.12"), re.MULTILINE)]
+    assert numbers == list(range(1, len(numbers) + 1)) and len(numbers) >= 23
+
+
+def _bullets(lines):
+    return " ".join(f"- {line}" for line in lines)
+
+
+@pytest.mark.parametrize("text", [
+    ResponseGenerator.generate_safety_checkin_response(US), ResponseGenerator.generate_crisis_response(US),
+    ResponseGenerator.with_resources("", US).strip(),
+], ids=["check-in", "crisis reply", "added resources"])
+def test_ws_12_f7_the_record_quotes_every_safety_text_of_the_therapy_service(text):
+    _holds(_part(THERAPY_TEXTS, "**Harmful replies of the agents"), f"```text {_flat(text)} ```")
+
+
+def test_ws_12_f7_the_record_says_when_the_check_in_comes_and_asks_about_it():
+    part = _part(THERAPY_TEXTS, "**Harmful replies of the agents")
+    _holds(part, _bullets(ResponseGenerator.generate_safety_next_steps()),
+           "The safety check-in is the whole reply when the LLM gives none and the message is at ELEVATED",
+           "With the LLM off, that is every such turn.", "when the treatment plan cannot be read",
+           "unless the reply names every one of them", f"{CRISIS_WATCH_TURNS} messages of the person and {CRISIS_WATCH_MINUTES} minutes")
+    question = _asks("safety check-in")
+    assert "D-05" in question and "next steps" not in question
+    assert "D-05" in _asks("sentence before the resources") and "D-05" in _asks("therapy service's crisis reply")
+
+
+def test_ws_12_f7_a_question_about_the_wording_of_a_therapy_text_asks_about_nothing_else():
+    """A yes to a wording must not read as a yes to showing it, or to another text (ruling 3 of the brief)."""
+    markers = ("safety check-in is right", "therapy service's crisis reply", "sentence before the resources", "three next steps")
+    asked = [_asks(marker) for marker in markers]
+    assert len(set(asked)) == len(markers)
+    assert all(text.count("hether") == 1 for text in asked[:3])
+    assert asked[3].count("?") == 1 and "Should the app show the three next steps beside the check-in" in asked[3]
+
+
+def test_ws_12_f7_the_record_says_that_nobody_sees_the_next_steps_of_the_check_in():
+    """They would be data for the app. The one place of the orchestrator that names them is the reader of the answer."""
+    named = {path.name for path in (SERVICES / "orchestrator_service" / "src").rglob("*.py")
+             if "next_steps" in path.read_text(encoding="utf-8")}
+    hidden = named == {"therapy_agent.py"}
+    said = "The orchestrator does not pass them on, so nobody sees them in the pilot"
+    assert (said in _flat(_part(THERAPY_TEXTS, "**Harmful replies of the agents"))) == hidden
+    assert ("Nobody sees them in the pilot" in _asks("three next steps")) == hidden
+
+
+def _referral():
+    """What the first message of a session gains when the plan needs a referral."""
+    said, plain = (ResponseGenerator.generate_initial_message(1, SimpleNamespace(referral_required=needed))
+                   for needed in (True, False))
+    start = next(i for i, (a, b) in enumerate(zip(said, plain, strict=False)) if a != b)
+    return said[start:start + len(said) - len(plain)].strip()
+
+
+def test_ws_12_f7_section_2_says_which_level_of_care_a_plan_gets_and_quotes_the_referral():
+    levels = {severity: TreatmentPlanner.care_level(severity, None) for severity in SeverityLevel}
+    assert all(TreatmentPlanner.care_level(severity, score) == max(level, TreatmentPlanner.care_level(None, score))
+               for severity, level in levels.items() for score in range(28))
+    lowest = min(score for score in range(28) if TreatmentPlanner.care_level(None, score) == max(levels.values()))
+    referred = [severity.name for severity, level in levels.items() if level == max(levels.values())]
+    assert (lowest, referred, TreatmentPlanner.care_level(None, None).value) == (20, ["SEVERE"], 2)
+    section = _chapter("2.")
+    assert "classified by PHQ-9 score at baseline" not in _flat(section)
+    _holds(section, "the higher one of the PHQ-9 score and the stated severity counts", "With neither, the level is 2.",
+           f"PHQ-9 of {lowest} or more, or a stated severity of {referred[0]}", f'"{_referral()}"', "KNOWN-LIMITATIONS.md")
+    assert "D-05" in _asks("licensed clinician") and "D-05" in _asks("wording of that referral")
+
+
+def test_ws_12_f7_the_record_says_that_the_diagnosis_service_pages_for_the_elevated_self_harm_rule():
+    """Not the lexicon and not the safety service. Told by asking the screen of the service, also for an accident."""
+    texts = [text for text in WITNESSES["SH-HURT-SELF"] if screen_text(text).level == CrisisLevel.ELEVATED]
+    assert texts and all(screen_diagnosis_message(text).is_crisis for text in texts)
+    _holds(_statements(), "`SH-HURT-SELF` is ELEVATED (was HIGH): self-harm in its most general wording, told as past, with no "
+                          "intent and no repetition, pages nobody by the lexicon and the safety service",
+           "The diagnostic service pages for it, plain accidents included")
+    _holds(_part("**What the orchestrator does with a message (WS-10)**", "**What the chat model is told"),
+           "There is one exception: the diagnosis service pages for a self-harm statement at ELEVATED")
+    [asked] = [text for text in _questions().values() if "SH-HURT-SELF" in text]
+    assert "the diagnosis service pages for it, also for a plain accident" in asked
+    assert "D-06" in _asks("SH-HURT-SELF") and "accident" in _asks("SH-HURT-SELF")
+    _holds(_section("11.5"), "the diagnosis service reports a self-harm statement at ELEVATED as HIGH, and that pages (§11.10).")
+
+
+def test_ws_12_f7_every_question_that_says_elevated_pages_nobody_names_the_exception():
+    asked = [*_questions().values(), *re.findall(r"^\d+\. (.*?)(?=^\d+\. |^\| )", _section("11.12"), re.MULTILINE | re.DOTALL)]
+    said = [_flat(text) for text in asked if re.search(r"\bELEVATED\b[^.]*\bpages nobody\b", _flat(text))]
+    assert len(said) >= 2 and [text for text in said if "diagnosis service" not in text] == []
+    assert "with the one exception of the diagnosis service (question 18 of §11.12)" in _questions()[12]
+
+
+def test_ws_12_f7_the_record_holds_the_raise_rules_of_the_diagnosis_service():
+    calm = screen_diagnosis_message("ok")
+    raised = {name: raise_for_symptoms(calm, [name], source="llm") for name in SYMPTOM_RISK_CATEGORIES}
+    assert {(screen.level, screen.detection_layer) for screen in raised.values()} == {(CrisisLevel.HIGH, 3)}
+    assert raise_for_symptoms(calm, ["rumination"], source="llm") == calm
+    part = _part(DIAGNOSIS_RULES, "**What the chat model is told")
+    _holds(part, "same lexicon", "raises the message to HIGH", "cannot lower", "layer 3", "`safety.crisis.detected`",
+           "`_RISK_WORDS`", "`_DENIED_RISK`", "`_DENIED_PLAN`", "domain/risk.py", "no crisis yet",
+           "fewer than two symptoms, not counting {}, {} and {}".format(*sorted(_READ_TWICE)),
+           *(f"`{name}`" for name in SYMPTOM_RISK_CATEGORIES))
+    source = _source("diagnosis_service", "src", "domain", "risk.py")
+    assert all(re.search(rf"^{name}\b", source, re.MULTILINE) for name in ("_RISK_WORDS", "_DENIED_RISK", "_DENIED_PLAN"))
+    assert "D-05" in _asks("only the model of the diagnosis service names") and "D-05" in _asks("closed word lists")
+    assert "domain/risk.py" in _asks("closed word lists")
+
+
+def test_ws_12_f7_the_record_names_the_test_of_a_page_that_only_the_llm_causes():
+    path = "tests/integration/test_strict_llm_crisis_escalation.py"
+    assert (ROOT / path).is_file()
+    _holds(_known_gaps(), f"`{path}`", "WS-12.F3", "R-35")
+    assert "was not finished when this was written" not in _flat(DOC)
+
+
+def test_ws_12_f7_section_3_2_says_what_the_therapy_service_does_at_elevated():
+    section = _section("3.2")
+    assert "gives its normal reply" not in _flat(section)
+    _holds(section, "At ELEVATED it pages nobody", "crisis instructions", "the crisis resources", "no exposure",
+           "safety check-in", "§6", "§11.10")
+
+
+def test_ws_12_f7_section_1_says_that_nothing_scores_a_questionnaire():
+    """A module that a route uses loses its first line, and the sentence with it."""
+    library = {name: ast.get_docstring(ast.parse(_source("diagnosis_service", "src", "domain", name))).startswith("Library only")
+               for name in ("severity.py", "value_objects.py")}
+    said = "No route of the product reaches these scorers, and no part of it collects a questionnaire"
+    assert (said in _flat(_chapter("1."))) == all(library.values())
+
+
+def test_ws_12_f7_section_7_states_the_weights_of_the_trait_detector():
+    weights = {name: TraitDetectorSettings.model_fields[f"ensemble_weights_{name}"].default for name in ("llm", "liwc", "roberta")}
+    assert weights["roberta"] == 0  # a trained model needs its own sentence here
+    section = _chapter("7.")
+    _holds(section, f"LLM zero-shot {weights['llm']} + LIWC features {weights['liwc']}", "RoBERTa", "not trained and not used")
+    assert "fine-tuned 0.5" not in _flat(section)
+
+
+def test_ws_12_f7_the_record_says_that_the_classifier_reads_one_message():
+    refine = inspect.signature(IntentClassifier.refine_with_llm).parameters
+    alone = not {"history", "messages", "conversation_history"} & refine.keys()
+    said = "It gets the new message alone, without the turns before it"
+    assert (said in _flat(_part("**What the orchestrator does with a message (WS-10)**", "**What the chat model"))) == alone
+    question = _asks("classifier judge each message alone")
+    assert "D-05" in question and "D-22" in question
+
+
+def test_ws_12_f7_the_banner_and_the_sign_off_name_the_version_of_the_lexicon():
+    version = LEXICON_VERSION.rsplit(".", 1)[0]
+    assert f"version {version} of" in DOC.split("\n## 1.")[0]
+    assert "ages in words above ten" in _asks(f"Version {version}: whether medicine or therapy")
+
+
+@pytest.mark.parametrize("sentence", [
+    "Since version 1.2 a dash is read both ways as well: as a clause break, and as typed inside the clause.",
+    "every symbol character, emoji included (also one that this Python does not know yet), becomes a space",
+    "with no \"and\", no opening bracket and no new first-person subject",
+    "since version 1.2 no cue counts before one of these, nor before a form of stop or quit, also with one word between",
+    "and the cue counts. \"&\" and \"+\" are \"and\" there, and the slash of \"w/\" joins no list.",
+    "each with its dashes read both ways",
+    "(go and, went home and, going to the kitchen and; `_JOINED_GOING`)",
+])
+def test_ws_12_f7_section_11_3_says_how_version_1_2_reads(sentence):
+    _holds(_section("11.3"), sentence)
 
 
 def test_these_sections_quote_no_phrase_of_the_phrase_set():

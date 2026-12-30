@@ -1,9 +1,11 @@
 # tests/deploy/test_mvp_225_cors_origins.py
-"""MVP-225: strict deploys must set CORS_ALLOWED_ORIGINS for the two edge services; both trust exactly one proxy hop."""
+"""MVP-225: strict deploys must set CORS_ALLOWED_ORIGINS for the services that Caddy publishes; all trust exactly one proxy hop."""
+import re
+
 import pytest
 from deploy.env.compose_render import ComposeRenderError
 
-@pytest.mark.parametrize("service", ["user-service", "orchestrator-service"])
+@pytest.mark.parametrize("service", ["user-service", "orchestrator-service", "notification-service"])
 def test_cors_origins_reach_edge_services(render, service):
     r = render("strict", overrides={"CORS_ALLOWED_ORIGINS": "https://app.example.test"})
     env = r.services[service]["environment"]
@@ -15,7 +17,12 @@ def test_strict_render_requires_cors_origins(render):
         render("strict", drop=["CORS_ALLOWED_ORIGINS"])
 
 # --- WS-03.5 additions ------------------------------------------------------------------------------
-EDGE = ("orchestrator-service", "user-service")
+EDGE = ("orchestrator-service", "user-service", "notification-service")  # the last one: its crisis-alert routes (WS-13.F11)
+
+def test_every_service_that_caddy_publishes_is_checked_here():
+    from tests.deploy.conftest import REPO
+    caddyfile = (REPO / "Caddyfile").read_text(encoding="utf-8")
+    assert {f"{name}-service" for name in re.findall(r"reverse_proxy (\w+)-service:\d+", caddyfile)} == set(EDGE)
 
 @pytest.mark.parametrize("service", EDGE)
 def test_dev_edge_services_default_to_localhost_and_no_proxy_hop(render, service):

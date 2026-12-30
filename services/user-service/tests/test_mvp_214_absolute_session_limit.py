@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import fakeredis.aioredis
 import pytest
 from fastapi import FastAPI
+from fixtures import InMemoryUserRepository
 from identity_testkit import (
     SECRET,
     bearer,
@@ -23,9 +24,10 @@ from identity_testkit import (
 from pydantic import ValidationError
 from runtime_fakes import fake_runtime
 
-from src import identity_wiring
+from src import identity_wiring, main
 from src.auth import AuthenticationService, RedisSessionManager, SessionConfig, SessionManager
 from src.config import ServiceConfig, UserServiceSettings
+from src.domain.entities import User
 from src.infrastructure.jwt_service import TokenType
 from src.infrastructure.oauth_google import GoogleIdentity
 from src.main import ServiceState
@@ -255,3 +257,21 @@ async def test_the_service_passes_its_setting_to_the_session_manager(monkeypatch
     await identity_wiring.start_identity(fake_runtime(redis=None, environment="test"), app)
     session = await app.state.service.session_manager.create_session(user=_user())
     assert app.state.service.session_manager.ends_at(session) == session.created_at + timedelta(days=14)
+
+
+async def test_the_service_passes_its_lockout_settings_to_the_user_service(monkeypatch):
+    """WS-09.F6 (HUNT-tests-1): the running service locks after the configured wrong passwords, for the configured time.
+    Every other lockout test builds UserService itself and so has the defaults."""
+    monkeypatch.setenv("SECURITY_MAX_LOGIN_ATTEMPTS", "3")
+    monkeypatch.setenv("SECURITY_LOCKOUT_DURATION_MINUTES", "7")
+    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
+    users = InMemoryUserRepository()  # main composes the Postgres one
+    monkeypatch.setattr(state.user_service, "_user_repo", users)
+    user = await users.save(User(email="lockout@example.com", password_hash="h", display_name="L"))
+    for _ in range(2):
+        await state.user_service.record_login_attempt(user.user_id, False)
+    assert (await users.get_by_id(user.user_id)).locked_until is None
+    before = datetime.now(UTC)
+    await state.user_service.record_login_attempt(user.user_id, False)
+    locked_until = (await users.get_by_id(user.user_id)).locked_until
+    assert before + 7 * MINUTE <= locked_until <= datetime.now(UTC) + 7 * MINUTE

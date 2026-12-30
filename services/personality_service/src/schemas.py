@@ -181,6 +181,9 @@ class DetectPersonalityResponse(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     evidence: list[str] = Field(default_factory=list)
     processing_time_ms: float = Field(ge=0)
+    # False when no detector could read the text: the scores are then neutral, and ``assessment_source`` is only what was
+    # asked for.
+    has_evidence: bool = Field(default=True)
 
 
 class GetStyleRequest(BaseModel):

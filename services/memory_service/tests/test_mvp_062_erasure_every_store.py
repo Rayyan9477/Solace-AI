@@ -440,14 +440,20 @@ async def test_mvp_062_an_entry_that_cannot_be_read_fails_the_redis_erase(client
     """It may be the user's: to skip it would report an erasure that did not happen."""
     user_id = uuid4()
     await client.set(f"solace:memory:session:{uuid4()}", json.dumps({"user_id": str(user_id)}))
-    read = client.get
+    read, read_many = client.get, client.mget
 
     async def _get(key):
         if key.startswith(f"solace:memory:{unreadable}:"):
             raise ConnectionError(MARKER)
         return await read(key)
 
+    async def _mget(keys):  # the session entries are read in batches
+        if any(key.startswith(f"solace:memory:{unreadable}:") for key in keys):
+            raise ConnectionError(MARKER)
+        return await read_many(keys)
+
     monkeypatch.setattr(client, "get", _get)
+    monkeypatch.setattr(client, "mget", _mget)
     with capture_logs() as logs, pytest.raises(ConnectionError):
         await cache.delete_user_cache(user_id)
     assert MARKER not in repr(logs)

@@ -75,7 +75,9 @@ another name, or as a list, gets a 422 and the text is **not** checked for a cri
 - `thread_id` continues a conversation. It is a UUID, or `<your user id>:<session id>` (the form that a socket uses).
   For a new one, get it from `POST /sessions` first, or make a UUID yourself. You can leave it out, but then only the
   answer names the new thread: if the answer is lost, you cannot find the message.
-- `session_id` is your own label for the visit. A new one is made when you leave it out.
+- `session_id` is the id under which a new conversation is kept. A new one is made when you leave it out. It belongs to
+  the thread: with a later message of the thread you can leave it out, and another one changes nothing. The answer names
+  the one that the thread has.
 - Other fields are ignored. A `user_id` is ignored: the user is the one of the token.
 
 Answer `200`:
@@ -130,6 +132,9 @@ item only when there is one.
 ]
 ```
 
+- Each message counts against the limit of `/chat`, 30 messages a minute for one user. A message over it gets an error
+  item with the code `RATE_LIMIT_EXCEEDED` and no reply; the others are answered, the most urgent ones first. Its text
+  was checked: look at `crisis`. Let the user send it again after a minute.
 - Give each message a `thread_id`, also in a new conversation. Without it you cannot find a lost answer.
 - Two messages run at the same time. The most urgent ones start first.
 - More than 10 messages are a `422`. No message gets a reply, but the text is checked for a crisis: look at `crisis`.
@@ -279,6 +284,7 @@ for your logs and support. New codes can appear: ignore the ones that you do not
 | `crisis_event_unpublished` | The same, seen by a part of the service | Show the resources |
 | `safety_service_timeout` | The second safety check was too slow. The first one ran | Show the reply |
 | `safety_service_unavailable` | The second safety check did not answer. The first one ran | Show the reply |
+| `safety_llm_unavailable` | The second safety check ran without the language model. Its other layers and the first check ran | Show the reply |
 | `llm_unavailable` | The language model did not answer. The reply is simpler | Show the reply |
 | `llm_timeout` | The language model was too slow | Show the reply |
 | `llm_bad_response` | The answer of the language model could not be read. The reply is simpler | Show the reply |
@@ -286,6 +292,7 @@ for your logs and support. New codes can appear: ignore the ones that you do not
 | `therapy_turn_failed` | The therapy part failed on a message at risk. The reply is a safe one with the crisis resources | Show the reply and, if set, `crisis` |
 | `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |
 | `personality_unavailable` | The style part did not answer | Show the reply |
+| `personality_words_only` | The style part read the message without the language model, or could read nothing in it. The style fits less well | Show the reply |
 | `assessment_unavailable` | The assessment part did not answer | Show the reply |
 | `memory_unavailable` | The memory part did not answer. The reply can lack context | Show the reply |
 | `memory_context_unavailable` | The same, seen by a part of the service | Show the reply |
@@ -507,6 +514,9 @@ For any other close, connect again and wait longer each time: 1, 2, 4, 8, then 3
 | Bytes in one socket frame | 8192 | `INVALID_FRAME` |
 | Bytes in one socket frame that the server reads at all | 16384 | close `1009` |
 | Quiet time of a socket | 300 seconds | close `1000` |
+
+Each message of a batch counts like one `/chat` request, so `/chat` and `/batch` together give 30 messages a minute. A
+batch itself is one request of the 60.
 
 A message of 4000 characters can be more than 8192 bytes, for example in a script with 3 bytes for each character.
 Send it with `POST /chat`.

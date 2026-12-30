@@ -56,7 +56,8 @@ def test_postgres_is_the_platform_image():
     assert _services("docker-compose.prod.yml").get("postgres", {}).get("image", POSTGRES_IMAGE) == POSTGRES_IMAGE
     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
     assert re.findall(r"^ARG POSTGRES_IMAGE=(\S+)$", dockerfile, re.M) == [POSTGRES_IMAGE]
-    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == ["${POSTGRES_IMAGE}"]
+    gosu, *rest = re.findall(r"^FROM (\S+)", dockerfile, re.M)   # WS-01.F6: the first stage only builds gosu
+    assert rest == ["${POSTGRES_IMAGE}"] and re.fullmatch(r"golang:\S+@sha256:[0-9a-f]{64}", gosu)
 
 
 @pytest.mark.integration

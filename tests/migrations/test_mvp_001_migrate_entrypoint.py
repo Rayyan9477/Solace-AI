@@ -12,7 +12,7 @@ import asyncpg
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-HEAD = "021_personality_analytics"
+HEAD = "023_memory_session_summaries"
 
 
 def _env(**extra: str) -> dict[str, str]:
@@ -78,6 +78,44 @@ def test_mvp_001_cli_waits_then_fails_for_an_unreachable_database() -> None:
 def test_mvp_001_cli_requires_a_database_url() -> None:
     r = _migrate(_env(), "upgrade", "head", timeout=120)
     assert r.returncode == 2 and "DATABASE_URL" in r.stderr
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize(("url", "named"), [
+    ("postgresql://solace_migrator:SYNTHETIC-PW-1@127.0.0.1:1/solace", "POSTGRES_HOST"),
+    ("postgresql://solace_migrator:SYNTHETIC-PW-1@localhost:1/solace", "POSTGRES_HOST"),
+    ("postgresql://solace_migrator:SYNTHETIC-PW-1@[::1]:1/solace", "POSTGRES_HOST"),
+    ("postgresql://solace_migrator:SYNTHETIC-PW-1@%6Cocalhost:1/solace", "POSTGRES_HOST"),
+    ("postgresql+asyncpg://solace_migrator@postgres:1/solace", "POSTGRES_PASSWORD"),
+    ("postgresql://solace_migrator:@postgres:1/solace", "POSTGRES_PASSWORD"),
+    ("postgresql://solace_migrator:%20@postgres:1/solace", "POSTGRES_PASSWORD"),
+])
+def test_ws04_f6_a_strict_job_refuses_what_the_services_refuse(environment, url, named) -> None:
+    """Before any login: a URL that names this machine, or that has no password (AUD-WS-02-2)."""
+    r = _migrate(_env(DATABASE_URL=url, ENVIRONMENT=environment, POSTGRES_SSL_ROOT_CERT="/nowhere/ca.crt"), "current",
+                 "--wait-timeout", "1", timeout=120)
+    assert r.returncode == 2 and named in r.stderr and "DATABASE_URL" in r.stderr, r.stderr[-2000:]
+    assert "SYNTHETIC-PW-1" not in r.stdout + r.stderr
+
+
+def test_ws04_f6_a_strict_job_takes_a_remote_host_with_a_password() -> None:
+    for host in ("postgres", "10.0.0.5", "[2001:db8::1]"):      # it gets as far as the root certificate
+        r = _migrate(_env(DATABASE_URL=f"postgresql://solace_migrator:SYNTHETIC%2FPW-1@{host}:1/solace", ENVIRONMENT="production"),
+                     "current", "--wait-timeout", "1", timeout=120)
+        assert r.returncode == 2 and "POSTGRES_SSL_ROOT_CERT" in r.stderr and "POSTGRES_HOST" not in r.stderr, (host, r.stderr[-2000:])
+
+
+def test_ws04_f6_the_docstring_says_that_get_dsn_encodes() -> None:
+    from scripts.db.migrate import resolve_database_url
+
+    assert "yet" not in resolve_database_url.__doc__
+
+
+def test_ws04_f6_alembic_alone_refuses_to_run_without_a_database_url() -> None:
+    """migrations/env.py, without the migrate entrypoint in front of it (AUD-WS-02-5)."""
+    r = subprocess.run([sys.executable, "-m", "alembic", "-c", str(ROOT / "alembic.ini"), "current"], cwd=ROOT, env=_env(),  # noqa: S603
+                       capture_output=True, text=True, timeout=120, check=False)
+    assert r.returncode != 0 and "DATABASE_URL is required to run migrations" in r.stderr, r.stderr[-2000:]
 
 
 @pytest.mark.realinfra
@@ -228,7 +266,7 @@ async def test_migrate_async_checks_who_owns_alembic_version_afterwards(pg_serve
     def foreign_alembic(*_args: object) -> None:  # an "upgrade" that ran as another role
         with psycopg.connect(pg_server.superuser_dsn(fresh_database), autocommit=True) as conn:
             conn.execute("CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY)")
-            conn.execute("INSERT INTO alembic_version VALUES ('021_personality_analytics')")
+            conn.execute("INSERT INTO alembic_version VALUES ('023_memory_session_summaries')")
 
     monkeypatch.setattr(migrate, "_run_alembic", foreign_alembic)
     with pytest.raises(migrate.MigrateError, match="alembic_version is owned by postgres, not solace_migrator"):

@@ -1,0 +1,10 @@
+# Installed by `solace-host.sh first-start`. The alarms of solace-staging-watch count periods of five minutes, so each gets one.
+[Unit]
+Description=Solace heartbeat for the watcher outside the host
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

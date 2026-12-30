@@ -16,7 +16,7 @@ All detections about one user are one episode, as long as each comes within `NOT
 | Status | Meaning | What a new detection does |
 |---|---|---|
 | `open` | Nobody has acknowledged it. | Same or lower level: nothing is sent. Higher level: a new page. Any level, when all re-pages are used up and the last page is older than the window: a new page, and the re-pages start again. |
-| `acknowledged` | Somebody took it over. | Same or lower level: one update per window, to who acknowledged it, or to the clinicians of the first page if that is unknown (after a link or an admin's acknowledgement, until a clinician acknowledges by id). Higher level: the episode is `open` again, with a new page and new re-pages. |
+| `acknowledged` | Somebody took it over. | Same or lower level: one update per window, counted anew from each acknowledgement of a rise, to who acknowledged it, or to the clinicians of the first page if that is unknown (after a link or an admin's acknowledgement, until a clinician acknowledges by id). Higher level: the episode is `open` again, with a new page and new re-pages. |
 | `resolved` | Finished. | A new episode with its own page. The same event again sends nothing. |
 
 After the window, a new detection starts a new episode, also when the old one is still open.
@@ -27,37 +27,60 @@ Who gets a page:
 2. When none of those mails is accepted: the primary clinicians on call who were not tried yet, and the fallback mailbox.
 3. The backups at once, together with the fallback mailbox, when there is no primary clinician left to try. When the care team and the primaries on call were tried and all failed, the backups are added about 15 seconds later.
 
+**Nobody is paged about themselves.** A clinician can chat like any other person. When a crisis is about them, the service leaves them out of every step above, of re-pages, updates and monitoring summaries, and goes to the next step at once. It cannot see two cases:
+
+- The fallback mailbox belongs to no account. If the person can read it, they see the page. Choose a mailbox that more than one person reads.
+- A clinician who chats with a second account is another person for the service, and can be paged about themselves. Whoever does that must not be on call alone: keep a second primary or a backup on call.
+
 A page for a rise after an acknowledgement also goes to who acknowledged (if known) and, for CRITICAL, to the primaries on call.
 
-**The primary on call is not paged when a care-team mailbox accepted the first page.** If that clinician is off duty, the person on call does not know. Re-pages go to the backups and the fallback mailbox, not to the primary. This is an open point of decision D-06. Until it is decided, whoever watches the fallback mailbox phones the primary on call at the first re-page.
+**The primary on call is not paged when a care-team mailbox accepted the first page.** If that clinician is off duty, the person on call does not know. Re-pages go to the backups and the fallback mailbox, not to the primary. This is an open point of decision D-06. Until it is decided, whoever watches the fallback mailbox phones the primary on call at the first re-page, after [the check that they are not the patient](#who-reads-the-fallback-mailbox).
 
 ## Acknowledging a crisis alert
 
 1. Open the link in the newest page and check the level.
 2. Press **Acknowledge the alert**. Opening the link alone acknowledges nothing.
-3. Sign in and acknowledge the same alert by its id: `POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge`, see the table below. The alert id is in the page. **The link alone does not open the patient record**, because it does not say who used it, unless the patient is assigned to you.
-4. Open the patient record and act.
+3. Open the second link in the mail, **Sign in**: `https://api.<DOMAIN>/api/v1/notifications/crisis-alerts/sign-in#<alert id>`. Give your email, password and second factor. Check the level and press **Acknowledge at level ...**. **The link alone does not open the patient record**, because it does not say who used it, unless the patient is assigned to you. If this page does not load, send [the request yourself](#when-the-sign-in-page-does-not-load) (`.../acknowledge`).
+4. You now see the id of the patient. Open the patient record with it and act.
 
 - With a login at hand, leave out the link and start with step 3. It acknowledges the alert too.
-- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page and changes nothing else. Do it before anybody resolves the alert.
+- **The sign-in page** says in words what went wrong. When it says "Treat the alert as not acknowledged", press again: that does no harm. It signs you out after 5 minutes without a touch and when you close or reload it. Sign in and press **Take over in my name** to see the patient id again. When you open its address again, also in the same tab, it asks for the alert anew. When it says "This can be old", it got no answer: do what the alert says below that. When you go on with something else before an answer is there, a dark line at the bottom says it: **"Alert ...: The alert is not acknowledged by you"** means that you have to go back to that alert.
+- An alert that is not in the list there can be resolved, have another id, be about you, or have been acknowledged a moment ago. Compare the id with the mail, choose the level that the mail shows, and press **Acknowledge**: the answer says which it is.
+- Step 3 records your name on the alert: the first clinician who does it gets the access, for 72 hours from the first acknowledgement (by link, by an admin or by id). It sends no page. If there was an update after the link was used, you now get it too. Do it before anybody resolves the alert.
 - **After a rise, do step 3 again, with the new level, also when you did it before.** The alert is open again and needs a new acknowledgement. When that comes by link or by an admin, the alert names nobody any more: your access to the record ends, and the updates no longer go to you, until you do step 3 again. When another clinician does step 3 before you, the access is theirs.
 - If the record is closed to you, first do step 3 again. If that is accepted and the record stays closed, another clinician was first: ask them, or have the patient assigned to you.
-- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician has confirmed that they take over. After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
-- A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it.
+- An admin's acknowledgement ends the re-pages and is in the audit trail with the admin's id, but it opens no record and puts no name on the alert: a clinician still has to do step 3. An admin acknowledges only when a clinician who cannot do step 3 has confirmed that they take over, and a second clinician knows of the alert: the service cannot see here that the patient is that clinician ([Who reads the fallback mailbox](#who-reads-the-fallback-mailbox)). After a link it changes nothing. After a rise it takes off the name of the clinician who had the alert before: tell that clinician to do step 3 again.
+- A link works for **24 hours** and can acknowledge once. Every recipient has their own link, but the alert does not show who used it. Do not forward it. The service deletes a link 7 days after it was used or expired. The audit trail keeps the acknowledgement.
+- **An alert about yourself is for somebody else.** You get no page and no link about it, the list does not show it, and to acknowledge or resolve it by id is refused with HTTP 403 `OWN_ALERT`, also for an admin. If such a page reaches you all the same, do not use its link: phone a colleague. If somebody phones you to hand it over, say that it is about you.
 - **A confirmation can be refused** (HTTP 409): the level rose after the form was opened. The alert is still open. Check the level on the page and confirm again.
 - "Link not valid" means that nothing was acknowledged. Use the link in the newest page.
 - "Try again" means that the service did not answer. Treat the alert as not acknowledged.
-- The mails to the fallback mailbox have a link too. Use it only when a clinician has confirmed that they take over: it ends the re-pages.
+- "Too many requests" (HTTP 429) means that there were more than 60 requests with links in a minute from your network. The alert is not acknowledged. Sign in and do step 3: it has a limit of its own for each person. It also works while somebody floods the links and they answer "try again". While Redis is down nobody can sign in, so the links have a higher limit then: 300 a minute, five seconds after Redis failed. If they still answer 429, use a session that is already open, ask from another network, or wait a minute.
+- The mails to the fallback mailbox have a link too. It ends the re-pages and does not know who asks, so it also works for the patient. Use it only as in [Who reads the fallback mailbox](#who-reads-the-fallback-mailbox).
 
-With a clinician or admin login (`Authorization: Bearer <token>`):
+The sign-in page sends these requests with a clinician or admin login (`Authorization: Bearer <token>`). All three need a second factor: without one the answer is HTTP 403 `MFA_REQUIRED`. Then sign in again with your second factor ([clinician-onboarding.md](clinician-onboarding.md)), or acknowledge with the link meanwhile, which needs no login.
 
 | Task | Request | Through Caddy |
 |---|---|---|
 | Acknowledge | `POST /api/v1/notifications/crisis-alerts/{alert_id}/acknowledge` | yes |
 | Resolve | `POST /api/v1/notifications/crisis-alerts/{alert_id}/resolve` | yes |
-| List | `GET /api/v1/notifications/crisis-alerts?status=open` | **no**, only inside the Docker network |
+| List | `GET /api/v1/notifications/crisis-alerts?status=open` | yes |
 
 Send the level that you saw with the acknowledgement, as `{"level": "HIGH"}` or `{"level": "CRITICAL"}`. If the alert is at another level, open or acknowledged by link only, nothing is acknowledged: the answer is HTTP 409 `ALERT_LEVEL_CHANGED` with the current level. Check the patient again, then send that level. A request without `level` still acknowledges, whatever the level is by then. A level that cannot be read is refused with HTTP 422.
+
+The answer to an acknowledgement by id holds the `user_id` of the patient, also when the page names nobody and also after a link, if you are the clinician whose name is on the alert. With it you find the record. It is empty for an admin and for a clinician who came second.
+
+**To resolve an alert ends every page and update about it**, so it closes only what somebody has seen. On the sign-in page, press **Resolve the alert** and confirm; after another crisis the page first asks you to look at the patient. With a request, send the level here too. A refusal changes nothing, and its `message` says what to do:
+
+| Answer (HTTP 409) | Meaning | What to do |
+|---|---|---|
+| `ALERT_LEVEL_CHANGED` | The alert is at another level than you sent. | Check the patient. If the alert is open, acknowledge it at the level in the answer. Then resolve it with that level. |
+| `ALERT_NEWER_CRISIS`, `crisis_at` is empty | The alert is open, and nobody has acknowledged its latest crisis. | Check the patient, acknowledge the alert at the level in the answer, then resolve it. |
+| `ALERT_NEWER_CRISIS` with a `crisis_at` | There was another crisis at the same level after the acknowledgement. | Check the patient, then resolve again with that time, as `{"level": "HIGH", "crisis_at": "<time from the answer>"}`. |
+
+An older client that sends no level gets the same refusals for a crisis that nobody acknowledged.
+
+**The account of the patient is closed.** A person can delete their account while the alert is open. The alert stays open and is paged again, under another `user_id`, and the page says that the account was closed or is not found. This is not a refusal of consent, and it can be a sign of danger. No record can be opened any more. Look for an earlier page with the same reference: it can hold the name and the contact, if the person had consented. Ask who had that page, by phone. If nobody has a contact, tell the clinical lead, then acknowledge the alert.
 
 Without the list, an operator finds the open alerts, oldest first, as below. For every `docker compose` command, first do [Set up](alerting.md#set-up) in alerting.md.
 
@@ -67,7 +90,34 @@ docker compose exec -T notification-service /app/docker/entrypoint.sh python -m 
 
 The command writes one row into the audit trail for each patient it shows, with your login, before it prints. Give your own work login, such as `j.doe`: no full name and no address. When the trail cannot be written it prints nothing and says why. Try again; if a person may be in danger, add `--emergency`: it then prints all the same. If its last line says that rows are missing, write your name, the time and the alert ids into the incident record.
 
-The reference in a page is the first 8 characters of `alert_id`. A page about a patient without crisis-contact consent names nobody, so the clinician may need the `user_id` from here to find the record: give it by phone. `page_count` 0 means that no clinician has had any page yet.
+The reference in a page is the first 8 characters of `alert_id`. A page about a patient without crisis-contact consent names nobody, so a clinician who has only used the link may need the `user_id` from here to find the record: give it by phone. Who acknowledges by id gets it in the answer. `page_count` 0 means that no clinician has had any page yet.
+
+### When the sign-in page does not load
+
+Do the same steps in a terminal (bash, with `curl` and `python3`). Copy the whole block, change the first four values, and answer what it asks for. The app gives a new code every 30 seconds, and each code works once. For a recovery code write `recovery_code` in place of `code`.
+
+```bash
+(
+API="https://api.<DOMAIN>"
+ALERT="<alert id>"
+LEVEL="CRITICAL"   # as in the mail: CRITICAL or HIGH
+EMAIL="<your email>"
+json() { python3 -c 'import json, sys; print(json.dumps(dict(zip(sys.argv[1:], sys.stdin.read().split("\n")))))' "$@"; }
+field() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"; }
+post() { curl -sS "$API$1" -H "Content-Type: application/json" --data-binary @-; }
+read -rsp "Password: " PASSWORD; echo
+STEP=$(printf '%s\n%s' "$EMAIL" "$PASSWORD" | json email password | post /api/v1/auth/login | field mfa_token)
+read -rp "Code: " CODE
+TOKEN=$(printf '%s\n%s' "$STEP" "$CODE" | json mfa_token code | post /api/v1/auth/mfa/verify | field access_token)
+curl -sS "$API/api/v1/notifications/crisis-alerts/$ALERT/acknowledge" -H "Content-Type: application/json" \
+  -d "{\"level\": \"$LEVEL\"}" -H @<(printf 'Authorization: Bearer %s' "$TOKEN"); echo
+)
+```
+
+- The last line has `"status":"acknowledged"`: it is done. `user_id` is the id of the patient. Open the record.
+- The last line has `Token is invalid`, `Invalid` or `Missing authentication credentials`: the sign-in did not work. Run the block again, with the next code.
+- Another answer with a `code`: see the tables above.
+- An error of `curl`, or no answer: the service is away. Treat the alert as not acknowledged, use the link in the mail, and phone the backup.
 
 ## Re-paging and the fallback mailbox
 
@@ -80,17 +130,20 @@ The reference in a page is the first 8 characters of `alert_id`. A page about a 
 - Once a clinician who had the page acknowledges, a waiting re-page is not sent any more.
 - **After the last re-page the service is silent** until a new detection comes. The alert stays open, and [CrisisAlertsUnacknowledged](alerting.md#crisisalertsunacknowledged) keeps firing.
 
+### Who reads the fallback mailbox
+
 **A person must read the fallback mailbox at all hours.** For every mail in it:
 
-1. Phone the primary on call, then the backup, then the clinical lead, until one of them takes the alert over.
-2. Ask them to acknowledge it with their own link, or use the link in the mailbox for them.
-3. `(re-page 3)` is the last mail about this alert. Do not leave it before a clinician has confirmed.
+1. Check whom you are about to phone. The primary on call can be the patient: the service then leaves them out and sends the page to this mailbox at once, and the page does not say so. When the page names a clinician as the patient, never hand the alert to them: phone the backup or the clinical lead, and say whom the alert is about.
+2. Phone the primary on call, then the backup, then the clinical lead, without the person from step 1, until one of them takes the alert over.
+3. Ask them to acknowledge the alert by its id, with their own login, while you are on the phone. The service then refuses the person it is about. If the answer is `OWN_ALERT`, that person is the patient, and the alert is still open: phone the backup or the clinical lead. Who cannot sign in uses the link in a page that they got themselves; the patient gets none. Use the link in the mailbox only when a clinician cannot sign in and has no such page, and a second clinician has confirmed that they know of the alert too.
+4. `(re-page 3)` is the last mail about this alert. Do not leave it before a clinician has confirmed.
 
 An accepted mail is not a read mail: a mailbox can bounce it later. Only an acknowledgement ends the re-pages.
 
 ## When delivery fails (DLQ and re-drive)
 
-**The mail fails.** The page stays pending. The service tries again every 15 seconds for the first 5 minutes and then about every 3 minutes, without an end, until a clinician has it or the alert is resolved. A re-page waits for a backup or the fallback mailbox instead, and stops at the acknowledgement (see [Re-paging](#re-paging-and-the-fallback-mailbox)). Nothing has to be sent by hand. Check the relay as described under [CrisisAlertDeliveryFailed](alerting.md#crisisalertdeliveryfailed), and phone a clinician meanwhile.
+**The mail fails.** The page stays pending. The service tries again every 15 seconds for the first 5 minutes and then about every 3 minutes, without an end, until a clinician has it or the alert is resolved. A re-page waits for a backup or the fallback mailbox instead, and stops at the acknowledgement (see [Re-paging](#re-paging-and-the-fallback-mailbox)). Nothing has to be sent by hand. Check the relay as described under [CrisisAlertDeliveryFailed](alerting.md#crisisalertdeliveryfailed), and phone a clinician meanwhile, but not the patient: see [Who reads the fallback mailbox](#who-reads-the-fallback-mailbox).
 
 **The event cannot be handled**, for example because of a database error. The consumer tries it 5 times and then stores it in `event_dead_letter`. notification-service handles it again by itself (the re-drive), first within about a minute and then with growing pauses of up to an hour. The page goes out as soon as it works. After 10 failed re-drives, or at once for an event that it cannot read, the row is parked: it is not tried again. [DLQUnresolved](alerting.md#dlqunresolved) fires while a row is unresolved, parked or not.
 
@@ -101,8 +154,26 @@ docker compose exec -T notification-service /app/docker/entrypoint.sh python -m 
 It leaves the same rows in the audit trail as the list of the open alerts, and takes `--emergency` too. `consumer_group` says who gave up: `solace-group-notifications` is notification-service itself, and `outbox:<service>` a service that could not send the event ([The event was never sent](#the-event-was-never-sent)). For a row of `solace-group-notifications`:
 
 - `is_retriable` is `t`: fix the cause; the row is handled at its next turn.
-- `is_retriable` is `f` (parked): assume a crisis that nobody was told about. Give the user id to the on-call clinician by phone, then give the row to the engineering team. No command re-drives a parked row yet. Never delete it.
+- `is_retriable` is `f` (parked): assume a crisis that nobody was told about. Give the user id to the on-call clinician by phone. Then [settle the row](#settle-a-parked-dead-letter): while it is there, another dead letter of the group raises no new alert. Never delete it.
 - Do not print `original_event` or `raw_payload`: they can hold what the patient wrote.
+
+### Settle a parked dead letter
+
+These commands cover every consumer group. They show ids, codes and times only, never what an event says, and each patient that they show and each row that they change gets a row in the audit trail with your login. Without the trail they do nothing.
+
+```bash
+docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters list --operator "<your login>"
+docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters send-again --group solace-group-notifications --operator "<your login>"
+docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters send-again --id <id> --operator "<your login>" --confirm
+docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters close --id <id> --reason by-hand --operator "<your login>" --confirm
+```
+
+- `--id` can be repeated. `--group` takes every parked row of a group, at most 200 in one run. Without `--confirm` nothing changes: look at the column `result` first.
+- **`send-again`** gives the row back to its service, which handles it within about a minute. Repair the cause first, or the row is parked again after 10 more tries. An event that could not be read (`parked_because` is `event cannot be read` or `unknown event type`) needs a release that can read it. The first page about an old crisis is late: compare `Detected at`.
+- **A crisis event is held back when a page for its episode reached a clinician** (`page_went_out` is `t`): a second page would send them to a case that they have. If you are not sure that they took the person over, phone them: nothing else makes sure. `--although-paged` is no second page: notification-service gets the event once more, never pages a turn that has an alert already, and seldom pages an open episode again. `f` means that no page at this level arrived: phone first, then send it again.
+- **For a row whose `result` has `pages nobody`, nobody is paged when you send it again. Phone the clinician.** With `the clinician who took over gets an update`, a clinician has acknowledged the alert already and gets at most a mail with an update: phone them all the same. A row of `solace-group-notifications` whose turn has an alert already is held back in any case, because sending it again does nothing: once a clinician has the person, close it with `by-hand`, or with `paged` when `page_went_out` is `t`.
+- **`close`** ends the alert for good and sends nothing. The reasons: `by-hand`, the work is done: for a crisis, a clinician has taken the person over; `paged`, a page for the episode went out; `not-needed`, nobody misses the event. A crisis without a page, an event that nobody can read, and a `user.deleted` or `user.erasure.completed` close with `by-hand` only. For `user.deleted` that means that the service of the group has erased the person: sending it again is the way to get there.
+- A closed row is deleted after 30 days, with its content. An open one stays, also when the account is erased, if it is a crisis.
 
 ### The event was never sent
 

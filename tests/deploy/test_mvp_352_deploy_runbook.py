@@ -692,7 +692,7 @@ def test_no_procedure_that_the_checklist_sends_to_starts_everything():
             if EVERYTHING.search(sections[anchor]):
                 followed += 1
                 flat = " ".join(point.split())
-                assert re.search(r"\*\*[Ll]eave out its last step, `docker compose up -d --force-recreate`", flat), (number, anchor)
+                assert re.search(r"\*\*[Ll]eave out its last step, `docker compose up -d --force-recreate --no-build`", flat), (number, anchor)
     assert followed   # "Rotate a secret" is one
 
 
@@ -700,7 +700,7 @@ def test_the_database_has_its_present_passwords_before_the_first_command_that_ne
     """The restored roles have those of the restored time, and the comparison signs in as solace_app."""
     start = _bash_block(_points()[1], "ALTER ROLE")
     known = _bash_block(_raw_step(SECRETS_RUNBOOK, "Database passwords"), "ALTER ROLE")
-    assert known.rstrip().endswith("docker compose up -d --force-recreate")
+    assert known.rstrip().endswith("docker compose up -d --force-recreate --no-build")
     assert start.replace("cd /opt/solace\n", "").strip() == known.rstrip().rsplit("\n", 1)[0].strip()
     assert "scripts.restore_list" not in _points()[1] and "scripts.restore_list" in _points()[2]
 
@@ -762,8 +762,8 @@ def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old
     assert list(_points()) == list(range(1, 12))
     _in_order(text, "docker compose up -d --force-recreate --wait postgres", "ALTER ROLE", "scripts/db/crisis_events.sql",
               "scripts.restore_list --compare", "AUTH_PRIVATE_KEY_PEM", "grep -vxE 'caddy|notification-service'", "scripts.end_credentials", "/on-call",
-              "scripts.erase_accounts", "up -d --force-recreate notification-service", "scripts.restore_list --compare",
-              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate caddy", "Forgot password", "shred -u")
+              "scripts.erase_accounts", "up -d --force-recreate --no-build notification-service", "scripts.restore_list --compare",
+              "/users/on-call-clinicians", "scripts.send_test_page", "up -d --force-recreate --no-build caddy", "Forgot password", "shred -u")
     # nothing starts Caddy before that, not even by itself
     started = [line for block in re.findall(r"```bash\n(.*?)```", text, re.S) for line in block.splitlines()
                if re.search(r"docker compose .*\bup\b", line)]
@@ -773,7 +773,7 @@ def test_the_checklist_after_a_restore_goes_in_the_order_that_leaves_nothing_old
 
 
 def test_the_services_that_start_first_are_all_but_caddy_and_the_pager(tmp_path):
-    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Before the services start again"), "grep -vxE")
+    block = _bash_block(_raw_step(BACKUP_RUNBOOK, "Before the services start again"), "grep -vxE").replace("<PRESENT_TAG>", "synthetic")
     log = tmp_path / "log"
     stub = tmp_path / "bin/docker"   # xargs runs a program, not a function
     stub.parent.mkdir()
@@ -781,7 +781,7 @@ def test_the_services_that_start_first_are_all_but_caddy_and_the_pager(tmp_path)
                     f" *) echo \"$*\" >> {log};; esac\n", encoding="utf-8")
     stub.chmod(0o755)
     res = _as_operator(tmp_path, f"export PATH={stub.parent}:$PATH; {block}", 'command docker "$@"')
-    assert "compose up -d --force-recreate user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
+    assert "compose up -d --force-recreate --no-build user-service postgres" in log.read_text(encoding="utf-8"), res.stderr
 
 
 def _against_a_server(tmp_path, *blocks):
@@ -806,10 +806,13 @@ def _against_a_server(tmp_path, *blocks):
     Thread(target=server.serve_forever, daemon=True).start()
     try:
         script = "".join(blocks).replace("<USER_ID>", "u1").replace("<CLINICIAN_ID>", "c1").replace(
-            "http://127.0.0.1:8001", f"http://127.0.0.1:{server.server_port}")
+            "http://$IP:8001", f"http://$IP:{server.server_port}")
         script = re.sub(r"\bread -\w+ '[^']*' (\w+)", lambda m: f"{m[1]}='{TYPED[m[1]]}'", script)
         log = tmp_path / "argv"
-        res = _as_operator(tmp_path, script, f'echo "$*" >> {log}\nshift 4\n"$@"')
+        # the container of user-service has the address of the server; what curl gets is written down as well (WS-01.F6)
+        script = f'curl() {{ echo "curl $*" >> {log}; command curl "$@"; }}\n' + script
+        res = _as_operator(tmp_path, script, f'''echo "$*" >> {log}
+case "$*" in "compose ps -q user-service") echo c0;; "inspect -f "*" c0") echo 127.0.0.1; echo 192.0.2.7;; *) return 1;; esac''')
     finally:
         server.shutdown()
         server.server_close()
@@ -890,7 +893,7 @@ def test_a_rotation_during_a_restore_goes_back_to_the_checklist():
         assert len(rule.findall(" ".join(text.split()))) == 1, name
     # beside the line that it is about: before the block that ends with it, and right behind it in the text
     assert rule.search(" ".join(passwords.split("```bash", 1)[0].split()))
-    assert re.search(r"`docker compose up -d --force-recreate` with all of the stack's files \([^)]*\)\. During a restore,",
+    assert re.search(r"`docker compose up -d --force-recreate --no-build` with all of the stack's files \([^)]*\)\. During a restore,",
                      " ".join(finish.split()))
     assert "\n### Before the services start again\n" in BACKUP_RUNBOOK
 
@@ -1015,24 +1018,24 @@ def _sections(text):
 def test_the_services_stop_before_a_running_stack_is_recreated():
     """`up --force-recreate` alone stops Postgres first: a crisis of that moment is held in memory only, and lost."""
     assert dict(_sections(DEPLOY_RUNBOOK)).keys() >= {STOP_SECTION}
-    # stopped by `down` (Rollback), or a dev stack, where nobody is waiting for help
-    other = {("deploy", "Rollback"), ("secrets", "Dev: your own generated secrets (optional)"),
+    # a dev stack, where nobody is waiting for help
+    other = {("secrets", "Dev: your own generated secrets (optional)"),
              ("secrets", "Clean the keys out of a working-tree `.env` (owner, once)")}
     seen = set()
     for name, text in (("deploy", DEPLOY_RUNBOOK), ("DEPLOY", DEPLOY), ("secrets", SECRETS_RUNBOOK), ("BRINGUP", BRINGUP)):
         for title, part in _sections(text):
-            command = re.search(rf"^ *{RECREATE}|`{RECREATE}`", part, re.M)
+            command = re.search(rf"^ *{RECREATE}|`{RECREATE}(?: --no-build)?`", part, re.M)
             if command is None or title == STOP_SECTION:
                 continue
             seen.add((name, title))
             if (name, title) not in other:
                 link = "(#stop-the-services-in-order)" if name == "deploy" else STOP_LINK
                 assert link in part[:command.start()], (name, title)
-    assert seen >= other | {("deploy", "Upgrade"), ("DEPLOY", "6.5 Start"), ("secrets", "Change a secret on a running stack"),
+    assert seen >= other | {("deploy", "Upgrade"), ("deploy", "Rollback"), ("DEPLOY", "6.5 Start"), ("secrets", "Change a secret on a running stack"),
                             ("secrets", "Rotate a secret"), ("secrets", "Rotate the audit key"), ("secrets", "Database passwords"),
                             ("BRINGUP", "3. Build + start the stack")}
     down = dict(_sections(DEPLOY_RUNBOOK))["Rollback"]
-    assert down.index("docker compose down") < down.index(RECREATE)
+    assert down.index("(#stop-the-services-in-order)") < down.index("scripts.restore_list") < down.index("docker compose down") < down.index(RECREATE)
     for name in ("docker-compose.yml", "docker-compose.prod.yml"):       # the comments that show the command
         head, found, _ = (REPO / name).read_text(encoding="utf-8").partition(" up -d --force-recreate")
         assert found and "docs/runbooks/" + STOP_LINK in head, name

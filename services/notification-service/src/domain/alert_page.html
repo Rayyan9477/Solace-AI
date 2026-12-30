@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Crisis alerts</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ground: #f3f5f7; --sheet: #ffffff; --ink: #15191e; --soft: #4b5560; --line: #c3cad2; --field: #6b7682;
+  --press: #0b4f8a; --on-press: #ffffff; --good: #e0f2e6; --warn: #fdeccd; --bad: #fbe0dd;
+  --critical: #a81e16; --high: #8a4700; --other: #46505b;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #101418; --sheet: #1a2026; --ink: #eceff2; --soft: #b0bac4; --line: #3a444e; --field: #8794a1;
+    --press: #8cc4f5; --on-press: #0a1c2c; --good: #17392a; --warn: #45330d; --bad: #4d211e;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 1.0625rem/1.5 system-ui, sans-serif; }
+header, main { max-width: 38rem; margin: 0 auto; padding: 0 1rem; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; min-height: 4.5rem; }
+html { scroll-padding-bottom: 14rem; }  /* so that the lines at the bottom do not lie over what has the focus */
+main { padding-bottom: 14rem; }
+h1, h2, p, dl, fieldset { margin: 0 0 1rem; }
+h1 { margin: 0; font-size: clamp(1.25rem, 5.5vw, 1.5rem); line-height: 1.25; }
+h2 { font-size: 1.25rem; line-height: 1.3; }
+section, article { background: var(--sheet); border: 1px solid var(--line); border-radius: .5rem; padding: 1.25rem 1.25rem .25rem; margin-bottom: 1rem; }
+#alerts { background: none; border: 0; padding: 0; }
+.soft, dt, summary { color: var(--soft); }
+.soft { font-size: .9375rem; }
+label, legend { display: block; font-weight: 600; margin-bottom: .25rem; padding: 0; }
+fieldset { border: 0; padding: 0; }
+fieldset label, .tick { display: flex; align-items: center; gap: .75rem; min-height: 3rem; margin: 0; font-weight: 400; }
+input { font: inherit; color: inherit; }
+input:not([type=radio], [type=checkbox]) { width: 100%; min-height: 3rem; padding: .5rem .75rem; margin-bottom: 1rem; background: var(--sheet); border: 1px solid var(--field); border-radius: .375rem; }
+input[type=radio], input[type=checkbox] { width: 1.5rem; height: 1.5rem; flex: none; margin: 0; accent-color: var(--press); }
+button { font: inherit; font-weight: 600; min-height: 3rem; padding: .5rem 1.25rem; border-radius: .375rem; border: 1px solid var(--press); background: none; color: var(--press); cursor: pointer; }
+#sign-out { white-space: nowrap; }
+button.main { background: var(--press); color: var(--on-press); }
+[data-busy=""] button { cursor: progress; opacity: .75; }
+.buttons { display: flex; flex-wrap: wrap; gap: .75rem; margin-bottom: 1rem; }
+.buttons button { flex: 1 1 12rem; }
+:focus-visible { outline: 3px solid var(--press); outline-offset: 2px; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .375rem 1rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+.level { display: inline-block; padding: 0 .625rem; border-radius: .25rem; font-weight: 700; color: #ffffff; background: var(--other); }
+.CRITICAL { background: var(--critical); }
+.HIGH { background: var(--high); }
+.id { font-family: ui-monospace, monospace; font-size: .9375rem; user-select: all; }
+.told { padding: .75rem 1rem .75rem; border-radius: .375rem; margin-bottom: 1rem; background: var(--warn); }
+.told p { margin: 0; }
+.told p + p { margin-top: .5rem; }
+.told p:first-child { font-weight: 600; }
+.good { background: var(--good); }
+.bad { background: var(--bad); }
+summary { min-height: 3rem; padding: .625rem 0; cursor: pointer; }
+#lines { position: fixed; inset: auto 0 0; text-align: center; background: var(--ink); color: var(--ground); }
+#lines p { margin: 0; padding: .75rem 1rem; }
+#lines p:empty { padding: 0; }
+#answer { font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+<h1 id="title" tabindex="-1">Crisis alerts</h1>
+<button type="button" id="sign-out" hidden>Sign out</button>
+</header>
+<main>
+<noscript><p>This page needs JavaScript. Without it, acknowledge the alert with the other address in the mail, and phone a colleague who can sign in.</p></noscript>
+<div id="notice" class="told" role="alert" tabindex="-1" hidden></div>
+<section id="sign-in" hidden>
+<h2>Sign in</h2>
+<p>Here you take an alert over in your name. That also opens the patient record to you.</p>
+<form id="password-form" novalidate>
+<label for="email">Email</label>
+<input id="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="255">
+<label for="password">Password</label>
+<input id="password" type="password" autocomplete="current-password" maxlength="1024">
+<div class="buttons"><button class="main">Sign in</button></div>
+</form>
+<p class="soft">Cannot sign in? Use the acknowledgement link in the mail. It needs no login. Then phone a colleague who can sign in here, because the link alone does not open the patient record.</p>
+</section>
+<section id="second-factor" hidden>
+<h2>Second factor</h2>
+<form id="code-form" novalidate>
+<label for="code">Code from your authenticator app, or a recovery code</label>
+<input id="code" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="32">
+<div class="buttons"><button class="main">Continue</button><button type="button" id="start-again">Start again</button></div>
+</form>
+</section>
+<section id="alerts" hidden>
+<div id="chosen"></div>
+<p id="others-title"></p>
+<div id="others"></div>
+<div class="buttons">
+<button type="button" id="look-again">Look again</button>
+<button type="button" id="show-acknowledged">Show acknowledged alerts</button>
+</div>
+<details>
+<summary>Another alert, by its id</summary>
+<form id="id-form" novalidate>
+<label for="alert-id">Alert id</label>
+<input id="alert-id" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+<div class="buttons"><button>Show</button></div>
+</form>
+</details>
+<p class="soft">An alert about you is not in the list. This page signs you out after 5 minutes without a touch, and when you close or reload it.</p>
+</section>
+</main>
+<div id="lines"><p id="answer" role="status"></p><p id="status" role="status"></p></div>
+<script>
+"use strict";
+// The tokens are in these variables only. Every value of a service goes into the page as text.
+
+const ALERTS = "/api/v1/notifications/crisis-alerts";
+const LOGIN = "/api/v1/auth/login";
+const SECOND_FACTOR = "/api/v1/auth/mfa/verify";
+const LOGOUT = "/api/v1/auth/logout";
+const SECOND = 1000;
+const IDLE = 300 * SECOND;
+const WARNING = 60 * SECOND;
+const LONGEST_ANSWER = 20 * SECOND;
+const SLOW_ANSWER = 4 * SECOND;
+// The list and the acknowledgement share the 60 requests a minute of one person, so the list is not asked for at will.
+const LIST_PAUSE = 10 * SECOND;
+const SHORT_LIST_PAUSE = 3 * SECOND;
+const ALERT_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const CAN_CHANGE = ["open", "acknowledged", "unsure"];
+const OLD = "This can be old: the page has no newer answer about this alert.";
+const SOMEBODY = "Somebody has acknowledged this alert. If it was you, press the first button: it puts the alert in your name, opens the patient record to you and shows the patient id.";
+// Beside a press that was refused, a bare "Acknowledged" would read as its late success.
+const NOT_YOURS = "Somebody has acknowledged this alert, but not in your name.";
+const USE_THE_LINK = "Use the link in the mail to acknowledge: it needs no login.";
+
+let session = null;  // {token, endsAt, listedAt, withAcknowledged, listFailed}
+let challenge = null;  // the token between the password and the second factor
+let visit = 0;  // goes up at each sign-out, so that a late answer changes nothing
+let waiting = null;  // the request that has no answer yet
+let busy = false;
+let listing = null;  // the list that the page asks for now
+let urgent = null;  // a press that broke the list off
+let listSaid = false;  // the notice above the alerts is about a list that failed
+let unfinished = false;  // a list was broken off, so it has to be asked for again
+let address = "";  // the fragment that was read last
+let moved = false;  // the address changed while a request ran
+let touchedAt = Date.now();
+let warned = false;
+let target = null;  // the alert of the address
+let alerts = new Map();
+let cards = new Map();
+let answered = null;  // the alert whose answer came while the clinician was somewhere else on the page
+
+const byId = (id) => document.getElementById(id);
+const shortOf = (id) => id.slice(0, 8);
+
+function make(tag, properties = {}, ...inside) {
+  const made = Object.assign(document.createElement(tag), properties);
+  made.append(...inside);
+  return made;
+}
+
+function say(text) {
+  byId("status").textContent = text;
+}
+
+// Says the answer to a press in a line of its own, so that no request and no list takes it away. It says what the card says now, and
+// stays until the clinician is at that card.
+function sayAnswer() {
+  if (answered && !cards.has(answered.id)) answered = null;
+  const state = answered && (answered.status === "acknowledged" && !answered.patient ? NOT_YOURS : stateOf(answered));
+  const text = answered ? `Alert ${shortOf(answered.id)}: ${toldOf(answered)?.[1] ?? state}${isOld(answered) ? " This can be old." : ""}` : "";
+  if (byId("answer").textContent === text) return;  // a screen reader reads it once
+  byId("answer").textContent = text;
+  const at = document.activeElement;
+  if (!text || !at || !inUse(at)) return;
+  // Only when the line now covers what the clinician uses. A field that they scrolled away from keeps its focus.
+  const [used, line] = [at.getBoundingClientRect(), byId("lines").getBoundingClientRect()];
+  if (used.top < innerHeight && used.bottom > line.top) at.scrollIntoView({block: "nearest"});
+}
+
+// A success is no news any more when the clinician goes on. Beside another alert it could be read as the answer about that one.
+function goOn() {
+  if (answered?.told?.[0] === "good") answered = null;
+  sayAnswer();
+}
+
+function tell(kind, ...lines) {
+  const notice = byId("notice");
+  listSaid = false;
+  notice.className = `told ${kind}`;
+  notice.hidden = lines.length === 0;
+  notice.replaceChildren(...lines.map((line) => make("p", {textContent: line})));
+}
+
+// --- Requests ---
+
+async function ask(method, path, body, signal) {
+  const stop = new AbortController();
+  if (!signal) goOn();
+  signal?.addEventListener("abort", () => stop.abort());
+  const limit = setTimeout(() => stop.abort(), LONGEST_ANSWER);
+  const slow = setTimeout(() => say("Still waiting for an answer. Keep this page open."), SLOW_ANSWER);
+  const headers = {Accept: "application/json"};
+  if (body) headers["Content-Type"] = "application/json";
+  if (session) headers.Authorization = `Bearer ${session.token}`;
+  waiting = stop;
+  say("Waiting for the answer.");
+  try {
+    const answer = await fetch(path, {
+      method, headers, body: body && JSON.stringify(body), signal: stop.signal,
+      credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer"});
+    return read(answer.status, await answer.text());
+  } catch {
+    return read(0, "");
+  } finally {
+    clearTimeout(limit);
+    clearTimeout(slow);
+    if (waiting === stop) {
+      waiting = null;
+      say("");
+    }
+  }
+}
+
+// user-service sends {"error": {...}}, the alert routes {"detail": ...}, which is an object or a text.
+function read(status, text) {
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {}
+  if (data === null || typeof data !== "object") data = {};
+  const problem = data.error ?? data.detail ?? {};
+  const said = typeof problem === "string" ? {code: problem, message: problem} : problem;
+  return {status, data, code: said.code, message: said.message, level: said.level, crisisAt: said.crisis_at};
+}
+
+// Buttons keep their focus while a request runs, so they are not switched off. A second press does nothing.
+// What the clinician presses does not wait for a list, which only reads: it breaks the list off, and that is asked for again.
+async function alone(work) {
+  if (busy) {
+    if (listing && !listing.signal.aborted) {
+      urgent = work;
+      listing.abort();
+    }
+    return;
+  }
+  busy = true;
+  document.body.dataset.busy = "";
+  try {
+    await work();
+  } finally {
+    busy = false;
+    delete document.body.dataset.busy;
+    const next = urgent ?? (moved ? goToAddress : unfinished && session ? () => list({pause: SHORT_LIST_PAUSE}) : null);
+    urgent = null;
+    if (next) alone(next);
+  }
+}
+
+// --- Sign-in and sign-out ---
+
+function show() {
+  byId("sign-in").hidden = Boolean(session || challenge);
+  byId("second-factor").hidden = !challenge;
+  byId("alerts").hidden = !session;
+  byId("sign-out").hidden = !session;
+}
+
+function end(kind, ...lines) {
+  if (waiting) {
+    lines.push("Your last request had no answer yet. Sign in again and look whether it arrived.");
+    waiting.abort();
+    waiting = null;
+  }
+  listing?.abort();
+  urgent = null;
+  session = null;
+  challenge = null;
+  visit += 1;
+  warned = false;
+  alerts = new Map();
+  cards = new Map();
+  for (const place of ["chosen", "others", "others-title"]) byId(place).replaceChildren();
+  sayAnswer();
+  for (const form of document.forms) form.reset();
+  say("");
+  show();
+  tell(kind, ...lines);
+  if (lines.length) byId("notice").focus();
+}
+
+function signOut(kind, ...lines) {
+  const {token} = session;
+  end(kind, ...lines);
+  fetch(LOGOUT, {method: "POST", headers: {Authorization: `Bearer ${token}`}, keepalive: true, credentials: "omit",
+                 cache: "no-store", redirect: "error", referrerPolicy: "no-referrer"}).catch(() => {});
+}
+
+async function givePassword() {
+  const [email, password] = [byId("email").value.trim(), byId("password").value];
+  if (!email || !password) {
+    tell("bad", "Fill in your email and your password.");
+    byId(email ? "password" : "email").focus();
+    return;
+  }
+  const mine = visit;
+  tell("");
+  const answer = await ask("POST", LOGIN, {email, password});
+  if (visit !== mine) return;
+  byId("password").value = "";
+  if (answer.status === 200 && answer.data.mfa_required && answer.data.mfa_token) {
+    challenge = answer.data.mfa_token;
+    show();
+    byId("code").focus();
+  } else if (answer.status === 200 && answer.data.access_token) {
+    await begin(answer.data);
+  } else if (answer.status === 200 && answer.data.mfa_enrollment_required) {
+    tell("bad", "This account has no second factor yet, so it cannot sign in here.",
+         `${USE_THE_LINK} Set the second factor up in the app, or phone an operator.`);
+  } else if (answer.status === 401 || answer.status === 422) {
+    tell("bad", "The email or the password is wrong, or the account is locked.", USE_THE_LINK);
+    byId("password").focus();
+  } else if (answer.status === 429) {
+    tell("bad", "There were too many sign-ins from your network. Wait a minute, then try again.", USE_THE_LINK);
+  } else {
+    tell("bad", "The sign-in does not work now. The alert is not acknowledged.", USE_THE_LINK);
+  }
+}
+
+async function giveCode() {
+  const typed = byId("code").value.trim();
+  const digits = typed.replace(/\s/g, "");
+  if (!typed) {
+    tell("bad", "Fill in the code.");
+    byId("code").focus();
+    return;
+  }
+  const mine = visit;
+  tell("");
+  const answer = await ask("POST", SECOND_FACTOR,
+                           {mfa_token: challenge, ...(/^[0-9]{6}$/.test(digits) ? {code: digits} : {recovery_code: typed})});
+  if (visit !== mine) return;
+  byId("code").value = "";
+  if (answer.status === 200 && answer.data.access_token) {
+    await begin(answer.data);
+  } else if (answer.code === "MFA_INVALID") {
+    tell("bad", "The code is wrong or was used already. Wait for the next one.");
+    byId("code").focus();
+  } else if (answer.status === 422) {
+    tell("bad", "This is no code. A code of the app has 6 digits.");
+    byId("code").focus();
+  } else if (answer.code === "MFA_LOCKED") {
+    end("bad", "There were too many wrong codes. The second factor is locked for 15 minutes at most.", USE_THE_LINK);
+  } else if (answer.status === 429) {
+    tell("bad", "There were too many codes from your network. Wait a minute, then try again.", USE_THE_LINK);
+    byId("code").focus();
+  } else if (answer.status === 401) {
+    end("bad", "This sign-in has expired. Sign in again.");
+  } else {
+    end("bad", "The second factor could not be checked. The alert is not acknowledged.", `Sign in again, with the next code. ${USE_THE_LINK}`);
+  }
+}
+
+async function begin(tokens) {
+  challenge = null;
+  const lasts = Number(tokens.expires_in) || 300;
+  session = {token: tokens.access_token, endsAt: Date.now() + (lasts - 30) * SECOND, listedAt: -Infinity, withAcknowledged: false, listFailed: false};
+  for (const form of document.forms) form.reset();
+  tell("");
+  show();
+  await list();
+}
+
+// Signs out when the service no longer takes the token, or does not let this account handle alerts.
+function isOver(answer, undone) {
+  if (answer.status === 401) {
+    end("bad", `Your sign-in has ended. ${undone}`, "Sign in again.");
+  } else if (answer.status === 403 && answer.code === "MFA_REQUIRED") {
+    signOut("bad", `You signed in without a second factor. ${undone}`, "Set one up in the app, then sign in again.");
+  } else if (answer.status === 403 && answer.code !== "OWN_ALERT") {
+    signOut("bad", `This account cannot handle alerts. ${undone}`, "Sign in with the account of a clinician or an admin.");
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// --- The list ---
+
+async function lookAgain() {
+  if (Date.now() - session.listedAt < LIST_PAUSE) {
+    say("Wait a moment. The list is only a few seconds old.");
+    return;
+  }
+  await list();
+  if (document.activeElement === byId("look-again")) document.querySelector("article h2")?.focus();
+}
+
+function wait(milliseconds, signal) {
+  return new Promise((go) => {
+    setTimeout(go, milliseconds);
+    signal.addEventListener("abort", go);
+  });
+}
+
+// Asks for the list when the last one is `pause` old. A list that is broken off changes nothing.
+async function list({pause = 0, withAcknowledged = session.withAcknowledged} = {}) {
+  const [mine, run, seen] = [visit, new AbortController(), new Map()];
+  const isOurs = (one) => Boolean(one.told || one.patient || one.id === target || one.id === answered?.id);
+  let problem = null;
+  listing = run;
+  unfinished = true;
+  document.body.dataset.busy = "list";  // the buttons work meanwhile
+  try {
+    const rest = session.listedAt + pause - Date.now();
+    if (rest > 0) {
+      say("The page looks again in a moment. You need not wait for it.");
+      await wait(rest, run.signal);
+      say("");
+      if (run.signal.aborted) return;
+    }
+    session.listedAt = Date.now();
+    // What is not open any more is looked for among the acknowledged alerts, so that the page never has to guess. An alert that
+    // rose between these two answers is in neither of them, so what is missing then is looked for among the open ones once more.
+    const wanted = new Set([...alerts.values()].filter((one) => (isOurs(one) || withAcknowledged) && [...CAN_CHANGE, "gone"].includes(one.status))
+      .map((one) => one.id));
+    if (target) wanted.add(target);
+    for (const [turn, status] of ["open", "acknowledged", "open"].entries()) {
+      if (turn > 0 && !(turn === 1 && withAcknowledged) && [...wanted].every((id) => seen.has(id))) break;
+      if (turn === 2) session.listedAt += SHORT_LIST_PAUSE / 2;  // three requests count as one list and a half
+      const answer = await ask("GET", `${ALERTS}?status=${status}`, null, run.signal);
+      if (run.signal.aborted || visit !== mine || isOver(answer, "")) return;
+      if (answer.status !== 200 || !Array.isArray(answer.data.alerts)) {
+        problem = answer;
+        break;
+      }
+      for (const found of answer.data.alerts) {
+        const id = String(found.alert_id).toLowerCase();
+        if (status === "open" || withAcknowledged || wanted.has(id)) seen.set(id, fromList(id, status, found));
+      }
+    }
+  } finally {
+    listing = null;
+  }
+  unfinished = false;
+  // What the clinician has done stays on the page, also when the list no longer has it. It is not shown as true any more.
+  for (const [id, known] of alerts) {
+    if (seen.has(id)) continue;
+    if (problem) {
+      seen.set(id, {...known, old: known.old || (isOurs(known) && !(Date.now() - known.answeredAt < LIST_PAUSE))});
+    } else if (isOurs(known)) {
+      seen.set(id, !CAN_CHANGE.includes(known.status) ? {...known, old: false} : {id, status: "gone", patient: known.patient,
+        told: ["warn", "This alert is not in the list any more.", "It was probably resolved, or somebody acknowledged it a moment ago."]});
+    }
+  }
+  // The card of an alert holds this object, so it stays the same one.
+  for (const [id, known] of alerts) {
+    if (!seen.has(id)) continue;
+    const fresh = seen.get(id);
+    for (const name of Object.keys(known)) delete known[name];
+    seen.set(id, Object.assign(known, fresh));
+  }
+  alerts = seen;
+  session.listFailed = problem !== null;
+  if (problem) {
+    tell("bad", problem.status === 429 ? "Too many requests. Wait a minute, then look again." : "The list did not load. Look again in a moment.",
+         "What you see here can be incomplete or old.");
+    listSaid = true;
+  } else {
+    session.withAcknowledged = withAcknowledged;
+    if (listSaid) tell("");  // any other notice answers something that the clinician did
+  }
+  draw();
+}
+
+// What the clinician was told stays while it is about the same acknowledgement. After a rise it is not true any more.
+function fromList(id, status, found) {
+  const known = alerts.get(id);
+  const alert = {id, level: String(found.max_level), status, openedAt: found.opened_at, acknowledgedAt: found.acknowledged_at,
+                 categories: found.categories};
+  if (known?.status === "unsure" && known.level === alert.level) {
+    if (status === "open") alert.told = known.told;
+    else if (known.changed) alert.told = ["bad", known.changed, SOMEBODY];  // what it said to do next was for an open alert
+  } else if (known?.status === "acknowledged" && status === "acknowledged"
+             && Date.parse(known.acknowledgedAt) === Date.parse(alert.acknowledgedAt)) {
+    Object.assign(alert, {patient: known.patient, told: known.told, closing: known.closing, crisisAt: known.crisisAt, looked: known.looked});
+  }
+  return alert;
+}
+
+// `asking`: the answer about the alert of the address is still to come.
+// The page also draws by itself, while the clinician types, chooses or reads. So a card that says the same stays as it is,
+// and the focus moves only when it was in a card that changed, or nowhere yet.
+function draw(asking = false) {
+  const at = document.activeElement ?? document.body;
+  const [first, before] = [cards.size === 0, cards];
+  cards = new Map();
+  if (target && !asking && !alerts.has(target)) alerts.set(target, {id: target, level: null, status: "unlisted"});
+  for (const [id, alert] of alerts) {
+    if (alert.status === "unlisted" && id !== target && !alert.refused) continue;
+    const fresh = card(alert);
+    cards.set(id, saysTheSame(before.get(id), fresh) ? before.get(id) : fresh);
+  }
+  const others = [...cards].filter(([id]) => id !== target).map(([, made]) => made);
+  fill(byId("chosen"), cards.has(target) ? [cards.get(target)] : []);
+  byId("others-title").textContent = others.length ? (target ? `Other alerts: ${others.length}` : `Alerts: ${others.length}`)
+    : target || session.listFailed ? "" : "The list has no open alert.";
+  fill(byId("others"), others);
+  byId("show-acknowledged").hidden = session.withAcknowledged;
+  const held = asking ? target : [...before].find(([, made]) => made.contains(at))?.[0];
+  if (cards.has(held)) {
+    if (asking || document.activeElement !== at) point(cards.get(held));
+  } else if (asking) {
+    byId("title").focus();
+  } else if (at === document.body ? first : !inUse(at)) {
+    document.querySelector("article h2")?.focus();
+  }
+  sayAnswer();
+}
+
+// isEqualNode does not see what is chosen or ticked.
+function saysTheSame(made, fresh) {
+  if (!made?.isEqualNode(fresh)) return false;
+  const inputs = fresh.querySelectorAll("input");
+  return [...made.querySelectorAll("input")].every((one, at) => one.checked === inputs[at].checked);
+}
+
+// Leaves what is in its place already, so that it keeps its focus, a choice and a selected text.
+function fill(place, wanted) {
+  for (const made of [...place.children]) if (!wanted.includes(made)) made.remove();
+  wanted.forEach((made, at) => {
+    if (place.children[at] !== made) place.insertBefore(made, place.children[at] ?? null);
+  });
+}
+
+// Something that the clinician types into or is about to press.
+function inUse(at) {
+  return at.matches("input, button, summary") && at.getClientRects().length > 0;
+}
+
+function point(made) {
+  (made.querySelector(".told") ?? made.querySelector("h2")).focus();
+}
+
+// `leaving`: the address of another alert was opened before the answer came, so the page goes there next.
+function redraw(alert, leaving = false) {
+  const [fresh, at] = [card(alert), document.activeElement ?? document.body];
+  const elsewhere = leaving || (inUse(at) && !cards.get(alert.id).contains(at));
+  cards.get(alert.id).replaceWith(fresh);
+  cards.set(alert.id, fresh);
+  if (elsewhere) answered = alert;
+  else point(fresh);
+  sayAnswer();
+}
+
+// --- One alert ---
+
+function timeOf(value) {
+  const time = new Date(value);
+  if (!value || Number.isNaN(time.getTime())) return "unknown";
+  return `${time.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"})} (${time.toISOString().slice(11, 16)} UTC)`;
+}
+
+function stateOf(alert) {
+  if (alert.status === "acknowledged") return alert.acknowledgedAt ? `Acknowledged ${timeOf(alert.acknowledgedAt)}` : "Acknowledged";
+  return {open: "Open. Nobody has acknowledged it at this level.", unsure: "Not known. Somebody may have acknowledged it at this level.",
+          gone: "Not in the list any more", resolved: "Resolved"}[alert.status] ?? "";
+}
+
+function isOld(alert) {
+  return Boolean(alert.old) && [...CAN_CHANGE, "gone", "unlisted"].includes(alert.status);
+}
+
+function toldOf(alert) {
+  return isOld(alert) && alert.told?.[0] === "good" ? null : alert.told;
+}
+
+function card(alert) {
+  const title = make("h2", {id: `alert-${alert.id}`, textContent: `Alert ${shortOf(alert.id)}`, tabIndex: -1});
+  const made = make("article", {}, title);
+  made.setAttribute("aria-labelledby", title.id);
+  const facts = make("dl");
+  const fact = (name, value) => facts.append(make("dt", {textContent: name}), make("dd", {}, value));
+  if (alert.level) {
+    const level = make("span", {className: "level", textContent: alert.level});
+    if (alert.level === "CRITICAL" || alert.level === "HIGH") level.classList.add(alert.level);
+    fact("Level", alert.unchecked ? make("span", {}, level, " is what you sent. The page has not checked it.") : level);
+  }
+  if (stateOf(alert)) fact("State", stateOf(alert));
+  if (alert.openedAt) fact("Opened", timeOf(alert.openedAt));
+  if (alert.categories) {
+    fact("Reason", alert.categories.length ? alert.categories.join(", ").replaceAll("_", " ") : "not classified");
+  }
+  if (alert.patient) fact("Patient id", make("span", {className: "id", textContent: alert.patient}));
+  fact("Alert id", make("span", {className: "id", textContent: alert.id}));
+  made.append(facts);
+  for (const told of [toldOf(alert), isOld(alert) ? ["warn", OLD, ...whenOld(alert)] : null]) {
+    if (!told) continue;
+    const [kind, ...lines] = told;
+    made.append(make("div", {className: `told ${kind}`, tabIndex: -1}, ...lines.map((line) => make("p", {textContent: line}))));
+  }
+  made.append(...choices(alert));
+  return made;
+}
+
+function whenOld(alert) {
+  if (!CAN_CHANGE.includes(alert.status)) return [];  // the card says already what to do with a newer mail
+  if (alert.closing) return ["If the alert changed, the service refuses, and the answer says how it is."];
+  return ["The alert can be open again now, at a higher level. Press the first button: the answer says how it is."];
+}
+
+function button(text, work, main = false) {
+  const made = make("button", {type: "button", textContent: text, className: main ? "main" : ""});
+  made.addEventListener("click", () => alone(work));
+  return made;
+}
+
+function choices(alert) {
+  const buttons = (...inside) => make("div", {className: "buttons"}, ...inside);
+  if (alert.closing) return closing(alert, buttons);
+  const resolve = button("Resolve the alert", async () => {
+    Object.assign(alert, {closing: true, told: ["warn", "Resolve this alert?", "That ends every page and every update about it."]});
+    redraw(alert);
+  });
+  if (alert.status === "open" || alert.status === "unsure") {  // the button of the alert in the mail stands out from those of the others
+    return [buttons(button(`Acknowledge at level ${alert.level}`, () => acknowledge(alert, alert.level), !target || target === alert.id))];
+  }
+  if (alert.status === "acknowledged" && alert.patient && !alert.old) return [buttons(resolve)];
+  if (alert.status === "acknowledged") {
+    return [...(alert.told || alert.patient ? [] : [make("p", {textContent: SOMEBODY})]),
+            buttons(button("Take over in my name", () => acknowledge(alert, alert.level), alert.told?.[0] !== "warn" || alert.old), resolve)];
+  }
+  if (alert.status === "unlisted" || alert.status === "gone") return unlisted(alert, buttons);
+  return [];
+}
+
+function unlisted(alert, buttons) {
+  const radio = (level) => {
+    const made = make("input", {type: "radio", name: `level-${alert.id}`, value: level, checked: alert.chosen === level});
+    made.addEventListener("change", () => { alert.chosen = level; });
+    return make("label", {}, made, level);
+  };
+  const levels = make("fieldset", {}, make("legend", {textContent: "Level in the mail"}), radio("CRITICAL"), radio("HIGH"));
+  const why = session.listFailed ? "The list did not load, so this page does not know the level."
+    : "This alert is not in the list. It may be resolved, its id may be wrong, or it may be about you.";
+  const gone = alert.status === "gone";
+  return [make("p", {textContent: gone ? "If you got a newer mail about it, acknowledge it here: choose the level that the mail shows."
+    : `${why} You can acknowledge it all the same: choose the level that the mail shows.`}), levels,
+          buttons(button("Acknowledge", async () => {
+            if (alert.chosen) {
+              await acknowledge(alert, alert.chosen);
+            } else {
+              alert.told = ["bad", "Choose the level first."];
+              redraw(alert);
+            }
+          }, !gone))];
+}
+
+function closing(alert, buttons) {
+  const tick = make("input", {type: "checkbox", checked: Boolean(alert.looked)});
+  tick.addEventListener("change", () => { alert.looked = tick.checked; });
+  const confirm = alert.crisisAt ? [make("label", {className: "tick"}, tick, "I have looked at the patient after this crisis")] : [];
+  return [...confirm, buttons(
+    button("Yes, resolve", async () => {
+      if (alert.crisisAt && !alert.looked) {
+        alert.told = ["bad", "Tick the box first. Look at the patient before you do.", `There was another crisis on ${timeOf(alert.crisisAt)}.`];
+        redraw(alert);
+      } else {
+        await resolve(alert);
+      }
+    }, true),
+    button("Cancel", async () => {
+      Object.assign(alert, {closing: false, crisisAt: null, told: null});
+      redraw(alert);
+    }))];
+}
+
+// The answer does not say whether somebody has acknowledged the alert at its new level, so the list is asked.
+const AT_ANOTHER_LEVEL = {status: "unsure", patient: null, closing: false, crisisAt: null, unchecked: false, old: false};
+
+async function acknowledge(alert, level) {
+  const mine = visit;
+  const answer = await ask("POST", `${ALERTS}/${alert.id}` + "/acknowledge", {level});
+  if (visit !== mine || isOver(answer, "The alert is not acknowledged.")) return;
+  if (answer.status === 200 && answer.data.status === "acknowledged") {
+    const patient = answer.data.user_id || null;
+    // An alert that was acknowledged before gives the same answer to any level, and the answer does not name the right one.
+    const unchecked = !patient || !CAN_CHANGE.includes(alert.status);
+    Object.assign(alert, {status: "acknowledged", level, unchecked, old: false, answeredAt: Date.now(), acknowledgedAt: answer.data.acknowledged_at, patient, told: patient
+      ? ["good", "You have taken this alert over.",
+         "Open the record of the patient now. It is open to you for 72 hours from the first acknowledgement. A name and a contact are only in the mail, and only if the patient agreed to it."]
+      : ["warn", "The alert is acknowledged, but not in your name.",
+         "Another clinician was first, you are an admin, or the service could not look the patient up. A clinician can press once more. If the record stays closed, ask who has the alert."]});
+  } else if (answer.code === "ALERT_LEVEL_CHANGED" && answer.level) {
+    const changed = `The alert is not acknowledged by you. Its level is ${answer.level} now.`;
+    Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), changed, told: ["bad", changed, "Check the patient again. Then acknowledge it at this level."]});
+  } else {
+    alert.changed = null;
+    alert.told = refusal(alert, answer, "The alert is not acknowledged.", "Treat the alert as not acknowledged.");
+    alert.refused = true;  // so it stays on the page, also when no list has it and another alert is opened
+  }
+  redraw(alert, moved);
+  if (alert.status === "unsure" || alert.unchecked) await list({pause: SHORT_LIST_PAUSE});
+}
+
+async function resolve(alert) {
+  const mine = visit;
+  const answer = await ask("POST", `${ALERTS}/${alert.id}` + "/resolve",
+                           {level: alert.level, ...(alert.crisisAt ? {crisis_at: alert.crisisAt} : {})});
+  if (visit !== mine || isOver(answer, "The alert is not resolved.")) return;
+  if (answer.status === 200 && answer.data.status === "resolved") {
+    Object.assign(alert, {status: "resolved", closing: false, crisisAt: null, told: ["good", "The alert is resolved.", "Nobody gets another page or update about it."]});
+  } else if (answer.code === "ALERT_NEWER_CRISIS" && answer.crisisAt) {
+    Object.assign(alert, {crisisAt: answer.crisisAt, looked: false, old: false, answeredAt: Date.now(), told: ["bad", `The alert is not resolved. There was another crisis on ${timeOf(answer.crisisAt)}, after the acknowledgement.`,
+      "Look at the patient. Then confirm it here."]});
+  } else if (answer.code === "ALERT_LEVEL_CHANGED" && answer.level) {
+    const changed = `The alert is not resolved. Its level is ${answer.level} now.`;
+    Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), changed, told: ["bad", changed, answer.message || "Check the patient, then look again."]});
+  } else if (answer.code === "ALERT_NEWER_CRISIS" && answer.level) {
+    Object.assign(alert, {...AT_ANOTHER_LEVEL, status: "open", level: String(answer.level), told: ["bad",
+      `The alert is not resolved. Nobody has acknowledged its latest crisis, at level ${answer.level}.`,
+      "Check the patient. Then acknowledge the alert at this level. After that you can resolve it."]});
+  } else {
+    alert.told = refusal(alert, answer, "The alert is not resolved.", "Treat the alert as not resolved.");
+  }
+  redraw(alert, moved);
+  if (alert.status === "unsure") await list({pause: SHORT_LIST_PAUSE});
+}
+
+function refusal(alert, answer, undone, unknown) {
+  if (answer.code === "OWN_ALERT") {
+    Object.assign(alert, {status: "own", closing: false, patient: null});
+    return ["bad", answer.message || "This alert is about you, so another clinician has to take it over.", "Phone the backup now, and say that it is about you."];
+  }
+  if (answer.code === "ALERT_RESOLVED") {
+    Object.assign(alert, {status: "resolved", closing: false});
+    return ["warn", "This alert is already resolved.", "There is nothing left to acknowledge."];
+  }
+  if (answer.status === 404) return ["bad", "There is no alert with this id.", "Compare it with the id in the mail."];
+  if (answer.status === 429) return ["bad", `Too many requests. ${undone}`, "Wait a minute, then press again."];
+  if (answer.status >= 400 && answer.status < 500) return ["bad", `The service refused this. ${undone}`, answer.message || "Look again, then press again."];
+  return ["bad", `No proper answer came. ${unknown}`, `Press again. If that does not help: ${USE_THE_LINK} Then phone the backup.`];
+}
+
+// --- The address, the clock and the buttons ---
+
+function readAddress() {
+  address = location.hash;
+  const id = address.slice(1).toLowerCase();
+  target = ALERT_ID.test(id) ? id : null;
+  byId("title").textContent = target ? `Crisis alert ${shortOf(target)}` : "Crisis alerts";
+  return Boolean(target) || !id;
+}
+
+async function goToAddress() {
+  moved = false;
+  goOn();
+  const good = readAddress();
+  if (session && !listSaid) tell("");
+  if (session && target) {  // also for an alert that the page knows: it may have changed
+    const known = alerts.get(target);
+    if (known) Object.assign(known, {old: true, chosen: null});
+    // The clinician starts anew. Only a newer crisis stays, with its box: the list does not tell it.
+    if (known?.closing && !known.crisisAt) Object.assign(known, {closing: false, told: null});
+    draw(true);
+    await list({pause: SHORT_LIST_PAUSE});
+  } else if (session) {
+    draw();
+  }
+  if (!good) tell("warn", "This address has no valid alert id.", "Find the alert in the list after you sign in.");
+}
+
+function watch() {
+  if (!session && !challenge) return;
+  const now = Date.now();
+  const leave = session ? signOut : end;
+  if (now - touchedAt >= IDLE) {
+    leave("warn", "You are signed out because nobody used the page for 5 minutes.");
+  } else if (session && now >= session.endsAt) {
+    leave("warn", "You are signed out. A sign-in lasts only a few minutes here.", "Sign in again to go on.");
+  } else if (now - touchedAt >= IDLE - WARNING && !warned) {
+    warned = true;
+    say("You will be signed out in a minute. Touch the page or press a key to stay.");
+  }
+}
+
+function touched() {
+  watch();  // first: a phone that slept must not wake up signed in
+  touchedAt = Date.now();
+  if (warned) {
+    warned = false;
+    say("");
+  }
+}
+
+function submitted(id, work) {
+  byId(id).addEventListener("submit", (event) => {
+    event.preventDefault();
+    alone(work);
+  });
+}
+
+submitted("password-form", givePassword);
+submitted("code-form", giveCode);
+function follow() {
+  if (busy) {
+    moved = true;
+    listing?.abort();
+  } else {
+    alone(goToAddress);
+  }
+}
+
+submitted("id-form", async () => {
+  const id = byId("alert-id").value.trim().toLowerCase();
+  if (!ALERT_ID.test(id)) {
+    tell("bad", "This is no alert id. Copy it from the mail: it has 36 characters.");
+    byId("alert-id").focus();
+    return;
+  }
+  tell("");
+  if (target === id) await goToAddress();
+  else location.hash = id;
+});
+byId("start-again").addEventListener("click", () => {
+  end("");
+  byId("email").focus();
+});
+byId("sign-out").addEventListener("click", () => signOut("good", "You are signed out."));
+byId("look-again").addEventListener("click", () => listing || alone(lookAgain));
+byId("show-acknowledged").addEventListener("click", () => alone(() => list({pause: SHORT_LIST_PAUSE, withAcknowledged: true})));
+for (const kind of ["pointerdown", "keydown", "scroll"]) addEventListener(kind, touched, {passive: true, capture: true});
+for (const kind of ["focusin", "pointerdown"]) {
+  addEventListener(kind, ({target: at}) => {  // the clinician is at the card, which says it all
+    if (!answered || !cards.get(answered.id)?.contains(at)) return;
+    answered = null;
+    sayAnswer();
+  });
+}
+for (const kind of ["visibilitychange", "focus", "pageshow"]) addEventListener(kind, watch);
+addEventListener("hashchange", follow);
+addEventListener("popstate", () => {  // the same address once more is no change of it
+  if (location.hash === address) follow();
+});
+addEventListener("pagehide", () => {
+  if (session) signOut("");
+  else if (challenge) end("");
+});
+setInterval(watch, SECOND);
+show();
+alone(goToAddress);
+</script>
+</body>
+</html>

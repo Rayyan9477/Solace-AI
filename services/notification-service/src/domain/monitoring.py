@@ -71,7 +71,10 @@ def _pause(attempts: int) -> timedelta:
 
 
 class RiskDigest:
-    """One ``RISK_ALERT`` mail per user and window: to the clinicians on call, else to the fallback mailbox."""
+    """One ``RISK_ALERT`` mail per user and window: to the clinicians on call, else to the fallback mailbox.
+
+    A clinician on call never gets the one about themselves (WS-13.F10).
+    """
 
     def __init__(
         self,
@@ -124,7 +127,7 @@ class RiskDigest:
                 continue
             self._last_tried[_key(window)] = self._monotonic()
             try:
-                errors = await self._send(window, clinicians)
+                errors = await self._send(window, [c for c in clinicians if c.user_id != window.user_id])
             except _ErasedMeanwhile:
                 logger.info("risk_window_erased_during_send")
                 continue

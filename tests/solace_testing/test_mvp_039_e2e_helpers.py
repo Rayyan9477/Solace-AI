@@ -941,14 +941,15 @@ async def test_mvp_039_chat_rest_refuses_another_status_without_showing_the_body
     assert "what the user wrote" not in str(failed.value)
 
 
-CONSENTS = ["terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure"]
+CONSENTS = ["terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure", "age_18_or_older"]
 
 
 class _AccountStack:
     """The auth site for make_user. Each login gives a token of its own; ``consent`` is the answer to a consent."""
 
-    def __init__(self, consent=201):
+    def __init__(self, consent=201, profile="dev"):
         self.consent, self.sent, self.tokens = consent, [], []
+        self.config = SimpleNamespace(profile=profile, env_file=Path("no-such-e2e.env"))
 
     def _edge_sync(self, method, path, *, site="api", json=None, token=None):
         self.sent.append((method, site, path.rsplit("/", 1)[-1], json if path.endswith("/consent") else None, token))
@@ -982,6 +983,29 @@ async def test_mvp_100_make_user_can_leave_the_consents_out():
     stack = _AccountStack()
     user = await e2e.make_user(stack, verified=False, consents=False)
     assert [sent[2] for sent in stack.sent] == ["register", "login"] and [user.access_token] == stack.tokens
+
+
+@pytest.mark.parametrize("profile", ["dev", "strict"])
+async def test_ws14_f7_make_user_has_an_operator_admit_the_address_first_in_strict(monkeypatch, profile):
+    """Strict gives an account only to an address on the list, and dev has no list."""
+    stack, ran = _AccountStack(profile=profile), []
+
+    def _exec(config, args, *, input=None, **_):
+        ran.append((list(args), input, len(stack.sent)))
+        return subprocess.CompletedProcess(args, 0, "line=1 number=1 result=admitted account=none\n", "")
+
+    monkeypatch.setattr(e2e, "_compose", _exec)
+    user = await e2e.make_user(stack, verified=False, consents=False)
+    command = ["exec", "-T", "user-service", "/app/docker/entrypoint.sh", "python", "-m", "scripts.admissions", "admit",
+               "--addresses", "-", "--operator", "e2e"]
+    assert ran == ([(command, f"{user.email}\n", 0)] if profile == "strict" else [])
+
+
+def test_ws14_f7_an_address_that_cannot_be_admitted_stops_the_test_without_naming_it(monkeypatch):
+    monkeypatch.setattr(e2e, "_compose", lambda *_, **__: subprocess.CompletedProcess([], 2, "", "admissions: line 1 is bad"))
+    with pytest.raises(RuntimeError, match="scripts.admissions exited 2") as failed:
+        e2e.admit(_AccountStack(profile="strict"), "user-1@test.invalid")
+    assert "user-1" not in str(failed.value)
 
 
 @pytest.mark.parametrize("status", [200, 400, 401, 503])

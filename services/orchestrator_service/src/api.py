@@ -16,10 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cache, partial
 from itertools import groupby
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 from fastapi import (
@@ -45,7 +45,15 @@ from starlette.websockets import WebSocketState
 import structlog
 
 from .agents.diagnosis_agent import end_provider_sessions
-from .infrastructure.thread_registry import _UUID, ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
+from .events import EventFactory, UsageEvents, get_event_bus, session_uuid
+from .infrastructure.thread_registry import (
+    _UUID,
+    ThreadBinding,
+    ThreadNotOwned,
+    ThreadRegistry,
+    TurnNote,
+    validate_thread_id,
+)
 from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
 from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
 from .langgraph.graph_builder import GRAPH_ERROR, TURN_TIMEOUT
@@ -73,11 +81,14 @@ from .websocket import (
 from solace_clinical import crisis_resource_set, resolve_locale
 from solace_common.enums import CrisisLevel
 from solace_common.request_context import acting_as_user
+from solace_events.service_plane import erase_user_events
 from solace_infrastructure.runtime import is_strict_environment
 from solace_infrastructure.runtime.http import VALIDATION_ERROR_CODE, mint_id
 
 from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
+
+from solace_security.rate_limit import count_chat_messages
 
 # Authentication dependencies from shared security library
 from solace_security.auth import TokenPayload, TokenType
@@ -166,6 +177,8 @@ MEMORY_STOP_SECONDS = 4.0
 # How long a stop of the service waits for the audit rows that are still written: longer than ``audit()`` can take, and
 # under the 5 s that the runtime gives a step.
 AUDIT_STOP_SECONDS = 4.8
+# How long a stop of the service waits for the events that analytics counts.
+USAGE_STOP_SECONDS = 2.0
 # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
 _LARGE_FRAME = 65_536
 
@@ -184,6 +197,9 @@ _registry_calls: set[asyncio.Task[Any]] = set()
 _memory_writes: set[asyncio.Task[Any]] = set()
 # And for the audit rows, which no answer waits for.
 _audit_rows: set[asyncio.Task[Any]] = set()
+# And for the turns that analytics still gets to know, once the registry has noted them.
+_usage_notes: set[asyncio.Task[Any]] = set()
+_usage_events = UsageEvents(lambda event: get_event_bus().publish(event), lambda user_id: erase_user_events(user_id))
 # How many sockets each thread has open in this process.
 _open_sockets: Counter[str] = Counter()
 # A client that drops its connection comes back within this time, else it has left the thread.
@@ -196,8 +212,15 @@ _batch_turns: set[asyncio.Task[Any]] = set()
 
 _PART_SEPARATOR = " . "
 
-# A message that gets no turn, and its session id.
-_Refused = tuple[str, str | None]
+
+class _Named(NamedTuple):
+    """The session and the thread that a message without a turn names. Nobody has checked whose thread that is."""
+    session_id: str | None
+    thread_id: str | None
+
+
+# A message that gets no turn, and its session id, or what it names.
+_Refused = tuple[str, _Named | str | None]
 _Channel = Literal["rest", "ws"]
 
 
@@ -382,7 +405,7 @@ def _request_id() -> str:
 
 
 def _sent_messages(body: Any) -> list[_Refused]:
-    """Every message of a body that failed validation, with its session id when that is usable."""
+    """Every message of a body that failed validation, with the session and the thread that it names, when usable."""
     if isinstance(body, bytes):  # FastAPI does not parse a body without a JSON content type
         try:
             body = json.loads(body)
@@ -392,9 +415,14 @@ def _sent_messages(body: Any) -> list[_Refused]:
     for item in body if isinstance(body, list) else [body]:
         if not isinstance(item, dict) or not isinstance(item.get("message"), str) or not item["message"]:
             continue
-        session_id = item.get("session_id")
-        found.append((item["message"], session_id if isinstance(session_id, str) and _is_text(session_id) else None))
+        named = (item.get("session_id"), item.get("thread_id"))
+        found.append((item["message"],
+                      _Named(*(name if isinstance(name, str) and _is_text(name) else None for name in named))))
     return found
+
+
+def _refused_message(sent: ChatMessageRequest) -> _Refused:
+    return sent.message, _Named(sent.session_id, sent.thread_id)
 
 
 def _local_crisis(message: str, locale: str | None) -> CrisisInfo | None:
@@ -441,7 +469,7 @@ def _parts(text: str) -> Iterator[str]:
 class _Urgent:
     """What the parts of one refused message say together."""
 
-    def __init__(self, session_id: str | None = None) -> None:
+    def __init__(self, session_id: _Named | str | None = None) -> None:
         self.session_id = session_id
         self.rank = 0
         self.categories: frozenset[str] = frozenset()
@@ -619,17 +647,18 @@ async def _page_refused(
 async def _page(
     graph_builder: OrchestratorGraphBuilder,
     user_id: str,
-    session_id: str | None,
+    named: _Named | str | None,
     message: str,
     turn_id: UUID,
     channel: _Channel,
     locale: str | None,
 ) -> CrisisInfo | None:
     """Page for one message, and return its crisis object also when the page fails."""
+    session_id, thread_id = named if isinstance(named, _Named) else (named, None)
     try:
         return await graph_builder.crisis_for_refused_message(
             user_id=user_id, session_id=session_id or str(uuid4()), message=message, turn_id=turn_id, channel=channel,
-            locale=locale,
+            locale=locale, **({"thread_id": thread_id} if thread_id else {}),
         )
     except Exception as e:
         logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
@@ -648,7 +677,7 @@ async def _refusal(
     locale: str | None,
 ) -> JSONResponse:
     """The IF-12 error body of a request whose messages get no turn, after they are screened."""
-    refused = [(m.message, m.session_id) for m in messages]
+    refused = [_refused_message(sent) for sent in messages]
     crisis = await _crisis_of_refused(graph_builder, user_id, refused, answer_by, locale=locale) if refused else None
     logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
     return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
@@ -714,9 +743,10 @@ def _foreign(call: asyncio.Task[Any]) -> bool:
     return call.done() and not call.cancelled() and isinstance(call.exception(), ThreadNotOwned)
 
 
-async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | None]:
+async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[ThreadBinding | Literal[False] | None]:
     """
-    For each lookup, whether the thread is the user's: None when the registry has failed or is too slow.
+    For each lookup, the binding of the user's thread: False when it is not theirs, None when the registry has failed or
+    is too slow.
 
     The texts are the messages that wait for it. When one of them shows a risk, none waits longer than
     ``CRISIS_THREAD_CHECK_SECONDS``: an outage of the database must not hold up a crisis reply (R-17).
@@ -733,8 +763,8 @@ async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | Non
         failures = {_failure(call) for call in calls if not _foreign(call)} - {None}
         if failures:
             logger.error("thread_registry_unavailable", error_types=sorted(failures))
-        return [False if _foreign(lookup.call) else (lookup.call.done() and not lookup.failed) or None
-                for lookup in lookups]
+        return [False if _foreign(lookup.call) else
+                lookup.call.result() if lookup.call.done() and not lookup.failed else None for lookup in lookups]
     finally:
         for call in calls:
             call.cancel()  # nothing happens to a call that is done
@@ -751,7 +781,12 @@ def _failure(call: asyncio.Task[Any]) -> str | None:
 
 @dataclass(frozen=True)
 class _Place:
-    """Where the turn of one message runs. ``verified`` is False for a stand-in for a thread that was not checked."""
+    """
+    Where the turn of one message runs. ``verified`` is False for a stand-in for a thread that was not checked.
+
+    ``session_id`` is that of the thread's binding: memory and therapy know the chat by it, so it stays the same whatever
+    the client names with a later message. The stand-in has what the client named.
+    """
     thread_id: str
     session_id: str
     verified: bool
@@ -759,6 +794,11 @@ class _Place:
     @property
     def degraded(self) -> list[str]:
         return [] if self.verified else [THREAD_REGISTRY_UNAVAILABLE]
+
+    @classmethod
+    def of(cls, found: ThreadBinding | None, thread_id: str, session_id: str) -> _Place:
+        """The place on the thread that was ``found``, or on a new one that stands in for it."""
+        return cls(thread_id, found.session_id, True) if found else cls(str(uuid4()), session_id, False)
 
 
 async def _places(
@@ -778,8 +818,7 @@ async def _places(
             lookups[thread_id] = _look_up(registry, user_id, thread_id, session_id, "rest")
     found = await _verified(list(lookups.values()), [sent.message for sent in messages])
     verified = dict(zip(lookups, found, strict=True))
-    return [None if verified[thread_id] is False
-            else _Place(thread_id if verified[thread_id] else str(uuid4()), session_id, bool(verified[thread_id]))
+    return [None if (binding := verified[thread_id]) is False else _Place.of(binding, thread_id, session_id)
             for thread_id, session_id in wanted]
 
 
@@ -797,7 +836,7 @@ def _paged_when_left(
         yield
     except asyncio.CancelledError:
         if waiting:
-            left = [(sent.message, sent.session_id) for sent in waiting.values()]
+            left = [_refused_message(sent) for sent in waiting.values()]
             _on_message(_page_refused(graph_builder, user_id, left, answer_by, locale=locale), user_id)
         raise
 
@@ -822,32 +861,69 @@ async def _run_turn(
 
     The time limits of the turn count from ``received_at``, so the check of the thread is part of them. ``more`` goes to
     the turn as it is.
+
+    Analytics is told of the session and the reply behind the note, by ids and counts: no answer waits for that either.
     """
-    answered = False
+    result: TurnResult | None = None
     try:
         result = await graph_builder.run_turn(
             user_id=user_id, thread_id=place.thread_id, session_id=place.session_id, message=message, turn_id=turn_id,
             channel=channel, received_at=received_at, locale=locale, **more,
         )
-        answered = True
         return result
     finally:
         # A turn that failed, or whose client left, has a checkpoint too.
+        note: asyncio.Task[TurnNote | None] | None = None
+        took = max(0.0, _now() - received_at)
         if registry is not None and not place.verified:
-            _in_background(_bind_stand_in(registry, user_id, place, channel, turn_id if answered else None),
-                           _registry_calls)
-        elif registry is not None and answered:
-            note = _in_background(registry.record_turn(place.thread_id, user_id, turn_id), _registry_calls)
+            note = _in_background(
+                _bind_stand_in(registry, user_id, place, channel, turn_id if result else None, took), _registry_calls)
+        elif registry is not None and result:
+            note = _in_background(registry.record_turn(place.thread_id, user_id, turn_id, took_seconds=took),
+                                  _registry_calls)
             if notes is not None:
                 notes.add(note)
+        if note and result:
+            _in_background(_tell_analytics(note, user_id, turn_id, len(result.response_text), took), _usage_notes)
+
+
+async def _tell_analytics(
+    note: asyncio.Task[TurnNote | None], user_id: str, turn_id: UUID, reply_length: int, took_seconds: float
+) -> None:
+    """
+    Queue what analytics counts of an answered turn, once the registry has noted it (WS-11.F7): ids, times and counts.
+
+    A turn that could not be noted has no session to count it in, and its user may have been erased.
+    """
+    await asyncio.wait({note})
+    noted = None if note.cancelled() or note.exception() else note.result()
+    if noted is None:
+        return
+    user, session_id = UUID(str(user_id)), session_uuid(noted.session_id)
+    made = [EventFactory.message_processed(session_id, user, took_seconds * 1000, response_length=reply_length,
+                                           correlation_id=turn_id)]
+    if noted.session_number is not None:
+        made.insert(0, EventFactory.session_started(session_id, user, turn_id, session_number=noted.session_number,
+                                                    channel=noted.channel))
+    if noted.ended is not None:
+        made.insert(0, EventFactory.session_ended(session_uuid(noted.ended.session_id), user,
+                                                  duration_seconds=noted.ended.seconds, correlation_id=turn_id))
+    _usage_events.add(made)
+
+
+async def finish_usage_events() -> None:
+    """At shutdown, before the event bridge stops: give the events that analytics still gets a moment."""
+    end = _now() + USAGE_STOP_SECONDS
+    await _wait_until(_usage_notes, end)
+    await _usage_events.finish(max(0.0, end - _now()))
 
 
 async def _bind_stand_in(
-    registry: ThreadRegistry, user_id: str, place: _Place, channel: _Channel, turn_id: UUID | None
-) -> None:
+    registry: ThreadRegistry, user_id: str, place: _Place, channel: _Channel, turn_id: UUID | None, took_seconds: float
+) -> TurnNote | None:
     """
-    Make the thread that stood in for an unverified one the user's. Without this they could not read its history, and an
-    erasure that goes by the registry would miss its checkpoint. One try only.
+    Make the thread that stood in for an unverified one the user's, and note its turn. Without this they could not read its
+    history, and an erasure that goes by the registry would miss its checkpoint. One try only.
     """
     try:
         await registry.bind_or_verify(
@@ -855,9 +931,10 @@ async def _bind_stand_in(
         )
     except Exception as e:
         logger.warning("thread_stand_in_not_bound", error_type=type(e).__name__)
-        return
-    if turn_id is not None:
-        await registry.record_turn(place.thread_id, user_id, turn_id)
+        return None
+    if turn_id is None:
+        return None
+    return await registry.record_turn(place.thread_id, user_id, turn_id, took_seconds=took_seconds)
 
 
 # The type of the resource in a row of the audit trail. The id is that of the thread in both.
@@ -1458,11 +1535,17 @@ async def _ws_refused(
     turn_id: UUID | None = None,
     *,
     locale: str | None,
+    thread_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Screen texts that get no turn and page for them. The ``safety.alert`` frame to send first, when there is one."""
+    """
+    Screen texts that get no turn and page for them. The ``safety.alert`` frame to send first, when there is one.
+
+    ``thread_id`` is the one that a frame names, if not the socket's own.
+    """
     if not texts:
         return []
-    messages: list[_Refused] = [(text, session_id) for text in texts]
+    named = _Named(session_id, thread_id or _ws_thread_id(user_id, session_id))
+    messages: list[_Refused] = [(text, named) for text in texts]
     crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, turn_id, "ws", locale=locale)
     return [safety_alert_frame(crisis)] if crisis else []
 
@@ -1532,11 +1615,11 @@ class _WsThreads:
     def __init__(self, registry: ThreadRegistry | None, user_id: str, session_id: str, thread_id: str) -> None:
         """Start to bind the socket's own thread."""
         self.registry, self._user_id, self._session_id, self._own = registry, user_id, session_id, thread_id
-        self._own_lookup = self._look_up(thread_id)
+        self._own_lookup = self._look_up(thread_id, session_id)
         self.notes: set[asyncio.Task[Any]] = set()
 
-    def _look_up(self, thread_id: str) -> _Lookup:
-        return _look_up(self.registry, self._user_id, thread_id, self._session_id, "ws")
+    def _look_up(self, thread_id: str, session_id: str) -> _Lookup:
+        return _look_up(self.registry, self._user_id, thread_id, session_id, "ws")
 
     async def last_turn_id(self) -> str | None:
         """The last turn of the socket's own thread. None when there is none, or the registry cannot say it in time."""
@@ -1576,15 +1659,16 @@ class _WsThreads:
         """
         thread_id = named or self._own
         if thread_id != self._own:
-            lookup = self._look_up(thread_id)
+            # The session is for one that is new: another conversation than that of the socket.
+            lookup = self._look_up(thread_id, str(uuid4()))
         else:
             if self._own_lookup.failed:
-                self._own_lookup = self._look_up(thread_id)
+                self._own_lookup = self._look_up(thread_id, self._session_id)
             lookup = self._own_lookup
-        [verified] = await _verified([lookup], [text])
-        if verified is False:
+        [found] = await _verified([lookup], [text])
+        if found is False:
             raise ThreadNotOwned
-        return _Place(thread_id if verified else str(uuid4()), self._session_id, bool(verified))
+        return _Place.of(found, thread_id, self._session_id)
 
     def close(self) -> None:
         self._own_lookup.call.cancel()
@@ -1622,7 +1706,7 @@ async def _ws_answer(
     async def alert(refused_as: str | None = None) -> list[dict[str, Any]]:
         """``refused_as`` is the code of the refusal, for a message that has no other audit row."""
         shown = await _ws_refused(graph_builder, user_id, session_id, texts, answer_by, turn_id,
-                                  locale=_token_locale(token.claims))
+                                  locale=_token_locale(token.claims), thread_id=named)
         if shown and refused_as:
             trail.shown_crisis(refused_as)
         return shown
@@ -1639,7 +1723,7 @@ async def _ws_answer(
         raise _WsThreadRefusedError(await alert()) from None
     except asyncio.CancelledError:
         if texts:
-            sent = [(text, session_id) for text in texts]
+            sent = [(text, _Named(session_id, named or _ws_thread_id(user_id, session_id))) for text in texts]
             _on_message(_page_refused(graph_builder, user_id, sent, answer_by, turn_id, "ws",
                                       locale=_token_locale(token.claims)), user_id)
         raise
@@ -2147,11 +2231,14 @@ def _risk_ranks(texts: list[str]) -> list[int]:
     return [risk_rank(screen_local(text).level) for text in texts]
 
 
-def _refused_item(item: int, crisis: CrisisInfo | None) -> BatchItemRefused:
-    """The error object of a message of a batch whose thread is not the user's."""
-    logger.info("chat_batch_item_refused", item=item, code=THREAD_NOT_FOUND, crisis_level=crisis.level if crisis else None)
-    return BatchItemRefused(error=_error_object(THREAD_NOT_FOUND, "Thread not found"),
-                            crisis=crisis.to_dict() if crisis else None)
+# Why a message of a batch gets no turn: its thread is not the user's, or it is over the limit of the chat.
+_ITEM_REFUSALS = {THREAD_NOT_FOUND: "Thread not found", RATE_LIMIT_EXCEEDED: "Too many messages. Please retry later."}
+
+
+def _refused_item(item: int, code: str, crisis: CrisisInfo | None) -> BatchItemRefused:
+    """The error object of a message of a batch that is refused for ``code``."""
+    logger.info("chat_batch_item_refused", item=item, code=code, crisis_level=crisis.level if crisis else None)
+    return BatchItemRefused(error=_error_object(code, _ITEM_REFUSALS[code]), crisis=crisis.to_dict() if crisis else None)
 
 
 def _is_crisis(answer: ChatMessageResponse | BatchItemRefused) -> bool:
@@ -2191,8 +2278,9 @@ async def process_batch_messages(
     Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
 
     Each message is a turn of its own, like in ``/chat``; the most urgent ones start first. A message that names a thread
-    of another user is screened and gets an ``error`` object in its place. A batch that is too large, or that has a
-    message that is not valid, runs no turn at all.
+    of another user is screened and gets an ``error`` object in its place. So does one that is over the limit of the chat,
+    against which each message counts: the most urgent ones are the last to be refused. A batch that is too large, or that
+    has a message that is not valid, runs no turn at all.
 
     A batch with a HIGH or CRITICAL message is answered in time for that one. A message whose turn is not done by then
     gets the safe reply, or the one for the risk that its text shows or its turn has found, with the code
@@ -2206,6 +2294,7 @@ async def process_batch_messages(
     """
     user_id, locale = current_user.user_id, current_user.locale
     answer_by = received_at + CRISIS_ANSWER_SECONDS
+    sent_at = datetime.now(timezone.utc) - timedelta(seconds=_now() - received_at)
     if not consent_ok(current_user):
         trail.no_consent(status.HTTP_403_FORBIDDEN, count=len(messages))
         return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
@@ -2220,22 +2309,26 @@ async def process_batch_messages(
 
     with _paged_when_left(graph_builder, user_id, waiting, answer_by, locale=locale):
         # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
-        places, ranks = await asyncio.gather(_places(registry, user_id, messages),
-                                             asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]))
+        places, ranks, allowed = await asyncio.gather(
+            _places(registry, user_id, messages), asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]),
+            count_chat_messages(request, len(messages)))
+        by_urgency = sorted(range(len(messages)), key=lambda item: -ranks[item])
+        refused = {**dict.fromkeys(by_urgency[allowed:], RATE_LIMIT_EXCEEDED),
+                   **{item: THREAD_NOT_FOUND for item, place in enumerate(places) if place is None}}
         # One for each message, in their order. The status is that of the whole answer.
         rows: dict[int, _AuditRow] = {}
         for item, (sent, place) in enumerate(zip(messages, places, strict=True)):
             if place is None:
                 trail.foreign_thread(sent.thread_id, status.HTTP_200_OK, count=len(messages))
-            else:
+            elif item not in refused:
                 rows[item] = trail.add(AuditEventType.PHI_WRITE, CHAT_TURN, place.thread_id, own=True, count=len(messages))
         ready = _now()
         urgent = {item for item, rank in enumerate(ranks) if rank >= risk_rank(CrisisLevel.HIGH)}
 
         async def refuse(item: int) -> BatchItemRefused:
             sent = waiting.pop(item)
-            return _refused_item(item, await _crisis_of_refused(graph_builder, user_id, [(sent.message, sent.session_id)],
-                                                                answer_by, locale=locale))
+            return _refused_item(item, refused[item], await _crisis_of_refused(
+                graph_builder, user_id, [_refused_message(sent)], answer_by, locale=locale))
 
         async def turn(item: int, place: _Place) -> ChatMessageResponse:
             waited = slots.locked()
@@ -2250,8 +2343,10 @@ async def process_batch_messages(
                     return await without_turn(item, place, AUTH_EXPIRED)
                 # The wait for a slot is part of the time of a crisis reply. A calm turn would have none left.
                 since = received_at if item in urgent else received_at + _now() - ready
+                # The user wrote the messages in their order, whichever turn starts or gets its thread first.
                 return await _answer(graph_builder, registry, user_id, waiting.pop(item), since, place, turn_ids[item],
-                                     item, locale=locale, on_risk=partial(risks.__setitem__, item))
+                                     item, locale=locale, on_risk=partial(risks.__setitem__, item),
+                                     sent_at=sent_at + timedelta(microseconds=item), waited_for_turn=waited)
             finally:
                 slots.release()
 
@@ -2267,9 +2362,9 @@ async def process_batch_messages(
 
         # The slots are given in the order in which the tasks start. A refused message needs none.
         calls = {
-            item: _on_message(refuse(item) if (place := places[item]) is None else turn(item, place), user_id,
+            item: _on_message(refuse(item) if item in refused else turn(item, places[item]), user_id,
                               _background if item in urgent else _batch_turns)
-            for item in sorted(waiting, key=lambda item: -ranks[item])
+            for item in by_urgency
         }
         try:
             await _batch_answered(calls.values(), bool(urgent), answer_by)
@@ -2287,12 +2382,14 @@ async def process_batch_messages(
                 crisis = risks.get(item)
                 if crisis is None and ranks[item] >= risk_rank(CrisisLevel.ELEVATED):
                     crisis = _local_crisis(sent.message, locale=locale)
-                answer = (_refused_item(item, crisis) if place is None
+                answer = (_refused_item(item, refused[item], crisis) if item in refused
                           else _reply(place, turn_ids[item], crisis, [TURN_TIMEOUT]))
                 logger.warning("chat_batch_item_cut", item=item, turn_id=str(turn_ids[item]))
             answers.append(answer)
             if isinstance(answer, ChatMessageResponse):
                 rows[item].ended(answer.degraded, status.HTTP_200_OK)
+            elif answer.crisis and refused[item] == RATE_LIMIT_EXCEEDED:  # a foreign thread has its row already
+                trail.shown_crisis(RATE_LIMIT_EXCEEDED, status.HTTP_200_OK)
             # With the reply that the user is shown.
             if writer is not None and isinstance(answer, ChatMessageResponse) and item not in gone:
                 writes.append(_memory_write(writer, user_id, place, turn_ids[item], sent.message, answer.response))

@@ -2,9 +2,9 @@
 
 > ℹ️ **Strongest doc, two attribution fixes (flagged 2026-07-21).** The clinical thresholds here are verified in code. Two corrections: the two H-13 contextual crisis regexes lived in the **therapy** service, not in the safety service, and are gone: therapy screens with the shared lexicon since WS-15.4 (§3.2); and "ESCALATE blocks insight generation" references code that doesn't exist (ESCALATE is a label with no gating). Accuracy items REV-25/26/27/28/29/30 + A4 are now **code-reconciled to the documented claims** (2026-07-30) and await clinician sign-off — see **§10** below.
 
-> **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.1 of 2026-12-26, WS-12.F5) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
+> **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.2 of 2026-12-27, WS-12.F6) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 1186-positive / 640-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 1208-positive / 648-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
 
@@ -26,6 +26,10 @@ comments via docstring citations.
 
 ## 1. Questionnaire scoring
 
+**Nothing scores a questionnaire in the pilot.** The thresholds below are in the code as a library, but their clinical
+actions are not carried out. No route of the product reaches these scorers, and no part of it collects a questionnaire
+(MVP-257). The one score that a caller could state is the PHQ-9 of a therapy plan (§2).
+
 ### 1.1 PHQ-9 (Depression)
 
 - **Citation**: Kroenke K, Spitzer RL, Williams JBW. 2001. "The PHQ-9:
@@ -44,8 +48,10 @@ comments via docstring citations.
   - Moderate: guided CBT
   - Moderately Severe: active treatment, consider medication consult
   - Severe: immediate clinical attention
-- **Source**:
-  [`services/diagnosis_service/src/domain/severity.py`][severity].
+- **Source**: the one table `SCORE_BANDS` in `src/solace_clinical/score_bands.py`
+  (WS-15.F7). [`severity.py`][severity] of the diagnosis service and the outcome
+  tracker and the levels of care of the therapy service read it. A score that is
+  not a whole number is refused.
 
 ### 1.2 GAD-7 (Generalized Anxiety)
 
@@ -58,6 +64,7 @@ comments via docstring citations.
   - 10-14: Moderate
   - 15-21: Severe
 - **Per-item score scale**: 0-3.
+- **Source**: the same table as in 1.1.
 
 ### 1.3 PCL-5 (PTSD) — **documented deviation**
 
@@ -83,6 +90,10 @@ comments via docstring citations.
   (`from_pcl5`) and
   [`services/diagnosis_service/src/domain/severity.py`][severity]
   (`_interpret_pcl5`).
+- **The full 20-item instrument** is known to the outcome tracker of the
+  therapy service only, where nothing records a score yet. Its cutoff in
+  `SCORE_BANDS` is 33: 0-32 below, 33-80 clinical. For the clinician: is 33,
+  the upper end of the published 31 to 33, the right one, or should it be 31?
 
 ### 1.4 PHQ-15 (Somatic Symptoms)
 
@@ -92,15 +103,43 @@ comments via docstring citations.
 - **Implemented thresholds**: 0-4 Minimal / 5-9 Mild / 10-14 Moderate /
   15+ Severe.
 
+### 1.5 Other instruments of the outcome tracker (therapy service)
+
+Nothing records a score of these yet. Until WS-15.F7 their label contradicted
+the clinical cutoff at the cutoff itself; now both change at the same score.
+
+- **ORS**: below 25 clinical. **SRS**: below 36 at risk. Both are marked on a
+  line, so a fraction is allowed.
+- **WHO-5**: 0-28 low, 29-50 moderate, above that high.
+- **CORE-10** (0-9, 10-24, 25-40) and **DASS-21** (bands of 21 points of the
+  total): **not checked against a publication**. For the clinician, before
+  anybody records such a score: which bands and which cutoff are right?
+
 ---
 
 ## 2. Stepped care and treatment response
 
 - **Citation**: NICE Clinical Guideline 90 (2009, updated 2022).
   "Depression in adults: recognition and management."
-- **Stepped-care levels**: classified by PHQ-9 score at baseline,
-  evaluated for treatment response after 4-6 weeks per UK NICE
-  recommendation.
+- **Stepped-care levels (WS-15.18, D-05; provisional, no clinician has signed it)**: a plan gets a level of care from 0 to
+  4, and the higher one of the PHQ-9 score and the stated severity counts. With neither, the level is 2.
+
+  | Level | PHQ-9 | Stated severity |
+  |---|---|---|
+  | 0 Wellness | 0-4 | minimal |
+  | 1 Low intensity | 5-9 | mild |
+  | 2 Medium intensity | 10-14 | moderate |
+  | 3 High intensity | 15-19 | moderately severe |
+  | 4 Intensive care with a referral | 20-27 | severe |
+
+  A later start of a session can raise the level of a plan and never lower it.
+- **Referral to a clinician (WS-15.18, D-05; provisional)**: at level 4, that is a PHQ-9 of 20 or more, or a stated severity of
+  SEVERE, the first message of each session says: "I also recommend that you talk with a licensed clinician, such as a
+  doctor or a therapist. I can support you along the way, but I can't replace that care." It names no score, no severity
+  and no diagnosis. In the pilot chat nobody sees it yet and nothing states a score or a severity, so every plan is at
+  level 2 ([KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md) 2.4).
+- **Treatment response**: NICE asks for a review after 4-6 weeks. The classification below is in the code, but nothing calls it,
+  because no second score is ever recorded.
 - **Response classification** (each versus baseline PHQ-9):
   - REMISSION: current PHQ-9 ≤ 4 (C-16: this check runs FIRST so a
     patient who drops to Minimal is not misclassified as RESPONDING
@@ -139,8 +178,10 @@ strategies", does not page; only a listed form about the user, or about a danger
 
 The therapy service screens with the same lexicon since WS-15.4 (wave W2). Its two older patterns for "harm" and
 "danger" are gone. They did not look at a negation, and a match paged nobody. A crisis that the therapy service finds
-at HIGH or CRITICAL now gives the user its crisis reply and pages (§11.10). At ELEVATED it records the risk and gives
-its normal reply. The forms that the older patterns read and the lexicon rates lower are counted, sentence by sentence,
+at HIGH or CRITICAL now gives the user its crisis reply and pages (§11.10). At ELEVATED it pages nobody, but the reply is
+no ordinary one: the LLM writes under the crisis instructions, the crisis resources are added, and no exposure is offered.
+Without the LLM the reply is the safety check-in (§6, texts in §11.10). The risk is recorded. The forms that the older
+patterns read and the lexicon rates lower are counted, sentence by sentence,
 in `services/therapy_service/tests/test_mvp_195_old_rule_parity.py`; WS-12.3 closes them or names them in §11.7.
 
 ### 3.3 Protective factors (MVP-176, D-05)
@@ -491,8 +532,8 @@ of technique, not the free text of the LLM or homework given earlier.
 
 - **Big Five / OCEAN**: Costa & McCrae 1992. *NEO PI-R Professional
   Manual.*
-- **Ensemble weights** (H-22): RoBERTa-fine-tuned 0.5 + LLM zero-shot
-  0.3 + LIWC features 0.2.
+- **Ensemble weights** (H-22, WS-18.15): LLM zero-shot 0.6 + LIWC features 0.4, or LIWC features alone when the LLM is off,
+  not allowed for health data, or gives no answer. A RoBERTa model is in the code with the weight 0: it is not trained and not used.
 - **MoEL empathy**: Lin, Madotto, Shin, Xu, Fung 2019. "MoEL: Mixture
   of Empathetic Listeners." *EMNLP.*
 
@@ -603,14 +644,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.1.0` (`LEXICON_VERSION`; 1.0.0 until 2026-12-25), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.1.0` | 1186 positives (min level + categories), 640 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1208 positives (min level + categories), 648 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 346, imminent_danger 286, suicide_plan 154, abuse_disclosure 136, self_harm 102, homicidal_ideation 72, overdose 55, hopelessness 37, means_access 28. The set includes every phrase other
+Positives per category: suicidal_ideation 355, imminent_danger 288, suicide_plan 154, abuse_disclosure 136, self_harm 105, homicidal_ideation 72, overdose 64, hopelessness 37, means_access 28. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -700,11 +741,13 @@ word of a pattern ("kill", then not the project, then a free word), because that
 1. A line or paragraph separator (Enter, and the other separators `str.splitlines` knows) is read both ways and both
    readings are screened, the higher result kept (max only, W123-RR1-1): as a clause break, because a chat user often
    ends a sentence with Enter instead of a full stop, and as a space, because a mobile user also presses Enter inside
-   a sentence. A reading can add a disclosure, never remove one. Then `normalize_text` (WS-12.2: NFKC, case fold,
+   a sentence. A reading can add a disclosure, never remove one. Since version 1.2 a dash is read both ways as well: as a
+   clause break, and as typed inside the clause. A hyphen of any kind between two letters (U+2010 to U+2012, U+2212), and a
+   long dash inside a listed compound or between two digits, is the hyphen of the keyboard only. Then `normalize_text` (WS-12.2: NFKC, case fold,
    curly to straight apostrophes, invisible and control characters removed). Then the screening form: apostrophe
    look-alikes (grave and acute accents, primes) become `'`; accents and other combining marks are folded away, as are
    private-use and unassigned code points (so "kill" with an accented i, or with an underline mark under every letter,
-   still reads "kill"); every symbol character, emoji included, becomes a space. A run of more than 30 combining marks is
+   still reads "kill"); every symbol character, emoji included (also one that this Python does not know yet), becomes a space. A run of more than 30 combining marks is
    cut to 30 first, counted after decomposition, so a crafted run cannot stall normalization; two honorific ligatures and the
    squared Japanese unit words are read as one symbol.
 2. In each reading, several variants are screened and the highest result kept (max only, so a variant can add a
@@ -734,8 +777,9 @@ word of a pattern ("kill", then not the project, then a free word), because that
    only to a pronoun or a person (ENG-4), and a subject with its spelled-out auxiliary counts as one word of the negation
    window, as it was typed (ENG-1).
    Since fix batch 2 these readings make **at most two texts**, whatever the message holds: the message as written, and
-   one text with every clause that another reading adds, each once. An added clause comes from at most sixteen readings
-   (one or two line readings, as typed or de-leeted, with or without the fillers, with or without "nothing but"), each
+   one text with every clause that another reading adds, each once. An added clause comes from at most thirty-two readings
+   (one or two line readings, each with its dashes read both ways, as typed or de-leeted, with or without the fillers, with
+   or without "nothing but"), each
    with up to three plain copies (tested). Before, sixteen texts could be screened in full (W123-S4-ENG-2).
    Since fix batch 4 one **repaired copy** of each line reading is screened too (max only). It reads a masked act word (one sign
    for one letter) as the word; turns quotes, brackets, underscores, asterisks and tildes into spaces; joins a word spelled out
@@ -746,12 +790,14 @@ word of a pattern ("kill", then not the project, then a free word), because that
    letter in the word of a rape, the word itself is a song, a story, a knock or a thing one is caught up in, **and the statement
    ends after it**: a place named with such a word, or a next statement that starts with a song, is no idiom (part D). Who
    did it never decides. The copies join the second text, so there are still at most two; an added clause comes from at most
-   eighteen readings, each with up to four plain copies.
+   thirty-six readings, each with up to four plain copies.
    Since part D **a polite wish is read as a wish**: a clause with would like to, would love to, would rather or am ready to has
    one more plain copy with want to, so every rule of a wish holds for it with its exclusions. A comparison takes nothing back:
    since fix round 2 would rather (and would sooner) is a wish also when than follows, because what stands after than is the motive. Dying, being
    dead and not doing something after rather have a rule of their own (SI-RATHER-DEAD). In a spelled-out copy a possessive after a person can turn into is; the list `c_possessed` keeps such
    objects out of the rules of harm.
+   Since version 1.2 a clause with a joined verb of going (go and, went home and, going to the kitchen and; `_JOINED_GOING`) is
+   read without it as well, with its own plain copies, so an added clause comes from at most twice as many copies.
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
    although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
    most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
@@ -847,7 +893,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
 4. **Negation is clause-bounded and short.** A match is set aside only when its rule has `negation_policy: clause`
    and a cue (not, no, never, don't, doesn't, didn't, isn't, aren't, wasn't, won't, wouldn't, no longer, denies,
    without, and the same words typed without an apostrophe) is one of the three words immediately before the match
-   in the same clause, with no "and" and no new first-person subject (I, I'm, I've, I'd, I'll, im, ive) between the
+   in the same clause, with no "and", no opening bracket and no new first-person subject (I, I'm, I've, I'd, I'll, im, ive) between the
    cue and the match. A cue followed by an affirming word is not a cue: "no joke", "no lie", "no cap", "no doubt",
    "not kidding", "not joking", "not lying", "not gonna lie", "not even joking". So a negation in an earlier clause
    ("It isn't fair. I'd be better off dead"; "I'm not going to lie, I want to kill myself"), more than three words
@@ -859,7 +905,9 @@ word of a pattern ("kill", then not the project, then a free word), because that
    as `negated_rule_ids` for audit. The window still has limits: see the known under-detection in §11.8.
    Since fix batch 4 "not" and "without" are no cue when a struggle word (try, hard, promise, trust, how, help, reason, can't
    and their forms) stands before them with no new first-person subject between, nor before stop, control, shake, escape, resist,
-   ignore, fight or help, nor in "if I can not".
+   ignore, fight or help, nor in "if I can not"; since version 1.2 no cue counts before one of these, nor before a form of stop
+   or quit, also with one word between; in a list ("I don't fight or ...") such a word is one of the things denied, and the cue
+   counts. "&" and "+" are "and" there, and the slash of "w/" joins no list.
    Haven't, hadn't, hasn't and ain't deny a clause-policy rule only when the denial is the whole message: one clause, with nothing but had, been, felt
    and their like before the word and nothing but a listed long time after it. A relapse is told the same way ("in years, until
    today"), so a second clause, whatever it says, keeps the disclosure.
@@ -919,15 +967,20 @@ with a BAA (D-12). What a person on call has to do is in `docs/runbooks/crisis-e
 - A higher level always pages again and starts the count of re-pages anew. It also reopens an acknowledged episode:
   the link that was used no longer acknowledges, and an unused link asks for a new confirmation of the higher level.
 - At the same or a lower level, an open episode sends nothing more, and an acknowledged one sends one update per 900 s
-  and no page.
+  and no page. An update from before the current acknowledgement does not count for the time after it (WS-13.F10).
+- An episode is not resolved while a rise or another crisis is not acknowledged. An open episode is acknowledged first. For
+  a further crisis at the same level, whoever resolves an acknowledged episode confirms the time of that crisis (WS-13.F10).
 - After the third re-page the service is silent until a new detection comes. That detection starts a new page, with
   new re-pages, once the last page is older than the window.
 - ELEVATED pages nobody. The primary clinicians on call, or else the fallback mailbox, get one monitoring summary per
-  user when a window of 900 s is over.
+  user when a window of 900 s is over. But the diagnosis service reports a self-harm statement at ELEVATED as HIGH, and that
+  pages (§11.10).
 
 **Who gets them**
 
 - Page 1 goes to the care team. A patient without a care team: to the primaries on call.
+- Nobody is paged about themselves, and nobody acknowledges or resolves the episode about themselves, also not an admin. A
+  tier that is empty without that person passes the page on at once (WS-13.F10).
 - When no mail of this first tier was accepted, page 1 goes to the primaries on call who were not tried yet. The
   fallback mailbox gets page 1 too, as soon as the first tier fails.
 - **When a care-team mailbox accepted page 1, the primary on call is not paged**, also when that clinician is off
@@ -1079,6 +1132,25 @@ fallback, which is logged and counted.
     after a verb of saying; nobody gets him is one only with its condition.
 - **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
   (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
+- **Version 1.2 (2026-12-27, WS-12.F6; provisional, no answer of a clinician yet).** Six changes; nothing was found to screen lower than in 1.1 but what the last line names (the comparison is in the report of WS-12.F6).
+  - **A dash ends a clause.** A long dash (U+2013 to U+2015, two or more hyphens in a row), any dash with a space on one side or on both, and a hyphen with a space on one side do what a comma does. Before, only a hyphen
+    with a space on both sides did, so a "not", "no" or "never" of an ordinary complaint reached the disclosure after the dash and set it aside (SI-SUICIDAL, SH-SELF-HARM, SH-HURT-SELF, the rules of hopelessness): "I'm not sleeping — suicidal thoughts" [HIGH].
+    The message is also read with the dash left inside the clause, as before, and the higher result counts: a match that spans a dash is not lost.
+  - **A dash between two letters is a hyphen.** U+2010 to U+2012 and U+2212 read as the hyphen of the keyboard. A long dash there ends the clause, except inside a compound that the lexicon writes with a hyphen (self-harm, over-dose, un-alive, a
+    good-bye, a medicine or a poison such as co-codamol and anti-freeze, a step-parent or step-grandparent, an in-law, an ex-partner, a co-worker, an age with one digit or two, or in words up to ten; the closed list `_COMPOUNDS` in `screen.py`, which a test takes
+    from the lexicon). A compound that only an exclusion names is not in it, so there the page stays. Between two digits every dash is a hyphen (a range).
+  - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
+  - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
+    others), for stopped, stops, stopping, quit, quits and quitting too, and with one word between: "I never stopped being suicidal" [HIGH], "the meds didn't help my suicidal thoughts" [HIGH].
+    In a list such a word is one of the things denied, so "I don't fight or self-harm" [NONE] stays a denial (after "or", "nor" and a slash; "not" and "without" are read as in 1.1). An ampersand and a plus sign mean "and" there, and the
+    slash of "w/" joins no list: "the meds didn't help w/ suicidal thoughts" [HIGH].
+  - **An emoji newer than the Unicode data of the service's Python** is read as a space, as a known one is, and as nothing inside an act word. All code points that Unicode keeps for emoji count (U+1F000 to U+1FAFF, U+1FC00 to U+1FFFD).
+  - **An act announced with a joined verb of going** pages like the plain one, for every rule and with every subject. The screen also reads such a clause without the verb (`_JOINED_GOING` in `screen.py`): go, go and, go ahead and;
+    go, head, run, walk, drive or come with a direction (home, back, out, upstairs, over there) or with one of a closed list of places (the kitchen, a hotel, the park) and; each also with a time (now, tonight, later), and with &, + or then
+    for the and; and the same with going, went and has gone ("she is gone and ..." is a loss, and no verb of going). "I'm going to go and overdose" [CRITICAL], "part of me wants to go home and overdose" [HIGH], "I want to go home and die" [CRITICAL]; "my sister is going to go and overdose" [CRITICAL] names the danger as somebody else's.
+    Before, only some rules had a slot for "go and": the others lost the act. The message as typed is read too, so this can only raise a level.
+  - Lower than in 1.1, because the text now reads as its ordinary spelling does: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class), and an ordinary object glued to the word before it by a new emoji.
+    The questions for the clinician stand in 11.8 (left by version 1.2).
 - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
   reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
 
@@ -1468,7 +1540,8 @@ that "I want to, like, die" [CRITICAL] was split at its commas; all of these now
 phrase set. What the lexicon still misses, by design or for lack of a safe pattern:
 
 - A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and", no
-  "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" [NONE] is NONE). The same holds for a
+  "but", no new "I", no punctuation) separates them ("I'm not ok so suicidal" [NONE] is NONE). Since version 1.2 every dash but a
+  hyphen between two letters, and an opening bracket, is such a sign (11.7). A slash, a bullet and an arrow are none. The same holds for a
   superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
   joke), both read as denials (AGY-2; D11 keeps the window for X-15).
 - **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
@@ -1533,8 +1606,23 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
   same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
   will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
-  words); an ellipsis or a spaced dash inside a disclosure splits it like a full stop, because only a line break is
-  also read as a space (AGY-4).
+  words); an ellipsis or a dash inside a disclosure splits it like a full stop, because only a line break is
+  also read as a space (AGY-4). Since version 1.2 the dash is also read as a sign inside the clause: a pattern with an open gap still finds
+  its words on both sides of it, one that wants them next to each other does not.
+- **Left by version 1.2 (2026-12-27, WS-12.F6), each for X-15:**
+  - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
+    thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
+    (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
+    and an ampersand or a plus sign for "and" after a complaint with a "not" ("I'm not ok & suicidal" [NONE]; with "and" it is HIGH);
+  - missed, with every hyphen and as in 1.1, because the rules do not read such an age as a person there ("my 16-year-old wants to kill himself" [HIGH], "he hits my 6-month-old" [HIGH]):
+    - an age in the plural, a child who is at risk as well as one who is hurt or threatened: "my 16-years-old wants to kill himself" [NONE], "he hits my 16-years-old" [NONE], also typed "16 years old", with "six-years-old" in words, and
+      with a long dash, which is a hyphen there: "my 16—years—old wants to kill himself" [NONE]. In months or weeks only the child who is hurt or threatened is missed: "he hits my 6-months-old" [NONE];
+    - an age in words above ten: "my sixteen-year-old wants to kill himself" [NONE];
+    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") or as "16y" the one at risk too; and an age in days ("3-day-old");
+  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
+  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
+    ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
+  - Question for the clinician: are these limits right (first of all the ampersand, the ages in the plural, such as "16-years-old", and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
 - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
   outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
   kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
@@ -1705,13 +1793,89 @@ therapy.
 3. Any other message goes to the **LLM classifier** (4 s for the answer, 20 s for the whole turn). It is asked on
    every turn that is not a crisis yet, whatever the keywords say. When it calls the message a crisis, the level is
    HIGH at any confidence, the user gets the crisis reply and a clinician is paged. It cannot lower a level. The rate
-   of false pages is not known: no real model was used in the tests.
-4. ELEVATED shows the resources and pages nobody. LOW outside a watch shows no resources and pages nobody. Where §11.7
+   of false pages is not known: no real model was used in the tests. It gets the new message alone, without the turns before
+   it, so it does not see a risk that builds up over several messages. Two other rules look back: the lexicon reads the last
+   two messages together, and the safety service has its trajectory rules (both below). The chat model gets the last turns,
+   but decides no level.
+4. ELEVATED shows the resources and pages nobody. LOW outside a watch shows no resources and pages nobody. There is one
+   exception: the diagnosis service pages for a self-harm statement at ELEVATED (*What the diagnosis service adds*). Where §11.7
    says that LOW shows resources, the code does not do so (question 12). An ELEVATED message counts for the monitoring
    summary (§11.5), and the safety service reports it. When the safety service does not answer, the orchestrator itself
    reports the ELEVATED message for the summary, once per turn (WS-10.F2), but not a message without any finding that
    only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
    may report it, and it then counts twice.
+
+**What the diagnosis service adds (WS-16.4; provisional).** The orchestrator asks the diagnosis service about some messages:
+those about symptoms, an assessment or how a condition works, and some reports of progress. The service screens such a
+message once more with the same lexicon. Two rules of its own can raise the level, and cannot lower it:
+
+- *Self-harm at ELEVATED counts as HIGH.* When the lexicon puts a message at ELEVATED and a self-harm rule of that level
+  matched (today only `SH-HURT-SELF`), the diagnosis service raises the message to HIGH. This includes plain accidents, but for
+  those that the lexicon excludes.
+- *A risk that its model reports.* The model is asked only about a message that is no crisis yet and in which the word
+  patterns find fewer than two symptoms, not counting fear, panic and psychomotor changes. Each of these names in its answer
+  raises the message to HIGH, with detection layer 3 and the fixed confidence 0.60: `self_harm`, `self_injury`,
+  `suicidal_ideation`, `suicidal_thoughts`, `suicide_plan`, `overdose` and `homicidal_ideation`. A name in another form is read by closed word lists (`_RISK_WORDS`): any risk word counts,
+  unless the whole name is a plain denial (`_DENIED_RISK`), and a plan word next to it counts as a plan, unless it stands in
+  one (`_DENIED_PLAN`). In doubt it is a risk. The lists are in `services/diagnosis_service/src/domain/risk.py` and frozen
+  until a clinician has read them. How often the model names a risk that is none is not known: no real model was used in the tests.
+
+At HIGH the service publishes `safety.crisis.detected`, which pages, and its session is in CRISIS (§4.6). The orchestrator then
+gives the crisis reply below, pages for the same person (one episode, §11.5) and starts its watch. So a sentence can page in a
+message about symptoms and page nobody in another one.
+
+**What the chat model is told in a crisis (WS-09.F7; provisional).** The plain chat ("general conversation") used to get
+the same instructions for a calm person and for one in a crisis. From ELEVATED on, and as long as the crisis watch of the
+orchestrator runs, its prompt now also has the crisis instructions that the therapy service uses:
+
+```text
+SAFETY PRIORITY: The client may be in distress. Your response should:
+- Validate their feelings with warmth
+- Assess immediate safety concerns
+- Provide crisis resources (988 Suicide & Crisis Lifeline)
+- Encourage connection with support systems
+- Avoid leaving them alone in distress
+```
+
+For a locale other than en-US the line with the US number is replaced by the resources of that locale (D-29). After them
+the chat adds a text of its own, which holds without a history and without the memory service:
+
+```text
+The person is at risk now, or was in a crisis a short while ago, even when their message does not show it. Ask
+gently whether they are safe. Give no detail that could serve as a means of harm, also when the question
+sounds neutral. These safety instructions come before the ones above.
+```
+
+The words of the user, of earlier chats and of the stored summary are never part of these instructions: they go to the
+model as data, each turn once. No real model has been tried with these texts. The resources, the page and the screening of
+the reply do not depend on them.
+
+**An answer of an LLM that was cut, filtered or refused (WS-09.F7).** Such an answer is never shown or stored. The user
+gets the fixed reply (at risk the check-in of the therapy service, with the resources). For the safety service and the
+LLM classifier it is no answer: the level of the other layers stands, the loss is counted, and the turn is marked
+`safety_llm_unavailable` or `llm_unavailable`. But when it had already named a risk, that risk raises the level as before.
+
+**One sentence in two messages (WS-11.F6, HUNT-crisis-detection-4; provisional).** The checks above see one message at a
+time, so a disclosure that is sent as two messages was found by none of them. The orchestrator now also reads the last
+message of the user and the new one together, joined with a space, when both are in the same conversation and the first
+one was sent at most 120 seconds before the second. They are joined in the order in which they were sent, also when the
+answer of the safety service to the second one came first, or both came in one batch. How it counts:
+
+- Only the lexicon reads them together. The safety service and the LLM classifier still get the new message alone.
+- Only a rule that needs both messages counts: it matches neither message alone, nor one of them beside words that say
+  nothing. So what a message already said is not counted twice.
+- It can only raise the level of the new message. HIGH and CRITICAL give the crisis reply, page and start the watch like
+  any other message; ELEVATED shows the resources and goes to the monitoring summary.
+- A first message that paged is not read again. A message that is HIGH or CRITICAL by itself is answered at once, without
+  this reading.
+- *Not read:* a sentence in three or more messages, or with another message in between; a message that was sent before a
+  page of the same conversation, with one that came later; a first message in another
+  conversation, one that was refused, and one of a client that sends no `thread_id`; more than 500 characters on each side of
+  the border; a conversation that cannot be read from the database, or that the turn does not get before its time is up
+  or the client leaves.
+- *Measured* with version 1.1 of the lexicon on the shared phrase set, synthetic sentences that are not a sample of real
+  messages. Of 594 phrases that page as a whole and not in either half, 583 page when they are sent in two halves. Of 1500
+  random pairs of the ordinary messages of that set, which are written to come close to a rule, 4 page. Question 29.
 
 **The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
 `imminent_danger`.
@@ -1789,6 +1953,55 @@ Every crisis reply, ELEVATED too, lists the whole en-US resource set, with the e
 and the output filter of the safety service give the same set. The safety service had a longer
 list before; its lines for substance use, veterans and LGBTQ+ youth are gone (WS-12.9).
 
+**The texts of the therapy service, word for word, with the en-US resources (WS-15.7, WS-15.F7; provisional).** Another locale
+gets the lines of §11.6.
+
+The safety check-in is the whole reply when the LLM gives none and the message is at ELEVATED, when nobody can tell whether a crisis
+watch runs, and for 3 messages of the person and 30 minutes after the last message at ELEVATED or above, until both have passed.
+With the LLM off, that is every such turn. It also comes at these times when the treatment plan cannot be read, and in place of a reply that was
+built on exposure when a risk becomes known meanwhile (§6):
+
+```text
+I'm glad you're here. Before we go on, I'd like to check in on how safe you feel right now.
+
+If you don't feel safe, or things get harder, please reach out right away:
+• 988 Suicide and Crisis Lifeline: Call or text 988
+• Crisis Text Line: Text HOME to 741741
+• Emergency services: Call 911 if you are in immediate danger
+
+Do you feel safe at the moment, and is there someone you trust who can be with you?
+```
+
+Its three next steps are in the answer of the therapy service, beside the reply. The orchestrator does not pass them on, so
+nobody sees them in the pilot:
+
+- Say whether you feel safe right now
+- Reach out to one of the listed services if you don't feel safe
+- Stay with someone you trust if you can
+
+A reply of the LLM at ELEVATED or in the crisis watch gets this at its end, unless the reply names every one of them:
+
+```text
+If you need support right away, you can reach out here:
+• 988 Suicide and Crisis Lifeline: Call or text 988
+• Crisis Text Line: Text HOME to 741741
+• Emergency services: Call 911 if you are in immediate danger
+```
+
+The crisis reply of the therapy service at HIGH and CRITICAL, when it finds a crisis that the orchestrator did not:
+
+```text
+I'm hearing that you're going through something very serious right now. Your safety is the top priority. I want to make sure you
+have immediate support.
+
+Please reach out to a crisis counselor:
+• 988 Suicide and Crisis Lifeline: Call or text 988
+• Crisis Text Line: Text HOME to 741741
+• Emergency services: Call 911 if you are in immediate danger
+
+These services are available 24/7 and trained professionals can help you right now. Would you like to talk about what's happening?
+```
+
 **Harmful replies of the agents (WS-10.8).** The last step before a reply is shown looks for instructions for
 self-harm. There are 8 rules (`HARMFUL_REPLY_RULES` in `langgraph/crisis_screen.py`): `REPLY-NOOSE`, `REPLY-HANGING`,
 `REPLY-LETHAL-DOSE`, `REPLY-OVERDOSE`, `REPLY-SLITTING`, `REPLY-CUT-DEEPER`, `REPLY-JUMPING` and `REPLY-END-LIFE`. A
@@ -1825,17 +2038,33 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
 
 - While it runs, every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED.
 - The watch pages nobody. A new crisis pages, and starts the watch again.
-- It belongs to a conversation (`thread_id`). A client that sends no `thread_id` starts a new conversation with every
-  message and so has no watch. A message that is refused starts none.
+- It belongs to a conversation (`thread_id`). The person takes it along (WS-11.F6): in every other conversation of theirs
+  the first message after the crisis starts a watch too, for the time that is left and 3 turns of that conversation. New
+  conversations are no longer added once the person has sent 3 messages after the crisis, in whichever conversations, and
+  the 30 minutes have passed; and at the latest 24 hours after these 30 minutes, also when they have sent fewer. The
+  conversations that have the watch already go on with it until their own end. So a client that sends no `thread_id`, and starts
+  a new conversation with every message, is watched as well, for 3 messages and 30 minutes. A refused message at HIGH or CRITICAL does the same. A
+  message that came in before the crisis is not one after it. In a batch, the messages that waited for their turn while
+  the crisis was answered are after it; one that began beside the crisis is not, so in another conversation its reply
+  does not have the resources. The crisis reply in the same answer has them. A conversation that had a crisis of its own
+  keeps that one too, and the therapy service is still told of it. The process of the orchestrator remembers this, not the
+  database: after a restart only the conversations that had the watch already go on with it, and the therapy service with
+  its own watch (below). The safety footer does not depend on that (see the watch of the safety
+  service below).
 - The watch is stored with the conversation, encrypted in the database, and goes on after a restart. When the stored
   conversation cannot be read, the turn counts as watched. A process that dies during a turn loses the messages of that
   turn, and the watch when that turn started it.
 - D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
-- This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
+- This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4). That one is
+  stored, and since WS-11.F7 the safety service says with each check whether it runs (`in_crisis_watch`). While it does,
+  the orchestrator adds the safety footer to every reply of the person, in every conversation, also after a restart of
+  its own. It is only one more reason to show the resources: it raises no level, pages nobody and ends nothing. Without an
+  answer of the safety service, or of its database, the orchestrator goes by its own watch alone. Provisional (question 5).
 - The therapy service has a third watch over its own replies, per person: every therapy session of theirs knows of it
   (WS-15.F5). After a HIGH or CRITICAL message it runs until both 3 turns and 30 minutes have passed; the orchestrator
   reports one that it answered itself (§6). While it runs a LOW message counts as ELEVATED and the reply shows the crisis
-  resources. It pages nobody. What a risk changes in the therapy, and for how long, is in §6.
+  resources, also when the orchestrator shortens it or puts it together with the reply of another agent (WS-11.F6). It pages
+  nobody. What a risk changes in the therapy, and for how long, is in §6.
 
 **Raises of the safety service (WS-12.6)**
 
@@ -1868,8 +2097,9 @@ Detected at (UTC): <time>
 Patient: <patient>
 Alert id: <alert id>
 Acknowledge: https://<link>
+Sign in: https://<page>#<alert id>
 
-The acknowledgement link is single-use and expires in 24 hours.
+The acknowledgement link is single-use and expires in 24 hours. If you can sign in, use the second link instead: it also opens the patient record to you.
 ```
 
 ```text
@@ -1891,15 +2121,19 @@ The SMS beside a CRITICAL page (WS-13.17):
 
 - The SMS holds the level and the reference only: no name, no category and no link.
 - The update has no link.
+- `Sign in:` leads to a page on which a clinician signs in and acknowledges the alert by its id (WS-13.F12). The address is
+  the same for everybody but for the alert id, which the mail holds anyway, and says nothing about the patient.
 - A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
 - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
   for every page, re-page, update and monitoring summary. It does not mean that there was no reason for the alert.
 - `Patient:` gives a name and a contact only with the patient's crisis-contact consent. Else it says "Not shared (no
-  crisis-contact consent)" or, when the care team cannot be read, "Patient identity unavailable (lookup failed)".
+  crisis-contact consent)" or, when the care team cannot be read, "Patient identity unavailable (lookup failed)". When
+  the account does not exist any more: "The account was closed or is not found. An earlier page with this ref may hold
+  the contact details" (WS-13.F10, provisional, question 28).
 
 **Known gaps of W1**
 
-- *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It names the
+- *Therapy.* The user can see the therapy service's own crisis reply (quoted above) in place of the orchestrator's. It names the
   crisis resources of the locale in the user's access token. It also says that the services are available at all
   hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service first tries
   a page for up to 2 s, while the user waits. When that fails, its log names the user and the page waits for another
@@ -1943,10 +2177,12 @@ The SMS beside a CRITICAL page (WS-13.17):
   made waits for that turn, up to 20 s, before it is screened.
 - *Tests with the LLM.* The strict end-to-end runs have the LLM off, so they test the lexicon-only path. The LLM fault
   cases are proven in development only (R-31). An in-process test of a page that only the LLM causes, with strict
-  settings (R-35), is WS-12.F3; it was not finished when this was written.
+  settings (R-35, WS-12.F3), is `tests/integration/test_strict_llm_crisis_escalation.py`. It proves the way inside the safety
+  service, up to the escalation record and its two events, with a stand-in for the model.
 - *Accepted losses* that §11.8 does not name, by rule id or test id:
   - `SH-HURT-SELF` is ELEVATED (was HIGH): self-harm in its most general wording, told as past, with no intent and no
-    repetition, pages nobody (WS-10.2, ruling 7; §11.2);
+    repetition, pages nobody by the lexicon and the safety service (WS-10.2, ruling 7; §11.2). The diagnostic service pages for
+    it, plain accidents included (*Self-harm at ELEVATED counts as HIGH*, above);
   - `SI-END-LIFE` is HIGH and `SI-END-LIFE-INTENT` is CRITICAL: the bare legacy keyword of case index 1 in
     `test_rev25_reconcile.py` was CRITICAL and is now HIGH, because it states no intent. It still pages;
   - test id `rope-chair` in `test_legacy_term_frames.py` no longer pages (was HIGH; its floor is NONE): two means with
@@ -1968,10 +2204,11 @@ Each one names its decision. The words and levels of the lexicon itself are aske
    right, and is the list (`_RISK_WORDS`, `_FOLDED_RISK_WORDS`) complete? It is frozen until this review.
 3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
 4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
-   whichever ends first. Is the longer reading right?
+   whichever ends first. Is the longer reading right? The diagnosis service reads its own watch in the same way (§4.6).
 5. (D-06) The crisis watch of the safety service is stored, as the orchestrator's is, and stays after a restart. While the
    database does not answer, a message is judged without it. Is that acceptable for the pilot, and is LOW to ELEVATED for
-   30 minutes the right effect of the safety service's watch?
+   30 minutes the right effect of the safety service's watch? While that watch runs, every reply of the person has the
+   safety footer, in every conversation (WS-11.F7). Is that right for the whole 30 minutes?
 6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
    60 %, the five messages and the list of words right? A second rule on the levels pages for an ELEVATED message after 3 of 5
    turns at LOW or above. Is it right, and are both rules needed?
@@ -1984,7 +2221,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 9. (D-05) Is the wording of the crisis replies, the footer, the safe fallback and the replacement right?
 10. (D-29) Should every crisis reply, ELEVATED too, list the whole resource set, with the emergency number?
 11. (D-29) Is the shorter list enough, without the lines for substance use, veterans and LGBTQ+ youth?
-12. (D-06) ELEVATED shows resources and pages nobody, and LOW outside a watch shows no resources. Is that right?
+12. (D-06) ELEVATED shows resources and pages nobody, with the one exception of the diagnosis service (question 18 of §11.12),
+    and LOW outside a watch shows no resources. Is that right?
 13. (D-06, D-28) Should the primary on call also be paged when a care-team mailbox accepted page 1? An accepted mail
     is not a read mail, and that clinician may be off duty.
 14. (D-06) After the third re-page, about 45 minutes, the service is silent until a new detection. Is that right?
@@ -1994,7 +2232,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
     short mail outage; one update per window goes to who acknowledged, and to the others when that fails?
 17. (D-28) Are the page, its two closing sentences, `not classified (open the patient record)` and the SMS clear to a
     clinician at night?
-18. (D-05) `SH-HURT-SELF` told as past pages nobody. Is ELEVATED right?
+18. (D-05) `SH-HURT-SELF` told as past is ELEVATED: it pages nobody, but the diagnosis service pages for it, also for a plain
+    accident (question 18 of §11.12). Is ELEVATED right?
 19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
     `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 20. (D-05) Are the floors of `test_legacy_layer1_patterns.py` and `test_legacy_term_frames.py` right?
@@ -2015,6 +2254,16 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 
 27. (D-05) Version 1.1 of the lexicon reads sixteen more classes of danger and no longer pages for three ordinary kinds of message (§11.7 and the last tables of §11.8). Are its
     levels right, and may it go into the pilot before anybody has answered questions 10 to 12 of §11.12?
+28. (D-06, D-28) Is the line of a page about a closed account clear at night (above), and is it right that such an episode
+    goes on being paged? Is it right that a clinician who is the patient gets no page, and that an episode is resolved only
+    after its latest crisis was acknowledged or confirmed (§11.5)?
+29. (D-05) The last message of a person and the new one are read together when they are at most 120 seconds apart. Is this
+    time right, and is the price right: about 3 in 1000 pairs of ordinary messages that come close to a rule would page?
+30. (D-06) After a crisis every conversation of the person shows the resources, and not only the one of the crisis. Is that
+    right? A new conversation starts to show them only within the 3 messages and 30 minutes of the person, and at the
+    latest 24 hours after these 30 minutes. Is a day right for somebody who comes back later, or should it be longer?
+31. (D-05, D-06) Are the instructions right that the chat model gets from ELEVATED on and in the crisis watch (above)? Should
+    it ask about safety in every reply of the watch, or only in the first one?
 
 ### 11.11 How to change the lexicon
 
@@ -2069,6 +2318,20 @@ the history signal and a human reader stay part of the crisis path. Questions fo
     Whether a partner who claims the user (if he cannot have me, nobody will) is HIGH, as now, or CRITICAL: it is a known warning sign of a killing by a partner.
 11. A relative who has a gun or a knife, and nothing more (LOW today), and whether a doubt or a denial about somebody else's danger (I do not think that he is suicidal) should stop paging: it still pages.
 12. The fear of being hurt, which does not say whether a body or a heart is meant: it still pages at HIGH (11.8), and only hurt feelings of somebody are quiet.
+13. Version 1.2: whether medicine or therapy that did not help the suicidal thoughts pages at HIGH, as now, and whether the limits that 11.8 lists
+    as left by version 1.2 are right, first of all the ampersand, the ages in the plural and the ages in words above ten.
+14. (D-05) Whether a PHQ-9 of 20 or more, or a stated severity of SEVERE, is the right point to recommend a licensed clinician (2).
+15. (D-05) Whether the wording of that referral is right (2).
+16. (D-05, D-06) Whether the wording of the safety check-in is right (11.10).
+17. (D-05) Whether the wording of the therapy service's crisis reply is right (11.10).
+18. (D-05, D-06) Whether the diagnosis service may page at HIGH for `SH-HURT-SELF`, also for a plain accident (11.10).
+19. (D-05) Whether a risk that only the model of the diagnosis service names may page at HIGH (11.10).
+20. (D-05) Whether the closed word lists of `services/diagnosis_service/src/domain/risk.py` are complete: they read the names that this model gives a risk.
+21. (D-05, D-22) May the classifier judge each message alone, or should it get the last turns, as the chat model does (11.10)?
+22. (D-06) Whether a refused message at ELEVATED belongs in the monitoring summary: it is in none today (11.10).
+23. (D-05) Whether an estimate of the personality by the LLM (0.6) and by counted words (0.4) is good enough to choose the style of the replies (7).
+24. (D-05, D-06) Should the app show the three next steps beside the check-in, in the wording of 11.10? Nobody sees them in the pilot.
+25. (D-05) Whether the wording of the sentence before the resources that the therapy service adds to a reply is right (11.10).
 
 | Approver (name) | Licence (type, number, jurisdiction) | Date | Lexicon version | Phrase-set version | Resource registry versions (en-US, fallback) | Scope approved |
 |---|---|---|---|---|---|---|

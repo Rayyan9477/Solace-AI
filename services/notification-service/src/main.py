@@ -232,8 +232,12 @@ SPEC = ServiceRuntimeSpec(
     event_plane="publish_consume",
     handles_phi=False,
     audited=True,
-    rate_limited=False,
+    rate_limited=True,
     edge=False,
+    # What the Caddyfile publishes (WS-13.F11). The limits are for strangers: no request there needs more than a few
+    # hundred bytes. The internal routes keep the default: a mail of another service can be long.
+    public_paths=("/api/v1/notifications/crisis-alerts",),
+    max_public_body_bytes=8_192,
 )
 
 # The readiness check that reports whether this service consumes the safety events at all. Whether that consumer

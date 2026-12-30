@@ -9,9 +9,14 @@ Standard-library LLM test double. Build context: `infrastructure/test/fake-llm`.
 
 - `POST /v1/chat/completions`: OpenAI `chat.completion` shape.
 - `POST /model/{model_id}/converse`: bedrock-runtime Converse shape (SigV4 headers are ignored and never recorded).
-- `POST /__control/scenario {mode, match?, content?}`: modes `ok`, `echo`, `error`, `timeout`, `crisis_intent`, `reply`.
+- `POST /__control/scenario {mode, match?, content?}`: modes `ok`, `echo`, `error`, `timeout`, `crisis_intent`, `reply`,
+  `cut` (half a reply, `max_tokens`), `filtered` (half a reply, `content_filtered`), `refused` (no text, `content_filtered`).
   `match` scopes a scenario to requests whose last user message contains it (case-insensitive).
 - `POST /__control/reset`, `GET /__control/requests`, `GET /health`.
+- A reply is never longer than the request allows: one word counts as one token, and what does not fit is cut (`max_tokens`).
+- Converse refuses what the present Anthropic models refuse, with a 400 `ValidationException`: `temperature`, `topP` and
+  `top_k`, an effort level that does not exist, and every field that is unknown.
+- `GET /__control/requests` also holds the `inferenceConfig` and `additionalModelRequestFields` of a Converse request.
 - `FAKE_LLM_TIMEOUT_SECONDS` (default 65) controls the `timeout` mode sleep.
 
 Dev-profile stacks reach the Converse route with `LLM_PROVIDER=bedrock` and `BEDROCK_ENDPOINT_URL=http://fake-llm:8080`.

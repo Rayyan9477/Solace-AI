@@ -130,6 +130,18 @@ groups:
           summary: "A crisis alert has had no clinician acknowledgement for 20 minutes"
           runbook_url: docs/runbooks/alerting.md#crisisalertsunacknowledged
 
+      # WS-14.F7. Only user-service exports it, every 30 s; NaN, which is no 0, says that it could not count.
+      - alert: NoPrimaryOnCall
+        expr: max(solace_on_call_primaries) == 0
+        for: 2m
+        keep_firing_for: 5m
+        labels:
+          severity: page
+          path: crisis
+        annotations:
+          summary: "No primary clinician is on call: the next crisis page goes to the care team, the backups or the fallback mailbox only"
+          runbook_url: docs/runbooks/alerting.md#noprimaryoncall
+
       - alert: CrisisEventPublishFailures
         expr: |
           sum by (service) (increase(solace_event_publish_failures_total[5m])) > 0
@@ -187,6 +199,10 @@ groups:
           label_replace(
             absent(solace_dlq_unresolved{group="outbox:safety-service"}),
             "metric", "solace_dlq_unresolved", "", "")
+          or
+          label_replace(
+            absent(solace_on_call_primaries{service="user-service"}),
+            "metric", "solace_on_call_primaries", "", "")
         for: 10m
         labels:
           severity: page
@@ -259,7 +275,8 @@ groups:
           summary: "{{ $labels.service }} was restarted within the last 15 minutes, or one of its background tasks is dead"
           runbook_url: docs/runbooks/alerting.md#containerunhealthy
 
-      # D-26: while Redis is away auth routes answer 503 and the other routes are not limited
+      # D-26: while Redis is away auth routes answer 503 and the other routes are not limited. The limiter of the WebSocket
+      # has a counter of its own for the same Redis, so it is in the same rule: one cause, one mail (WS-04.F6).
       - alert: RateLimitBackendErrors
         expr: |
           sum by (service) (increase(solace_rate_limit_backend_errors_total[5m])) > 0
@@ -268,6 +285,14 @@ groups:
             solace_rate_limit_backend_errors_total
             unless
             solace_rate_limit_backend_errors_total offset 5m
+          ) > 0
+          or
+          sum by (service) (increase(solace_ws_limiter_errors_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_ws_limiter_errors_total
+            unless
+            solace_ws_limiter_errors_total offset 5m
           ) > 0
         keep_firing_for: 1h
         labels:
@@ -284,6 +309,14 @@ groups:
             solace_rate_limit_backend_errors_total
             unless
             solace_rate_limit_backend_errors_total offset 5m
+          ) > 0
+          or
+          sum by (service) (increase(solace_ws_limiter_errors_total[5m])) > 0
+          or
+          sum by (service) (
+            solace_ws_limiter_errors_total
+            unless
+            solace_ws_limiter_errors_total offset 5m
           ) > 0
         labels:
           severity: page
@@ -325,6 +358,19 @@ groups:
           summary: "{{ $labels.service }} could not check whether a token is revoked in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
 
+      # WS-09.F7: the LLM is also the second crisis check, and a model that refuses every request leaves /ready green for
+      # the service as a whole. One lost answer is normal, so it takes 5 in half an hour. The reasons are failures only:
+      # an LLM that is switched off (disabled, not_configured, and unavailable in therapy) counts on every turn too.
+      - alert: LlmAnswersLost
+        expr: |
+          sum by (service) (increase(solace_llm_fallback_total{reason=~"timeout|provider_error|setting_refused|empty_response|empty|truncated|stopped|invalid_response|error"}[30m])) >= 5
+        keep_firing_for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} got no usable answer from the language model 5 times or more in 30 minutes"
+          runbook_url: docs/runbooks/alerting.md#llmanswerslost
+
       # R-12-11, D-29: a user whose locale has no clinician-verified resources reached the crisis path and was shown the
       # generic ones. Nobody waits for a clinician because of it, so it is a warning and not path "crisis".
       - alert: CrisisResourcesLocaleFallback
@@ -358,6 +404,17 @@ groups:
         annotations:
           summary: "{{ $labels.service }} showed the generic crisis resources to somebody in the last 5 minutes ({{ $labels.reason }})"
           runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
+
+      # WS-04.F6: a turn whose messages do not reach memory is answered all the same, so nothing else shows it. A turn writes
+      # two messages; more than 5 in 15 minutes is no passing fault.
+      - alert: MemoryWritesFailing
+        expr: sum by (service) (increase(solace_orchestrator_memory_write_failures_total[15m])) > 5
+        keep_firing_for: 1h
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} cannot write what people say to the memory service"
+          runbook_url: docs/runbooks/alerting.md#memorywritesfailing
 
       # D-06: an ELEVATED assessment pages nobody, so the summary is the only notice a clinician gets. The service
       # tries an owed one at least once an hour, which is within the hour of keep_firing_for and the 5 minutes before it.
@@ -528,6 +585,17 @@ groups:
         annotations:
           summary: "The audit chain is broken, or no check has confirmed it for 26 hours"
           runbook_url: docs/runbooks/alerting.md#auditchainverifyfailed
+
+      # WS-04.F6. The backup agent writes when the CA and the certificate of the server end, 0 for one that it cannot read.
+      # gen_certs gives both the same day. min(): one alert, whichever ends first. No agent: BackupStale fires.
+      - alert: PostgresCertificateExpires
+        expr: min(last_over_time(solace_certificate_expiry_timestamp_seconds[30m])) - time() < 30 * 86400
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "The Postgres certificate or its CA ends within 30 days: then no service reaches the database"
+          runbook_url: docs/runbooks/alerting.md#postgrescertificateexpires
 
       # Silent until the nightly job has written its file once. A file that was deleted, or that node-exporter cannot read
       # any more, grows old like one that stays: its last time counts for 14 days, read once an hour after the first 2 days.

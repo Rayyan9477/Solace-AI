@@ -34,6 +34,7 @@ from .errors import EventPlaneConfigError, EventPublishError
 from .metrics import EVENT_PAYLOAD_REDACTIONS, EVENT_PUBLISH_FAILURES
 from .payload_policy import redact_payload
 from .schemas import BaseEvent, get_topic_for_event
+from .topics import cancel_retention_retries
 
 if TYPE_CHECKING:
     import asyncpg
@@ -798,6 +799,8 @@ class EventPublisher:
         # Whether the last flush stopped on a failed send. ``flush_outbox`` returns normally
         # then, so this is how the poller sees a broker outage (MVP-268).
         self.last_flush_send_failed = False
+        # Whether it stopped at a first try of an event that can never be sent. The rows behind it can be fine.
+        self.last_flush_met_unsendable = False
         # MVP-136: the topics whose last send failed. Their rows are claimed apart, so they hold up
         # no other topic. Kept per process: after a restart each failing topic costs one failed
         # send to find again.
@@ -942,15 +945,22 @@ class EventPublisher:
                 return
 
     async def stop(self) -> None:
-        """Stop the publisher: end the connector and release the producer, connected or not."""
+        """Stop the publisher: end the connector and release the producer, connected or not.
+
+        It is the last part of an event plane to stop, so it also ends the task of ``ensure_topics`` that may still try
+        to shorten a retention (WS-06.F10).
+        """
         self._started = self._connected = False
         connector, self._connector = self._connector, None
+        retries = cancel_retention_retries()
         try:
             if connector is not None:
                 connector.cancel()
                 await asyncio.wait({connector})
         finally:
             await self._producer.stop()
+        if retries:  # last: a broker that does not answer holds up their end for a second or two
+            await asyncio.wait(retries)
         logger.info("Event publisher stopped")
 
     async def publish(
@@ -1080,7 +1090,7 @@ class EventPublisher:
             self._replace_dead_client()
         if not self._use_outbox or not self._connected:
             return 0
-        self.last_flush_send_failed = self.retries_paused = False
+        self.last_flush_send_failed = self.last_flush_met_unsendable = self.retries_paused = False
         if not self._overtaking and time.monotonic() - self._quiet_since > SEND_FAILURE_CURRENT_SECONDS:
             self._turns_owed = 0  # that outage is over; another replica may have delivered its events
         _, published_count = await self._flush_claim(
@@ -1210,6 +1220,7 @@ class EventPublisher:
                 error = await self._send(record, held_up)
                 if error is not None:
                     self.last_flush_send_failed = True
+                    self.last_flush_met_unsendable |= record.retry_count == 0 and _is_unsendable(error)
                     self._turns_taken[record.retry_count == 0].add(record.topic)
                     self._never_sent_lane_first = record.retry_count != 0
                     await self._record_send_failure(record, error, token)
@@ -1585,7 +1596,8 @@ class OutboxPoller:
     a flush that delivered anything, or found nothing to send, ends that (not one that left retries
     out, see ``EventPublisher.retries_paused``). While a send of the flush hangs, or its lanes are slow,
     never-sent events go past it (WS-06.F2). ``stop()`` lets the in-flight flush, and the sends that
-    went past it, finish for up to ``stop_timeout_seconds`` (MVP-136).
+    went past it, finish for up to ``stop_timeout_seconds`` (MVP-136). Within that time it sends what was
+    stored since: the shutdown closers write their last crisis events just before it (WS-06.F10).
     """
 
     def __init__(
@@ -1603,6 +1615,8 @@ class OutboxPoller:
         self._stop_timeout_seconds = stop_timeout_seconds
         self._running = False
         self._stopping = asyncio.Event()
+        self._last_flush_until = 0.0  # when stop() begins no further flush, on the monotonic clock
+        self._may_pass = True  # once stopping, events go past a hanging send one more time for each flush
         self._task: asyncio.Task[None] | None = None
         self.consecutive_failures = 0  # flushes that raised, since the last one that did not
 
@@ -1614,12 +1628,14 @@ class OutboxPoller:
         logger.info("Outbox poller started", interval_ms=self._poll_interval_ms)
 
     async def stop(self) -> None:
-        """Stop the poller once its in-flight flush, and the sends that went past it, are done.
+        """Stop the poller once the outbox is flushed a last time, and the sends that went past a hanging one are done.
 
         After ``stop_timeout_seconds``, or when this call is itself cancelled, they are
         cancelled instead; either way they have released their claims when this returns.
         """
         self._running = False
+        self._last_flush_until = time.monotonic() + self._stop_timeout_seconds / 2
+        self._may_pass = True
         self._stopping.set()
         if self._task:
             try:
@@ -1633,14 +1649,18 @@ class OutboxPoller:
         logger.info("Outbox poller stopped")
 
     async def _flush(self) -> int:
-        """One flush. While one of its sends hangs, or its lanes are slow, never-sent events are sent past it."""
+        """One flush. While one of its sends hangs, or its lanes are slow, never-sent events are sent past it.
+
+        After ``stop()`` once: those that were stored before it must go out, and it must not wait for ever new ones.
+        """
         # A publisher stand-in need not have more than ``flush_outbox``.
         publisher = self._publisher if isinstance(self._publisher, EventPublisher) else None
         pause = interval = self._poll_interval_ms / 1000
         flush = asyncio.ensure_future(self._publisher.flush_outbox(self._batch_size))
         try:
             while not (await asyncio.wait({flush}, timeout=pause))[0]:
-                if publisher is not None and (publisher.held_up or publisher.lanes_slow) and self._running:
+                if publisher is not None and (publisher.held_up or publisher.lanes_slow) and self._may_pass:
+                    self._may_pass = self._running
                     claimed = await publisher.overtake()
                     pause = interval if claimed else OVERTAKING_ERROR_PAUSE_SECONDS
         finally:
@@ -1652,15 +1672,35 @@ class OutboxPoller:
         return flush.result()
 
     async def _poll_loop(self) -> None:
-        """Poll until ``stop()``, then let the sends that went past a hanging one end."""
+        """Poll until ``stop()``, flush a last time, then let the sends that went past a hanging one end."""
         if not isinstance(self._publisher, EventPublisher):
             return await self._poll()
         try:
             await self._poll()
+            await self._last_flush(self._publisher)
             await self._publisher.finish_overtaking()
         finally:
             self._publisher.cancel_overtaking()
             await self._publisher.finish_overtaking()
+
+    async def _last_flush(self, publisher: EventPublisher) -> None:
+        """Send what was stored since the last poll, for as long as something goes out and there is time.
+
+        A flush ends at its first failed send. When that set another topic apart, or the event itself could not be sent,
+        the next flush gets to the events behind it, so a refused one holds up no page. What is left is sent after the next
+        start of the service. A broker that is not connected is not waited for.
+        """
+        try:
+            while publisher.is_connected:
+                self._may_pass, apart = True, publisher._topics_apart()
+                goes_on = bool(await self._flush() or publisher._topics_apart() - apart or publisher.last_flush_met_unsendable)
+                if not goes_on or time.monotonic() >= self._last_flush_until:
+                    return
+        except (Exception, asyncio.CancelledError) as e:
+            if isinstance(e, asyncio.CancelledError) and _cancel_requested():
+                raise  # stop(), and not a client that raised it by itself
+            # Type only: a driver message can quote an event payload (PHI).
+            logger.error("outbox_last_flush_failed", error_type=type(e).__name__)
 
     async def _poll(self) -> None:
         """Main polling loop."""

@@ -48,7 +48,7 @@ class FakeRedisClient:
     """Minimal in-memory stand-in for a redis.asyncio client.
 
     Implements only what ``delete_user_cache`` uses: ``scan`` (glob match, single
-    shot), ``get`` and ``delete``. ``fnmatchcase`` mirrors Redis ``*`` semantics
+    shot), ``get``, ``mget`` and ``delete``. ``fnmatchcase`` mirrors Redis ``*`` semantics
     (``*`` spans ``:`` just like Redis, and matching is case-sensitive).
     """
 
@@ -64,6 +64,9 @@ class FakeRedisClient:
 
     async def get(self, key):  # noqa: ANN001
         return self.store.get(key)
+
+    async def mget(self, keys):  # noqa: ANN001
+        return [self.store.get(key) for key in keys]
 
     async def delete(self, *keys):
         removed = 0

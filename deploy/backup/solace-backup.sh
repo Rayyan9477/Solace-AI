@@ -21,6 +21,8 @@
 # Metric:  /textfile/solace_backup.prom, solace_backup_last_success_timestamp_seconds. postgres_base: the end of the
 #          newest base backup. postgres_wal: at this moment Postgres answered, archived without an error, and nothing was
 #          waiting in the spool, so an idle database is fresh too. With S3 both count only after the upload.
+#          /textfile/solace_certificates.prom, solace_certificate_expiry_timestamp_seconds: when the certificate that
+#          Postgres uses and the CA that every client trusts end; 0 when that cannot be read. Written every hour.
 #
 # Exit codes: 0 done; 1 refused or failed; 64 bad command. No key, password or row is ever printed.
 set -u
@@ -43,6 +45,8 @@ KEY_IDS=/run/solace/key-ids.json
 LOCK=$TARGET/.base.lock
 LOCK_MAX_AGE=21600
 METRIC=solace_backup_last_success_timestamp_seconds
+CERT_METRIC=solace_certificate_expiry_timestamp_seconds
+CERT_SECONDS=3600
 S3=${BACKUP_S3_URI:-}
 S3=${S3%/}
 
@@ -245,6 +249,39 @@ publish_base() { # upload what the target holds, then count its newest base back
     newest=$(newest_base)
     [ -n "$newest" ] && upload base && stamp postgres_base "$(manifest "$newest" completed_epoch)"
 }
+
+# When the first certificate of a PEM text ends, in seconds since 1970. The image has no openssl, so this reads the two times
+# of the validity: 17 0d is a time with two digits for the year, 18 0f one with four (from 2050 on). Exit 1: no such text.
+certificate_end() {
+    local utc=170d'(..){13}' long=180f'(..){15}' end
+    end=$(sed -n '/^-----BEGIN CERTIFICATE-----/,/^-----END CERTIFICATE-----/{/^-----END/q;/^-----/!p;}' | base64 -d 2>/dev/null |
+        od -A n -v -t x1 | tr -d ' \n' | sed -nE "s/^.*30(1e$utc|20$utc|22$long)(17|18)0[df]((3[0-9])+)5a.*\$/\6/p" | sed 's/3\(.\)/\1/g')
+    case ${#end} in
+        12) case $end in [5-9]*) end=19$end ;; *) end=20$end ;; esac ;;
+        14) ;;
+        *) return 1 ;;
+    esac
+    date -u -d "$(echo "$end" | sed -E 's/^(....)(..)(..)(..)(..)(..)$/\1-\2-\3 \4:\5:\6/')" +%s
+}
+
+certificate_line() { # <name>; stdin: the certificate
+    local end
+    end=$(certificate_end) || { log "error: a certificate cannot be read: $1"; end=0; }
+    printf '%s{file="%s"} %s\n' "$CERT_METRIC" "$1" "$end"
+}
+
+# Nothing works without them (D-15): PostgresCertificateExpires fires 30 days before. The server is asked for its own: a file
+# that was renewed reaches it only with its next start. Without TLS (dev) it has none.
+stamp_certificates() (
+    umask 022
+    file=$TEXTFILE/solace_certificates.prom
+    answered=0
+    used=$(query "SELECT pg_read_file(current_setting('ssl_cert_file'), true)" 2>/dev/null) || answered=1 used=unknown
+    {
+        certificate_line postgres-ca.crt <"$RUN_DIR/ca.crt"
+        [ -z "$used" ] || printf '%s\n' "$used" | certificate_line server.crt
+    } >"$file.tmp" && chmod 0644 "$file.tmp" && mv "$file.tmp" "$file" && exit $answered # 1: asked again at the next look
+)
 
 # --- base backups -----------------------------------------------------------------------------------------------
 
@@ -455,6 +492,7 @@ BROKEN=      # why the newest base backup cannot take the WAL of now: nothing bu
 UNPUBLISHED= # the base backup that repaired it is not on S3 yet, so the bucket still has the gap
 HISTORY_DONE=
 WAL_TO_UPLOAD=1
+CERTS_AT=0   # when the ends of the certificates were written last
 SAID=
 
 # What is left of a gap in the WAL: `base`, it needs a new base backup; `upload`, that one is not on S3 yet.
@@ -531,6 +569,9 @@ cycle() {
                 rm -f "${GAP:?}" && UNPUBLISHED=
             fi
         fi
+    fi
+    if [ -n "$answers" ] && [ $((began - CERTS_AT)) -ge "$CERT_SECONDS" ]; then
+        stamp_certificates && CERTS_AT=$began
     fi
     push_wal && shipped=1
     if [ -n "$S3" ] && [ -n "$WAL_TO_UPLOAD" ]; then

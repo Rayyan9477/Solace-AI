@@ -220,7 +220,7 @@ def register_analytics_ingestion(plane: ServiceEventPlane, consumer: AnalyticsCo
 
 
 def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsumer) -> None:
-    """Register ingestion on the runtime's event plane.
+    """Register ingestion on the runtime's event plane, and let ``/live`` say when it has ended.
 
     Strict environments refuse to start without a plane. Elsewhere the service starts without
     ingestion, and the runtime's critical ``event_plane`` readiness check is already failing.
@@ -236,6 +236,9 @@ def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsume
         logger.warning("analytics_ingestion_unavailable", hint="no event plane: no event is counted")
         return
     register_analytics_ingestion(runtime.event_plane, consumer)
+    # The runtime registers the plane's tasks before a service subscribes: without this ``/live`` stays green when this
+    # consumer has ended, and the container is not restarted.
+    watch_late_consumer(runtime, ANALYTICS_CONSUMER_GROUP)
 
 
 def wire_analytics_erasure(runtime: ServiceRuntime) -> None:

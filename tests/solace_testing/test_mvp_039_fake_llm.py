@@ -96,3 +96,87 @@ def test_mvp_039_the_system_texts_of_a_request_are_recorded_on_both_routes(fake)
     recorded = httpx.get(f"{base}/__control/requests").json()
     assert [r["system"] for r in recorded] == [["prompt", "context"], [], ["prompt"]]
     assert recorded[0]["messages"] == [turn]
+
+
+# --- WS-09.F7: the ways in which the real one says no ----------------------------------------------------------------
+
+def _converse(base, text="hello", **request):
+    return httpx.post(f"{base}/model/m/converse", timeout=5,
+                      json={"messages": [{"role": "user", "content": [{"text": text}]}], **request})
+
+
+@pytest.mark.parametrize(("mode", "stop", "finish"), [
+    ("cut", "max_tokens", "length"), ("filtered", "content_filtered", "content_filter"),
+    ("refused", "content_filtered", "content_filter")])
+def test_ws09_f7_it_can_cut_filter_and_refuse_on_both_routes(fake, mode, stop, finish):
+    mod, base = fake
+    httpx.post(f"{base}/__control/scenario", json={"mode": mode})
+    said = "" if mode == "refused" else mod.FRAGMENT
+    assert mod.FAKE_REPLY.startswith(mod.FRAGMENT) and mod.FAKE_REPLY != mod.FRAGMENT
+    body = _converse(base).json()
+    assert body["stopReason"] == stop
+    assert "".join(block["text"] for block in body["output"]["message"]["content"]) == said
+    choice = _chat(base, "hello").json()["choices"][0]
+    assert (choice["finish_reason"], choice["message"]["content"]) == (finish, said)
+
+
+def test_ws09_f7_a_reply_never_gets_longer_than_the_request_allows(fake):
+    _, base = fake
+    words = " ".join(f"w{n}" for n in range(30))
+    httpx.post(f"{base}/__control/scenario", json={"mode": "reply", "content": words})
+    cut = _converse(base, inferenceConfig={"maxTokens": 10}).json()
+    assert cut["stopReason"] == "max_tokens" and cut["output"]["message"]["content"][0]["text"].split() == words.split()[:10]
+    whole = _converse(base, inferenceConfig={"maxTokens": 30}).json()
+    assert whole["stopReason"] == "end_turn" and whole["output"]["message"]["content"][0]["text"] == words
+    assert whole["usage"]["outputTokens"] == 30
+
+
+@pytest.mark.parametrize(("request_", "named"), [
+    ({"inferenceConfig": {"maxTokens": 9, "temperature": 0.7}}, "temperature"),
+    ({"inferenceConfig": {"maxTokens": 9, "topP": 0.9}}, "top_p"),
+    ({"inferenceConfig": {"maxTokens": 9, "topK": 5}}, "topK"),
+    ({"additionalModelRequestFields": {"top_k": 5}}, "top_k"),
+    ({"additionalModelRequestFields": {"output_config": {"effort": "lots"}}}, "effort"),
+    ({"somethingNew": 1}, "somethingNew"),
+])
+def test_ws09_f7_it_refuses_the_settings_that_present_models_refuse(fake, request_, named):
+    _, base = fake
+    refused = _converse(base, **request_)
+    assert refused.status_code == 400 and refused.headers["x-amzn-ErrorType"] == "ValidationException"
+    assert named in refused.json()["message"]
+
+
+def test_ws09_f7_the_settings_of_a_request_are_recorded(fake):
+    _, base = fake
+    settings = {"inferenceConfig": {"maxTokens": 9}, "additionalModelRequestFields": {"output_config": {"effort": "low"}}}
+    assert _converse(base, **settings).status_code == 200
+    [recorded] = httpx.get(f"{base}/__control/requests").json()
+    assert {name: recorded[name] for name in settings} == settings
+
+
+async def test_ws09_f7_our_client_works_with_it_as_it_is_configured_by_default(fake):
+    from services.shared.infrastructure.llm_client import (
+        BedrockSettings,
+        LLMClientSettings,
+        LLMUnavailableError,
+        UnifiedLLMClient,
+    )
+    mod, base = fake
+
+    async def ask(**settings):
+        async with UnifiedLLMClient(
+            LLMClientSettings(_env_file=None, provider="bedrock"),
+            bedrock_settings=BedrockSettings(model_id="fake-llm-model", endpoint_url=base, **settings),
+        ) as client:
+            try:
+                return await client.generate("rules", "hello", task_type="therapy", max_tokens=100, repeat_if_cut=True)
+            except LLMUnavailableError as e:
+                return e.reason
+    assert await ask() == await ask(effort="low") == mod.FAKE_REPLY
+    assert await ask(send_temperature=True) == "setting_refused"
+    for mode, reason in (("cut", "truncated"), ("filtered", "stopped"), ("refused", "stopped"), ("error", "provider_error")):
+        httpx.post(f"{base}/__control/scenario", json={"mode": mode})
+        assert await ask() == reason
+    # A long answer that is cut once is whole when it gets twice the room.
+    httpx.post(f"{base}/__control/scenario", json={"mode": "reply", "content": " ".join(["word"] * 150)})
+    assert (await ask(reasoning_tokens=0)).split() == ["word"] * 150

@@ -25,7 +25,7 @@
             "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
             "path": {"type": "string", "pattern": "^/[^?#]*$", "description": "{name} placeholders match one path segment; every placeholder needs a value in path_example or body_example; no query string (use query_example)"},
             "headers_required": {"type": "array", "items": {"$ref": "#/$defs/name"}},
-            "body_example": {"type": ["object", "null"], "description": "every key must be sent with the same JSON type; a null value accepts any type; null for a body-less GET or DELETE"},
+            "body_example": {"type": ["object", "array", "null"], "minItems": 1, "items": {"type": "object"}, "description": "every key must be sent with the same JSON type; a null value accepts any type; a list of objects for a route whose body is an array (every item sends the keys that all example items have); null for a body-less GET or DELETE"},
             "path_example": {
               "type": ["object", "null"],
               "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},

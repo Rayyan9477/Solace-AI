@@ -3,6 +3,9 @@
 #
 #   sh deploy/sops/install_tools.sh [TOOLS_JSON [TARGET_DIR]]     # defaults: the tools.json next to this file, /usr/local/bin
 #
+# The solace/sops-tools image does not use it any more: it builds the same versions from source (WS-01.F6). This installs
+# the programs of the upstream releases, for a machine without that image.
+#
 # tools.json holds the version, the download address and the SHA-256 of each release asset. Both assets are downloaded
 # and checked with `sha256sum -c` before anything is unpacked or installed; on any mismatch or failed download nothing
 # is installed and the exit code is 1. python3 does the download, because the slim Python image has no curl.

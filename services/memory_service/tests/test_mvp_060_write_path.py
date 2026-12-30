@@ -561,7 +561,7 @@ async def test_mvp_060_summary_is_an_encrypted_upsert_on_the_session(recording_c
     assert values["retention_strength"] == 1.0
     assert None not in (values["created_at"], values["updated_at"])
     assert sql.startswith("INSERT INTO session_summaries")
-    updated = sql.split("ON CONFLICT (session_id) DO UPDATE SET ", 1)[1]
+    updated = sql.split("ON CONFLICT (user_id, session_id) DO UPDATE SET ", 1)[1]
     # Every column of the new summary replaces the old one; the row keeps its identity.
     replaced = set(values) - {"id", "user_id", "session_id", "created_at"}
     assert {part.strip() for part in updated.split(",")} == {f"{name} = excluded.{name}" for name in replaced}

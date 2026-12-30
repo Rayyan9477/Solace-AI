@@ -14,6 +14,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import UUID
 
@@ -67,6 +68,47 @@ _SET_PROVIDER_SESSION = {
                  "diagnosis_turns = COALESCE($4, diagnosis_turns) WHERE thread_id = $1 AND user_id = $2",
 }
 
+# WS-11.F7. Which session ends when another one begins needs no column of its own: each first turn ends exactly the
+# session that was begun last. So ``created_at`` of a used thread is when its first turn came in, in the order in which
+# the sessions were begun, also when two begin at once.
+_NOTE_LATER_TURN = """
+    UPDATE orchestrator_threads SET last_turn_id = $3, last_turn_at = now()
+    WHERE thread_id = $1 AND user_id = $2 AND last_turn_id IS NOT NULL
+    RETURNING session_id, channel
+"""
+_LOCK_SESSIONS_OF_USER = "SELECT pg_advisory_xact_lock(hashtextextended('orchestrator_threads:' || $1::text, 0))"
+_LAST_BEGUN = """
+    WITH begun AS (
+        SELECT session_id, min(created_at) AS began_at, max(last_turn_at) AS last_turn_at
+        FROM orchestrator_threads WHERE user_id = $1 AND last_turn_id IS NOT NULL GROUP BY session_id
+    )
+    SELECT session_id, began_at, extract(epoch FROM last_turn_at - began_at)::float8 AS seconds,
+           count(*) OVER () AS sessions, bool_or(session_id = $2) OVER () AS is_begun
+    FROM begun ORDER BY began_at DESC, session_id LIMIT 1
+"""
+_NOTE_FIRST_TURN = """
+    UPDATE orchestrator_threads SET last_turn_id = $3, last_turn_at = clock_timestamp(),
+        created_at = greatest(clock_timestamp() - make_interval(secs => $4), $5::timestamptz + interval '1 microsecond')
+    WHERE thread_id = $1 AND user_id = $2
+    RETURNING session_id, channel
+"""
+
+
+@dataclass(frozen=True)
+class EndedSession:
+    """A session that ended because the user began another one, and its length from its first turn to its last."""
+    session_id: str
+    seconds: int
+
+
+@dataclass(frozen=True)
+class TurnNote:
+    """What a turn was for its session. ``session_number`` is set when it was the first one."""
+    session_id: str
+    channel: str
+    session_number: int | None = None
+    ended: EndedSession | None = None
+
 
 @dataclass(frozen=True)
 class ThreadBinding:
@@ -111,8 +153,16 @@ class ThreadRegistry(Protocol):
         """Store or clear a provider session. ``diagnosis_turns`` stays as it is when omitted. No-op when not bound."""
         ...
 
-    async def record_turn(self, thread_id: str, user_id: str, turn_id: UUID) -> None:
-        """Note the last answered turn. No-op when the thread is not bound to the user. Never raises."""
+    async def record_turn(
+        self, thread_id: str, user_id: str, turn_id: UUID, *, took_seconds: float = 0.0
+    ) -> TurnNote | None:
+        """
+        Note the last answered turn, which took ``took_seconds``. None, and nothing is noted, when the thread is not bound
+        to the user, or on a failure. Never raises.
+
+        A session begins with its first turn. That turn ends the session that the user had begun before, as in the memory
+        service, where nothing else ends one: once, also when the user goes on with it later.
+        """
         ...
 
     async def list_threads(self, user_id: str) -> list[str]:
@@ -205,16 +255,41 @@ class PostgresThreadRegistry:
         async with self._acting(user_id) as (conn, owner):
             await conn.execute(_SET_PROVIDER_SESSION[provider], thread_id, owner, *values)
 
-    async def record_turn(self, thread_id: str, user_id: str, turn_id: UUID) -> None:
+    async def record_turn(
+        self, thread_id: str, user_id: str, turn_id: UUID, *, took_seconds: float = 0.0
+    ) -> TurnNote | None:
         try:
             async with self._acting(user_id) as (conn, owner):
-                await conn.execute(
-                    "UPDATE orchestrator_threads SET last_turn_id = $3, last_turn_at = now() "
-                    "WHERE thread_id = $1 AND user_id = $2",
-                    thread_id, owner, turn_id,
-                )
+                row = await conn.fetchrow(_NOTE_LATER_TURN, thread_id, owner, turn_id)
+                if row is not None:
+                    return TurnNote(row["session_id"], row["channel"])
+                async with conn.transaction():
+                    return await self._first_turn(conn, thread_id, owner, turn_id, took_seconds)
         except Exception as e:
             logger.warning("thread_turn_not_recorded", error_type=type(e).__name__, turn_id=str(turn_id))
+            return None
+
+    @staticmethod
+    async def _first_turn(
+        conn: Any, thread_id: str, owner: UUID, turn_id: UUID, took_seconds: float
+    ) -> TurnNote | None:
+        """Note the first turn of a thread, which may begin a session. One at a time for a user."""
+        await conn.execute(_LOCK_SESSIONS_OF_USER, str(owner))
+        thread = await conn.fetchrow(_FIND, thread_id, owner)
+        if thread is None:
+            return None
+        session_id, channel = thread["session_id"], thread["channel"]
+        last = await conn.fetchrow(_LAST_BEGUN, owner, session_id)
+        noted = await conn.fetchrow(_NOTE_FIRST_TURN, thread_id, owner, turn_id, max(0.0, took_seconds),
+                                    last["began_at"] if last else None)
+        if noted is None:  # erased meanwhile
+            return None
+        if last is None:
+            return TurnNote(session_id, channel, 1)
+        if last["is_begun"]:
+            return TurnNote(session_id, channel)
+        ended = EndedSession(last["session_id"], max(0, round(last["seconds"])))
+        return TurnNote(session_id, channel, last["sessions"] + 1, ended)
 
     async def list_threads(self, user_id: str) -> list[str]:
         async with self._acting(user_id) as (conn, owner):
@@ -244,6 +319,9 @@ class InMemoryThreadRegistry:
         if is_strict_environment():
             raise StartupDependencyError(COMPONENT, "the in-memory thread registry is not allowed in this environment")
         self._bindings: dict[str, ThreadBinding] = {}
+        # Of each user the sessions that have a turn, in the order in which they were begun: when the first one came in, and
+        # when the last one was answered.
+        self._sessions: dict[str, dict[str, tuple[float, float]]] = {}
 
     async def bind_or_verify(self, *, thread_id: str, user_id: str, session_id: str, channel: Channel) -> ThreadBinding:
         owner = _canonical(user_id)
@@ -272,10 +350,24 @@ class InMemoryThreadRegistry:
             bound = replace(bound, diagnosis_session_id=session_id, diagnosis_turns=turns)
         self._bindings[thread_id] = bound
 
-    async def record_turn(self, thread_id: str, user_id: str, turn_id: UUID) -> None:
+    async def record_turn(
+        self, thread_id: str, user_id: str, turn_id: UUID, *, took_seconds: float = 0.0
+    ) -> TurnNote | None:
         bound = self._bindings.get(thread_id)
-        if bound is not None and bound.user_id == str(user_id).lower():
-            self._bindings[thread_id] = replace(bound, last_turn_id=turn_id)
+        if bound is None or bound.user_id != str(user_id).lower():
+            return None
+        self._bindings[thread_id] = replace(bound, last_turn_id=turn_id)
+        sessions, now = self._sessions.setdefault(bound.user_id, {}), monotonic()
+        if bound.session_id in sessions:
+            sessions[bound.session_id] = (sessions[bound.session_id][0], now)
+            return TurnNote(bound.session_id, bound.channel)
+        ended = None
+        if sessions:
+            before = next(reversed(sessions))
+            began_at, last_turn_at = sessions[before]
+            ended = EndedSession(before, max(0, round(last_turn_at - began_at)))
+        sessions[bound.session_id] = (now - took_seconds, now)
+        return TurnNote(bound.session_id, bound.channel, len(sessions), ended)
 
     async def list_threads(self, user_id: str) -> list[str]:
         owner = _canonical(user_id)
@@ -285,6 +377,7 @@ class InMemoryThreadRegistry:
         threads = await self.list_threads(user_id)
         for thread_id in threads:
             del self._bindings[thread_id]
+        self._sessions.pop(_canonical(user_id), None)
         return len(threads)
 
 
@@ -323,6 +416,7 @@ def build_orchestrator_erasure(
     registry: ThreadRegistry,
     graph_builder: OrchestratorGraphBuilder | asyncio.Future[OrchestratorGraphBuilder],
     close_sockets: CloseSockets | None = None,
+    forget_usage: Callable[[UUID], object] | None = None,
 ) -> UserDataErasure:
     """
     What the orchestrator erases of a deleted user (D-24): every checkpoint, then the threads.
@@ -336,11 +430,15 @@ def build_orchestrator_erasure(
         graph_builder: The checkpoints, or a future of it for a consumer that starts before the graph
         close_sockets: How to close the user's sockets. A failure stops nothing here: whoever purges the caches after
             the stores closes the sockets again, and reports it (``close_user_sockets``).
+        forget_usage: How to drop what analytics is still to count of the user. It comes before everything else: an
+            event that is stored after the rows of the user were deleted would stay.
     """
     not_erased: set[str] = set()  # the users whose last deletion of checkpoints has failed, or still runs
 
     async def checkpoints(user_id: str) -> int:
         not_erased.add(user_id)
+        if forget_usage is not None:
+            forget_usage(UUID(user_id))
         try:
             await close_user_sockets(close_sockets, user_id)
         except Exception as e:

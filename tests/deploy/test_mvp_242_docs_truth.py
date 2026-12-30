@@ -185,6 +185,21 @@ def test_limitations_name_every_user_table_without_row_rules():
         assert f"`{table}`" in text, table
 
 
+def test_limitations_say_what_has_to_be_done_before_the_service_grows():
+    """WS-04.F6: nothing warns before Redis is full, and what it holds is sessions, the risk of a person and revoked tokens."""
+    prod = _read("docker-compose.prod.yml").split("\n  redis:\n", 1)[1].split("\n\n", 1)[0]
+    assert "memory: 512M" in prod and "maxmemory" not in "".join(p.read_text(encoding="utf-8") for p in REPO.glob("docker-compose*.yml"))
+    text = _flat(_section(_read("docs/KNOWN-LIMITATIONS.md"), "### 4.5"))
+    for needle in ("Redis", "512 MB", "no alert", "no limit", "therapy sessions", "revoked", "before the service grows beyond the pilot"):
+        assert needle in text, needle
+
+
+def test_limitations_say_that_no_dashboard_is_provisioned():
+    assert sorted(p.name for p in (REPO / "infrastructure/grafana/provisioning").iterdir()) == ["datasources"]
+    text = _flat(_section(_read("docs/KNOWN-LIMITATIONS.md"), "### 4.4"))
+    assert "Dashboards are not provisioned" in text and "dashboards" in text and "error line" in text
+
+
 def test_limitations_drop_the_claims_that_no_longer_hold():
     text = _read("docs/KNOWN-LIMITATIONS.md")
     assert "Loki integration planned" not in text and "Hetzner" not in text
@@ -424,9 +439,9 @@ def test_every_compose_block_goes_to_the_directory_of_the_release_that_runs():
 
 
 def test_the_upgrade_notes_the_time_that_a_restore_needs():
-    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose up -d --force-recreate" in b)
+    upgrade, = (b for b in _blocks(_part("Upgrade")) if "docker compose up -d --force-recreate --no-build" in b)
     time, = (i for i, line in enumerate(upgrade) if line.startswith("date -u +%Y-%m-%dT%H:%M:%SZ"))
-    assert time < upgrade.index("docker compose up -d --force-recreate")
+    assert time < upgrade.index("docker compose up -d --force-recreate --no-build")
     text = _part("Upgrade")
     # the services write their last lines while they stop (WS-13.F9): the time comes after that too
     assert text.index("docker compose build") < text.index("(#stop-the-services-in-order)") < text.index("date -u +")
@@ -474,7 +489,7 @@ def test_the_rollback_asks_the_database_which_schema_it_has():
 def test_the_rollback_restores_to_the_time_before_the_migration():
     text = _part("Rollback")
     restore, = (b for b in _blocks(text) if any("pg-restore" in line for line in b))
-    run, = (i for i, line in enumerate(restore) if line.startswith("docker compose run --rm pg-restore --wipe --target-time "))
+    run, = (i for i, line in enumerate(restore) if line.startswith("docker compose run --rm --quiet-build pg-restore --wipe --target-time "))
     assert restore.index("docker compose stop") < run
     flat = _flat(text)
     assert re.search(r"[Ww]ithout `--target-time`[^.]*`--backup-id`[^.]*migration again", flat)
@@ -571,7 +586,7 @@ def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting(
     block = [line for lines in _blocks(way) for line in lines]
     order = ["cd /opt/solace", "export SOLACE_IMAGE_TAG=<PREVIOUS_TAG>", "docker compose up -d --wait postgres",
              "SELECT version_num FROM alembic_version", 'grep "^SCHEMA_HEAD" /opt/solace/src/',
-             "docker compose run --rm backup backup-now", "FROM erasure_requests"]
+             "docker compose run --rm --quiet-build backup backup-now", "FROM erasure_requests"]
     at = [next(i for i, line in enumerate(block) if needle in line) for needle in order]
     assert at == sorted(at), block
     # the release before is in /opt/solace by now, and /opt/solace.old is gone
@@ -609,3 +624,413 @@ def test_limitations_say_that_no_memory_decay_runs(registry):
     note = next(e for e in yaml.safe_load(_read("deploy/env/env-contract.yaml"))["variables"]
                 if e["name"] == "MEMORY_SERVICE_ENABLE_DECAY_ARCHIVAL")["notes"]
     assert "has no effect" in note
+
+
+# --- What the final round found (WS-12.F7) ---------------------------------------------------------------------------
+
+USER_README = "services/user-service/README.md"
+SAFETY_README = "services/safety_service/README.md"
+
+
+def _contract(service):
+    """The settings that the env contract gives ``service``, without those that it calls unused."""
+    rows = yaml.safe_load(_read("deploy/env/env-contract.yaml"))["variables"]
+    return {row["name"] for row in rows if service in row["services"] and not str(row.get("notes")).startswith(UNUSED)}
+
+
+def _sources(service):
+    return {p.relative_to(REPO / service).as_posix(): p.read_text(encoding="utf-8")
+            for p in (REPO / service / "src").rglob("*.py")}
+
+
+def _listed_settings(text, title):
+    """The names that open the items of the section about the settings."""
+    names = [name for item in re.findall(r"^- ((?:`[A-Z][A-Z0-9_]+`(?:, | and )?)+)", text.split(title, 1)[1].split("\n## ", 1)[0], re.M)
+             for name in re.findall(r"`([^`]+)`", item)]
+    assert len(names) >= 8
+    return names
+
+
+def test_limitations_say_what_the_clear_times_of_a_chat_give_away():
+    """WS-10.F1: the text of a checkpoint is encrypted; the times are not, and rows of two tables can be put together by them."""
+    table = _read("migrations/versions/016_orchestrator_threads.py")
+    assert all(re.search(rf"^\s+{column} +\S", table, re.M) for column in ("user_id", "created_at", "last_turn_at"))
+    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 3.5")
+    for needle in ("`orchestrator_threads`", "`created_at` and `last_turn_at`", "`ts`", "crisis handler ran", "`crisis_alerts`",
+                   "accepted for the pilot"):
+        assert needle in text, needle
+
+
+# What the log filter leaves readable, each form with a synthetic value. One that gets masked leaves this list and 4.6.
+_READABLE = {
+    "a date as MM-DD-YYYY with hyphens": "04-17-1990", "`MRN=`": "MRN=12345678", "`?mrn=`": "?mrn=12345678",
+    "`555 - 867 - 5309`": "555 - 867 - 5309", "`tel0044...`": "tel00442079460123",
+    "an address whose domain has letters outside ASCII": "jane@b\u00fccher.example",
+    "a card number joined by plus signs": "card=4111+1111+1111+1111",
+    "a plus sign, a space and eight digits": "+ 29012345", "a plus sign, a country code, a full stop": "+ 45.12345678",
+}
+_MASKED = ("04/17/1990", "1990-04-17", "MRN: 12345678", "555-867-5309")
+
+
+def test_limitations_name_what_the_log_filter_leaves_readable():
+    from solace_security.phi_protection import LogEventSanitizer, PHISanitizer
+
+    def shown(text):
+        return LogEventSanitizer(PHISanitizer()).sanitize_event({"path": text})["path"] == text
+
+    assert not [text for text in _MASKED if shown(text)]
+    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 4.6")
+    wrong = [name for name, value in _READABLE.items() if (name in text) != shown(value)]
+    assert wrong == [] and "31 days" in text
+
+
+def test_limitations_say_that_one_orchestrator_runs():
+    """tests/test_mvp_170 of the orchestrator holds the Dockerfile and the compose files to one process."""
+    text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 3.9")
+    for needle in ("exactly one orchestrator process", "--scale orchestrator-service=2`", "at the same time", "watch",
+                   "POST-MVP-BACKLOG.md"):
+        assert needle in text, needle
+    row, = (line for line in _read("docs/POST-MVP-BACKLOG.md").splitlines() if line.startswith("| More than one orchestrator |"))
+    for needle in ("advisory lock", "sticky", "test_mvp_170_one_orchestrator_process_is_deployed"):
+        assert needle in row, needle
+
+
+def test_the_open_items_name_the_day_on_which_each_accepted_advisory_ends():
+    """The gate turns red on that day with no change of the code (scripts/ci/supply_chain.py)."""
+    entries = yaml.safe_load(_read("scripts/ci/accepted_vulns.yaml"))["accepted"]
+    row, = (line for line in _read("docs/mvp/OPEN-ITEMS.md").splitlines() if "accepted_vulns.yaml" in line)
+    days = {str(entry["expires"]) for entry in entries}
+    assert days and not [day for day in days if day not in row] and "| `open` |" in row
+
+
+def test_the_open_item_about_unscreened_messages_names_what_is_left():
+    from services.orchestrator_service.src.websocket import MAX_MESSAGE_LENGTH
+    from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
+    from solace_security.rate_limit import _REFUSED_BODY_SECONDS
+
+    row, = (line for line in _read("docs/mvp/OPEN-ITEMS.md").splitlines() if line.startswith("| R-16 |"))
+    frame = re.search(r'"--ws-max-size", "(\d+)"', _read("services/orchestrator_service/Dockerfile")).group(1)
+    body = ServiceRuntimeSpec.__dataclass_fields__["max_request_body_bytes"].default // 1024**2
+    assert "over 8 KB" not in row and "gets no resources and no page" not in row and MAX_MESSAGE_LENGTH == 4000
+    for needle in (f"over {frame} bytes", f"over {body} MiB", "no JSON", "11.10", f"takes over {_REFUSED_BODY_SECONDS:g} s to arrive",
+                   "a long message or a batch while another one of the same user is still being screened, or while all places"):
+        assert needle in row, needle
+
+
+def test_the_list_for_the_owner_names_what_nothing_uses():
+    """AUD-WS-10-6 and AUD-WS-01-2. Nothing is deleted before the owner's word; what is gone leaves the list."""
+    task = _read("docs/superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md").split(
+        "### Task WS-12.13:", 1)[1].split("\n### Task ", 1)[0]
+    listed = task.split("**Also for the owner's word", 1)[1].split("\n\n- [ ] **Step 1", 1)[0]
+    unused = {
+        "services/orchestrator_service/src/agents/safety_agent.py": (
+            "SafetyServiceClient", "trigger_escalation", "enable_escalation", "escalation_threshold",
+            "include_resources_threshold", "fallback_on_service_error"),
+        "services/orchestrator_service/src/langgraph/graph_builder.py": (
+            "enable_safety_precheck", "enable_safety_postcheck", "enable_parallel_processing", "max_iterations",
+            "safety_timeout_ms", "agent_timeout_ms"),
+        "requirements.in": ("langchain-anthropic", "flashtext"),
+        "services/user-service/src/auth.py": ("AuthenticationService",),
+        "services/user-service/src/infrastructure/token_service.py": ("generate_password_reset_token",),
+        "services/user-service/src/infrastructure/encryption_service.py": ("EncryptionService",),
+        "services/user-service/src/domain/service.py": ("get_on_call_clinicians",),
+    }
+    for path, names in unused.items():
+        assert path in listed, path
+        source = _read(path)
+        for name in names:
+            assert f"`{name}`" in listed and name in source, (path, name)
+    assert "WS-12.13" in next(line for line in _read("docs/mvp/OPEN-ITEMS.md").splitlines() if "Say whether" in line)
+
+
+def test_the_user_service_readme_lists_only_settings_that_it_reads():
+    text, sources = _read(USER_README), _sources("services/user-service")
+    read = _contract("user-service") | set(collect_env_readers([REPO / "services/user-service/src"]))
+    names = _listed_settings(text, "\n## Environment Variables")
+    code = "".join(source for name, source in sources.items() if name != "src/config.py")
+    unknown = [name for name in names if name not in read]
+    no_effect = [name for name in names if name.startswith("SECURITY_") and name != "SECURITY_JWT_SECRET"
+                 and f".security.{name.removeprefix('SECURITY_').lower()}" not in code]
+    assert (unknown, no_effect) == ([], [])
+    assert {"POSTGRES_HOST", "REDIS_URL", "KAFKA_BOOTSTRAP_SERVERS", "USER_SERVICE_FRONTEND_URL",
+            "SERVICE_NOTIFICATION_SERVICE_URL"} <= set(names)
+    assert not re.search(r"\bDB_HOST|\bREDIS_HOST|KAFKA_TOPIC_USERS|SECURITY_PASSWORD_MIN_LENGTH", text)
+
+
+def test_the_user_service_readme_lists_the_events_that_it_publishes():
+    from solace_events import schemas
+
+    made = {name for path in ("service.py", "erasure.py")
+            for name in re.findall(r"\b(\w+KafkaEvent)\(", _read(f"services/user-service/src/domain/{path}"))}
+    published = {getattr(schemas, name).model_fields["event_type"].default for name in made}
+    text = _read(USER_README).split("\n## Domain Events", 1)[1].split("\n## ", 1)[0]
+    assert published == {"user.deleted", "user.consent_changed"}
+    assert set(re.findall(r"^- `(user\.[a-z_.]+)`", text, re.M)) == published
+
+
+def test_the_user_service_readme_describes_the_sign_in_of_today():
+    minutes = re.search(r"^PASSWORD_RESET_TTL_MINUTES = (\d+)", _read("services/user-service/src/password_reset.py"), re.M).group(1)
+    raw = _read(USER_README)
+    text = _flat(raw)
+    for needle in (f"{minutes} minutes", "`password_reset.py`", "`mfa.py`", "(../../docs/api/auth.md)", "sha256", "second factor",
+                   "no route uses its tokens", "erasure"):
+        assert needle in text, needle
+    for gone in ("1-hour", "generate_password_reset_token", "refresh_access_token", "soft delete", "Soft delete",
+                 "comprehensive tests", "94.30%"):
+        assert gone not in text, gone
+    assert "token_service." not in "".join(s for n, s in _sources("services/user-service").items() if not n.endswith("token_service.py"))
+    for name in re.findall(r"`((?:infrastructure/|domain/)?[a-z_]+\.py)`", raw):
+        assert (REPO / "services/user-service/src" / name).is_file(), name
+
+
+def test_the_safety_service_readme_names_the_routes_and_the_bodies_of_the_service():
+    import json
+
+    from services.safety_service.src import api
+
+    text = _read(SAFETY_README)
+    routes = {f"{method} /api/v1/safety{route.path}": route for route in api.router.routes for method in route.methods}
+    named = set(re.findall(r"^\| `((?:GET|POST) /api/v1/safety/[^`]+)` \|", text, re.M))
+    assert named == set(routes)
+    assert set(re.findall(r"/api/v1/safety/[a-z/-]+", text)) == {name.split(" ", 1)[1] for name in routes}
+    bodies = re.findall(r"^(POST /api/v1/safety/\S+)\n(?:.+\n)*\n(\{\n(?:.+\n)+?\})", text, re.M)
+    assert {name for name, _ in bodies} >= {f"POST /api/v1/safety/{path}" for path in ("check", "detect-crisis", "escalate")}
+    for name, body in bodies:
+        model = routes[name].body_field.field_info.annotation
+        sent = json.loads(body)
+        assert not set(sent) - set(model.model_fields), name
+        model.model_validate(sent)
+    port = re.search(r"SERVICE_PORT=(\d+)", _read("services/safety_service/Dockerfile")).group(1)
+    assert set(re.findall(r"(?<![\w-])80\d\d(?![\w-])", text)) == {port}
+
+
+def test_the_safety_service_readme_claims_only_what_runs():
+    raw = _read(SAFETY_README)
+    text = _flat(raw)
+    for gone in ("SMS", "load balancing", "394", "Production-ready", "Transformer", "spaCy", "VADER", "Contraindication check",
+                 "Clinician pool", "<10ms"):
+        assert gone not in text, gone
+    for needle in ("`solace_clinical`", "can only raise", "notification-service", "does not contact anybody", "CLINICAL-VALIDATION.md",
+                   "`service:read:safety`", "`service:escalate`", "No route calls these modules"):
+        assert needle in text, needle
+    assert not [name for name in _listed_settings(raw, "\n## Settings") if name not in _contract("safety-service")]
+    code = "".join(p.read_text(encoding="utf-8") for root in ("src/solace_infrastructure", "src/solace_events", "services/safety_service/src")
+                   for p in (REPO / root).rglob("*.py"))
+    metrics = set(re.findall(r"`((?:solace_|safety_|crisis_|escalations_|layer_)\w+_(?:total|seconds))`", text))
+    assert metrics and not [name for name in metrics if name not in code]
+    for name in re.findall(r"`(src/[a-z_/]+(?:\.py)?)`", raw):
+        assert (REPO / "services/safety_service" / name).exists(), name
+    from services.safety_service.src import events
+
+    made = set(re.findall(r"\b([A-Z]\w+Event)\(", _read("services/safety_service/src/domain/service.py")))
+    published = {getattr(events, name).model_fields["event_type"].default.value for name in made}
+    published = {name.replace("safety.check.completed", "safety.assessment.completed") for name in published}  # its name in Kafka
+    assert len(published) >= 4 and set(re.findall(r"`(safety\.[a-z_.]+)`", text)) == published
+
+
+def test_the_safety_service_readme_says_which_texts_have_a_limit_and_which_routes_an_audit_row():
+    from services.safety_service.src import api
+
+    text = _flat(_read(SAFETY_README))
+    posts = {route.path: route for route in api.router.routes if "POST" in route.methods}
+    models = {path: route.body_field.field_info.annotation for path, route in posts.items()}
+    # The field that each route judges, checks or keeps nothing of. A new route has to be placed here.
+    fields = {"/check": "content", "/detect-crisis": "content", "/assess": "messages", "/filter-output": "original_response",
+              "/escalate": "reason"}
+    limits = {}
+    for path, name in fields.items():
+        schema = models[path].model_json_schema()["properties"][name]
+        limits[path] = schema.get("items", schema).get("maxLength")
+    assert set(posts) == set(fields)
+    assert limits == {"/check": 10000, "/detect-crisis": 10000, "/assess": 10000, "/filter-output": None, "/escalate": 1000}
+    for needle in ("A text of `/check`, `/detect-crisis` and `/assess` has at most 10000 characters", "`/filter-output` has no such limit"):
+        assert needle in text, needle
+    unaudited = [path for path, route in posts.items() if not route.dependencies]
+    assert unaudited == ["/filter-output"] and "Every other route that takes a person's id writes an audit row; `/filter-output` writes none" in text
+    source = _read("services/safety_service/src/api.py")
+    assert 'logger.info("output_filter_requested", user_id=' in source
+    assert "Its log line has the person's id at every call, and its event when it changes a reply." in text
+    assert "only its event has the id" not in text
+
+
+def test_the_safety_service_readme_says_at_which_level_an_escalation_by_hand_pages():
+    from services.safety_service.src.domain.escalation import EscalationPriority
+
+    assert {one.value for one in EscalationPriority if one.pages} == {"HIGH", "CRITICAL"}
+    raw = _read(SAFETY_README)
+    row, = (line for line in raw.splitlines() if line.startswith("| `POST /api/v1/safety/escalate`"))
+    assert "by hand, which pages" not in row
+    for needle in ("pages at HIGH and CRITICAL only", "`priority_override`", "monitoring summary"):
+        assert needle in row, needle
+    for needle in ("The text of `reason` is not stored, and no page shows it", "A 201 below HIGH pages nobody"):
+        assert needle in _flat(raw), needle
+
+
+def test_the_user_service_readme_names_every_consent_that_chat_needs():
+    source = _read("services/user-service/src/domain/value_objects.py")
+    block = re.search(r"^REQUIRED_CONSENTS[^(]*\((.*?)^\)", source, re.M | re.S).group(1)
+    names = {re.search(rf'^    {name} = "(\w+)"', source, re.M).group(1) for name in re.findall(r"ConsentType\.(\w+)", block)}
+    text = _read(USER_README)
+    rule = _flat(text.split("### Consent\n1. ", 1)[1].split("\n2. ", 1)[0])
+    assert len(names) == 5 and set(re.findall(r"`([a-z][a-z0-9_]+)`", rule)) == names
+    assert "18 or older" in rule and "no birth date" in rule
+    assert "chat needs the five required ones" in _flat(text.split("\n## Compliance", 1)[1])
+    assert "four required" not in text
+
+
+def test_the_documents_say_what_an_erasure_leaves_in_the_database():
+    """D-24: what a service keeps of an erased account on purpose. No document may promise that nothing is left."""
+    assert '"crisis_episodes_pseudonymized"' in _read("services/notification-service/src/domain/erasure.py")
+    assert "escalation_repo.pseudonymize_user" in _read("services/safety_service/src/infrastructure/gdpr.py")
+    erasure = _read("services/user-service/src/domain/erasure.py")
+    assert "is RETAINED, scrubbed of PII" in _flat(erasure) and "``consent_records``: immutable audit trail retained" in erasure
+    kept, = (item for item in re.split(r"\n- ", _read("docs/KNOWN-LIMITATIONS.md").split("\n### 2.8 ", 1)[1].split("\n---", 1)[0])
+             if item.startswith("**An erased account leaves some rows"))
+    kept = _flat(kept)
+    for needle in ("`escalations`", "`crisis_alerts`", "pseudonym", "`consent_records`", "`audit_events`", "`users`", "`erasure_requests`",
+                   "`personality_erasure_tombstones`", "goes on being paged", "D-24", "X-06"):
+        assert needle in kept, needle
+    readme = _flat(_read(USER_README))
+    assert "its rows and those of the other services go" not in readme and "Every service erases its data and" not in readme
+    for section in (_read(USER_README).split("### User Account", 1)[1].split("\n### ", 1)[0],
+                    _read(USER_README).split("\n## Compliance", 1)[1].split("\n## ", 1)[0]):
+        for needle in ("consent", "audit trail", "pseudonym", "D-24", "KNOWN-LIMITATIONS.md"):
+            assert needle in _flat(section), needle
+    safety = _flat(_read(SAFETY_README))
+    assert "the service erases its data on" not in safety
+    assert "the escalation records stay, under a pseudonym (D-24)" in safety
+    deletion = _read("docs/api/auth.md").split("### `DELETE /api/v1/users/me`", 1)[1].split("\n### ", 1)[0]
+    assert "KNOWN-LIMITATIONS.md" in deletion and "pseudonym" in deletion
+
+
+# Every table of the migrations, by what an erasure does with its rows. A new table has to be placed here.
+_KEPT_BY_AN_ERASURE = {
+    "users", "consent_records", "audit_events", "erasure_requests", "personality_erasure_tombstones", "escalations", "crisis_alerts",
+}
+# The rows with the user id go. Those of the messages about an open episode that are sent afterwards have its pseudonym and stay.
+_KEPT_OF_LATER_PAGES = {"notifications", "delivery_attempts"}
+_KEPT_UNTIL_SENT = {"event_outbox", "event_dead_letter"}  # a crisis page that no clinician got yet, and for a time afterwards
+_ERASED = {
+    "user_preferences", "clinician_patient_assignments", "account_tokens", "user_mfa_factors", "mfa_recovery_codes",
+    "password_reset_tokens", "oauth_accounts", "registration_admissions",
+    "safety_events", "safety_assessments", "safety_plans", "risk_factors", "contraindication_checks", "safety_user_risk_state",
+    "treatment_plans", "therapy_sessions", "therapy_interventions", "homework_assignments", "outcome_measures",
+    "diagnosis_sessions", "diagnosis_symptoms", "diagnosis_hypotheses", "diagnosis_records",
+    "memory_records", "memory_user_profiles", "session_summaries", "therapeutic_events",
+    "personality_profiles", "trait_assessments", "profile_snapshots",
+    "risk_alert_windows",
+    "orchestrator_threads", "checkpoints", "checkpoint_blobs", "checkpoint_writes",
+}
+_NAMES_NOBODY = {
+    "crisis_alert_ack_tokens", "processed_events", "erasure_service_completions", "checkpoint_migrations",
+    "system_configurations", "safety_resources", "clinical_references", "therapy_techniques", "contraindication_rules",
+    "rule_alternatives", "rule_prerequisites",
+}
+_NEVER_WRITTEN = {"audit_logs", "user_notification_preferences", "notification_batches"}
+
+
+def _tables_of_the_migrations():
+    source = "".join(p.read_text(encoding="utf-8") for p in sorted((REPO / "migrations/versions").glob("*.py")))
+    return set(re.findall(r'(?:op\.create_table\(\s*"|CREATE TABLE (?:IF NOT EXISTS )?)(\w+)', source))
+
+
+def _bullets_of_2_8():
+    text = _read("docs/KNOWN-LIMITATIONS.md").split("\n### 2.8 ", 1)[1].split("\n---", 1)[0]
+    return [_flat(item) for item in re.split(r"\n- ", text)]
+
+
+def test_2_8_names_every_table_that_keeps_a_row_of_an_erased_account():
+    placed = [_KEPT_BY_AN_ERASURE, _KEPT_OF_LATER_PAGES, _KEPT_UNTIL_SENT, _ERASED, _NAMES_NOBODY, _NEVER_WRITTEN]
+    assert _tables_of_the_migrations() == set().union(*placed) and sum(map(len, placed)) == len(set().union(*placed))
+    kept, = (item for item in _bullets_of_2_8() if item.startswith("**An erased account leaves some rows"))
+    assert set(re.findall(r"`([a-z_]+)`", kept)) == _KEPT_BY_AN_ERASURE | _KEPT_OF_LATER_PAGES
+    events, = (item for item in _bullets_of_2_8() if item.startswith("**The events of an erased account stay in Kafka"))
+    for table in _KEPT_UNTIL_SENT:
+        assert f"`{table}`" in events, table
+
+
+def test_2_8_says_when_the_kept_event_rows_go():
+    """Sent or closed only makes a row old enough to go one day; the purge deletes it, by these two times."""
+    from solace_events.retention import (
+        CRISIS_PAGE_EVENT_TYPES,
+        DLQ_RESOLVED_RETENTION,
+        OUTBOX_PUBLISHED_RETENTION,
+        PROTOCOL_EVENT_TYPES,
+    )
+
+    assert CRISIS_PAGE_EVENT_TYPES and PROTOCOL_EVENT_TYPES
+    events, = (item for item in _bullets_of_2_8() if item.startswith("**The events of an erased account stay in Kafka"))
+    for needle in ("a crisis page that no clinician got yet, with the user id", "the events of the erasure itself",
+                   "Each stays until it is sent or a person closes it, and then for up to "
+                   f"{OUTBOX_PUBLISHED_RETENTION.days} days more (outbox), or {DLQ_RESOLVED_RETENTION.days} days more "
+                   "when it was a dead letter"):
+        assert needle in events, needle
+
+
+def test_2_8_says_what_a_page_after_the_erasure_leaves():
+    """A delivery record takes the id that its episode has at that moment, and the erasure looks for the user id only."""
+    service = _sources("services/notification-service")
+    send = service["src/domain/crisis_paging.py"].split("async def _send(", 1)[1].split("\n    async def ", 1)[0]
+    assert "subject_user_id=episode.user_id" in send
+    deletes = [line.strip() for text in service.values() for line in text.splitlines()
+               if re.search(r"DELETE FROM (?:public\.)?(?:notifications|delivery_attempts)", line)]
+    assert deletes == ['deleted = await conn.execute("DELETE FROM notifications WHERE subject_user_id = $1 OR user_id = $1", user_id)']
+    assert "deliveries.erase_subject(UUID(user_id))" in service["src/domain/erasure.py"]
+    minutes = int(re.search(r"^    second_minutes: int = Field\(default=(\d+)", _read("services/user-service/src/config.py"), re.M).group(1))
+    assert minutes % 60 == 0
+    kept, = (item for item in _bullets_of_2_8() if item.startswith("**An erased account leaves some rows"))
+    for needle in ("sent after the erasure leave their delivery records (`notifications`, `delivery_attempts`) under the same pseudonym",
+                   "a hash of the recipient",
+                   f"A page that goes out only after the last repeat of the erasure, {minutes // 60} hours after the request, "
+                   "opens an episode with the user id itself"):
+        assert needle in kept, needle
+
+
+def test_the_documents_say_that_the_audit_trail_undoes_the_pseudonym():
+    """The rows of a page and the episode share the alert id, and an erasure changes neither the id nor an audit row."""
+    paging = _read("services/notification-service/src/domain/crisis_paging.py").split("async def _audit_page(", 1)[1].split("\n\n\n", 1)[0]
+    for needle in ("resource_id=str(episode.alert_id)", "subject_user_id=str(episode.user_id)", '"level": episode.max_level'):
+        assert needle in paging, needle
+    erasure = _read("services/notification-service/src/infrastructure/crisis_alert_repository.py")
+    assert "UPDATE crisis_alerts SET user_id = $2, pseudonymized_at = $3 WHERE user_id = $1" in erasure
+    assert "audit_events_no_update AS ON UPDATE" in _read("migrations/versions/011_audit_trail.py")
+    # One pseudonym for both tables, so the way back leads to the escalation records too.
+    for path in ("services/notification-service/src/main.py", "services/safety_service/src/domain/escalation.py"):
+        assert "import" in _read(path) and "crisis_pseudonym" in _read(path), path
+    kept, = (item for item in _bullets_of_2_8() if item.startswith("**An erased account leaves some rows"))
+    for needle in ("names each crisis page of the account, with the user id, the number of the episode and its level",
+                   "can therefore tell whose episode it is",
+                   "The pseudonym hides the person only from somebody who reads the crisis tables alone"):
+        assert needle in kept, needle
+    said = "the audit trail still ties"
+    for name, text in (("user", _read(USER_README).split("\n## Compliance", 1)[1]),
+                       ("rule", _read(USER_README).split("### User Account", 1)[1].split("\n### ", 1)[0]),
+                       ("safety", _read(SAFETY_README)),
+                       ("api", _read("docs/api/auth.md").split("### `DELETE /api/v1/users/me`", 1)[1].split("\n### ", 1)[0]),
+                       ("open item", next(row for row in _read("docs/mvp/OPEN-ITEMS.md").splitlines() if row.startswith("| R-15 |")))):
+        assert said in _flat(text), name
+
+
+def test_the_user_service_readme_says_which_rows_hold_a_retired_key():
+    """A second factor is under the master key too. A sealed table that is not named here turns this red."""
+    sealed = {name for name, source in _sources("services/user-service").items() if "encryption_key_id" in source}
+    assert sealed == {"src/infrastructure/postgres_repository.py", "src/infrastructure/mfa_repository.py"}
+    rule = _flat(_read(USER_README).split("**Key rotation:**", 1)[1].split("\n\n", 1)[0])
+    for needle in ("`users.encryption_key_id`", "`user_mfa_factors.encryption_key_id`",
+                   "moves only when the factor is taken off (`scripts/reset_mfa.py`) and set up again", "other services",
+                   "(../../docs/runbooks/secrets.md)"):
+        assert needle in rule, needle
+    # Setting it up again alone moves nothing: a confirmed factor is never replaced.
+    assert "It is never replaced" in _read("services/user-service/src/mfa.py") and (REPO / "scripts/reset_mfa.py").exists()
+
+
+def test_the_user_service_readme_says_where_the_address_of_a_client_is_kept():
+    """A consent record has it. The durable audit trail has no column and no detail for it."""
+    from solace_security.audit_runtime import ALLOWED_DETAIL_KEYS
+
+    assert not [key for key in ALLOWED_DETAIL_KEYS if key in ("ip", "client_ip") or "address" in key]
+    columns = re.findall(r"^            (\w+) ", _read("migrations/versions/011_audit_trail.py"), re.M)
+    assert "actor_id" in columns and not [column for column in columns if "address" in column or column == "ip"]
+    text = _flat(_read(USER_README).split("\n## Compliance", 1)[1].split("\n## ", 1)[0])
+    assert "writes an audit row, with ids and codes only" in text and "with the address of the client" not in text
+    assert "a consent record also has the network address and the browser" in text

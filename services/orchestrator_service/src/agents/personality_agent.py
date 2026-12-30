@@ -4,7 +4,7 @@ Coordinates with Personality Service for Big Five trait detection and style adap
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
@@ -31,6 +31,15 @@ logger = structlog.get_logger(__name__)
 
 _PERSONALITY_SERVICE = "personality-service"
 _REUSE_CONFIDENCE = 0.7
+# A confident style of the thread is taken again after so many turns or so much time: people change how they write.
+_REUSE_TURNS = 20
+_REUSE_TIME = timedelta(days=7)
+# The degraded code of a turn whose message the provider read by its word lists alone, without the LLM, or not at all.
+WORDS_ONLY = "personality_words_only"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class PersonalityTrait(str, Enum):
@@ -140,6 +149,21 @@ def _is_confident(style: dict[str, Any]) -> bool:
     return isinstance(confidence, int | float) and confidence > _REUSE_CONFIDENCE
 
 
+def _uses(style: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    When a kept style was taken and how many turns have used it, this one included. None when it is to be taken again.
+
+    One without these, from before they were kept, is counted from now on.
+    """
+    try:
+        taken_at, used = style.get("taken_at") or _now().isoformat(), int(style.get("used", 1))
+        if used >= _REUSE_TURNS or _now() - datetime.fromisoformat(taken_at) >= _REUSE_TIME:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return {"taken_at": taken_at, "used": used + 1}
+
+
 @dataclass
 class StyleParametersDTO:
     """Communication style parameters for response adaptation."""
@@ -173,10 +197,11 @@ class PersonalityDetectionResult:
     confidence: float
     evidence: list[str]
     processing_time_ms: float
+    has_evidence: bool = True  # an older provider does not say it
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PersonalityDetectionResult:
-        return cls(user_id=data.get("user_id", ""), ocean_scores=OceanScoresDTO.from_dict(data.get("ocean_scores", {})), assessment_source=str(data.get("assessment_source", AssessmentSource.TEXT_ANALYSIS.value)), confidence=float(data.get("confidence", 0.5)), evidence=data.get("evidence", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
+        return cls(user_id=data.get("user_id", ""), ocean_scores=OceanScoresDTO.from_dict(data.get("ocean_scores", {})), assessment_source=str(data.get("assessment_source", AssessmentSource.TEXT_ANALYSIS.value)), confidence=float(data.get("confidence", 0.5)), evidence=data.get("evidence", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)), has_evidence=data.get("has_evidence") is not False)
 
 
 @dataclass
@@ -264,21 +289,25 @@ class PersonalityAgent:
         )
         try:
             async with agent_node_budget():
-                style_params, failed = await self._get_personality_style(
+                style_params, uses, failed = await self._get_personality_style(
                     user_id=user_id,
                     session_id=session_id,
                     message=message,
                     existing_style=existing_style,
                     turn=state,
                 )
-            return {**self._build_state_update(style_params), **self._degraded_by(failed)}
+            update = self._build_state_update(style_params)
+            update["personality_style"] |= uses
+            return {**update, **self._degraded_by(failed)}
         except Exception as e:
             logger.error("personality_agent_error", error_type=type(e).__name__)
             return self._build_fallback_response(existing_style, e)
 
     @staticmethod
-    def _degraded_by(error: Exception | None) -> dict[str, Any]:
-        """The code of a turn in which the provider failed, counted once; nothing without an ``error``."""
+    def _degraded_by(error: Exception | str | None) -> dict[str, Any]:
+        """The code of a turn in which the provider failed, counted once, or the code itself; nothing without either."""
+        if isinstance(error, str):
+            return {"degraded": [error]}
         return {"degraded": [record_fallback("personality", fallback_reason(error))]} if error else {}
 
     async def _get_personality_style(
@@ -288,30 +317,32 @@ class PersonalityAgent:
         message: str,
         existing_style: dict[str, Any],
         turn: OrchestratorState,
-    ) -> tuple[StyleParametersDTO, Exception | None]:
+    ) -> tuple[StyleParametersDTO, dict[str, Any], Exception | str | None]:
         """
-        The provider's style, after it was given a long enough message to detect from. A confident kept style is used
-        as it is. A detection that fails does not stop the style request, and its error is returned with the style; a
-        style request that fails raises.
+        The provider's style, after it was given a long enough message to detect from, with its ``_uses``. A confident
+        kept style is used as it is, for a while. A detection that fails does not stop the style request, and its error
+        is returned with the style, or the code ``WORDS_ONLY``; a style request that fails raises.
         """
-        if existing_style and _is_confident(existing_style):
-            return StyleParametersDTO.from_dict(existing_style), None
-        failed: Exception | None = None
+        if existing_style and _is_confident(existing_style) and (uses := _uses(existing_style)):
+            return StyleParametersDTO.from_dict(existing_style), uses, None
+        failed: Exception | str | None = None
         if len(message) >= self._settings.min_text_length_for_detection:
             try:
-                await self._client.detect_personality(
+                detected = await self._client.detect_personality(
                     user_id=user_id,
                     text=message,
                     session_id=session_id,
                     idempotency_key=idempotency_key(turn, "personality", "detect"),
                 )
+                if detected.assessment_source == AssessmentSource.LIWC_FEATURES or not detected.has_evidence:
+                    failed = WORDS_ONLY
             except Exception as e:
                 logger.warning("personality_detection_failed", user_id=str(user_id), error_type=type(e).__name__)
                 failed = e
         style_response = await self._client.get_style(
             user_id, idempotency_key=idempotency_key(turn, "personality", "style")
         )
-        return style_response.style_parameters, failed
+        return style_response.style_parameters, {"taken_at": _now().isoformat(), "used": 1}, failed
 
     def _build_state_update(self, style: StyleParametersDTO) -> dict[str, Any]:
         """Build state update from style parameters."""

@@ -83,9 +83,9 @@ class Chat:
         self.key = self.b._key(USER, THREAD)
         self.config = checkpoint_config(self.key)
 
-    async def turn(self, text=CALM_TEXT, turn_id=None):
+    async def turn(self, text=CALM_TEXT, turn_id=None, locale=None):
         return await self.b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=text,
-                                     turn_id=turn_id or uuid4(), channel="rest")
+                                     turn_id=turn_id or uuid4(), channel="rest", locale=locale)
 
     async def settle(self):
         """Until the work that outlives a turn is done."""
@@ -167,19 +167,22 @@ async def test_mvp_298_every_turn_has_one_reply_with_its_turn_id(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("locale", [None, "fr-FR"])
 @pytest.mark.parametrize("reply", ["Tell me more.", HARMFUL], ids=["harmless", "harmful"])
-async def test_mvp_298_a_crisis_without_the_crisis_handler_is_answered_in_the_history_too(monkeypatch, reply):
+async def test_mvp_298_a_crisis_without_the_crisis_handler_is_answered_in_the_history_too(monkeypatch, reply, locale):
     chat = Chat(monkeypatch)
 
     async def raises_high(state):
         return {**_answer(reply), "safety_flags": {"risk_level": "HIGH", "categories": ["self_harm"]}}
     chat.agent = raises_high
     monkeypatch.setattr(chat.b, "_save_reply", None)                                # the postcheck itself writes it
-    result = await chat.turn()
-    assert result.response_text == CRISIS_REPLY and result.safety_flags["safety_resources_shown"] is True
-    assert await chat.history() == [("user", CALM_TEXT), ("assistant", CRISIS_REPLY)]
+    result = await chat.turn(locale=locale)
+    crisis_reply = CRISIS_REPLY if locale is None else crisis_reply_text("HIGH", crisis_resources(locale))
+    assert locale is None or "988" not in crisis_reply  # the user is outside the US (WS-11.F6)
+    assert result.response_text == crisis_reply and result.safety_flags["safety_resources_shown"] is True
+    assert await chat.history() == [("user", CALM_TEXT), ("assistant", crisis_reply)]
     assert (await chat.messages())[-1]["metadata"]["is_crisis_response"] is True
-    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == CRISIS_REPLY
+    assert (await chat.graph.aget_state(chat.config)).values["final_response"] == crisis_reply
 
 
 # --- what run_turn changes after the graph -------------------------------------------------------------------------

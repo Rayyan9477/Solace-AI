@@ -44,7 +44,7 @@ class _LLMDown:
     is_available = True
 
     async def generate(self, **kwargs):
-        raise LLMUnavailableError("provider down")
+        raise LLMUnavailableError("provider_error")
 
 
 class _LLMEmpty(_LLMDown):
@@ -125,7 +125,7 @@ def _fallbacks(reason: str) -> float:
 
 
 def _all_fallbacks() -> dict[str, float]:
-    return {reason: _fallbacks(reason) for reason in ("unavailable", "empty", "timeout")}
+    return {reason: _fallbacks(reason) for reason in ("unavailable", "empty", "timeout", "provider_error", "error")}
 
 
 def _settings(max_ms: int, **kwargs) -> TherapyOrchestratorSettings:
@@ -221,7 +221,7 @@ async def test_mvp_098_an_escalation_during_the_turn_reaches_the_fallback(when) 
                 escalate()
             return MemoryContext()
 
-        def pinned_context(self, context):
+        def pinned_context(self, context, history=None):
             return []
 
     class _LLM(_LLMRecording):
@@ -371,20 +371,33 @@ async def test_d06_elevated_turn_gets_the_resources_that_the_llm_left_out(reply)
 
 
 @pytest.mark.parametrize("reply", [
-    "You can call 988 at any time.", "The 988 Suicide & Crisis Lifeline is there.", "Text HOME to 741741."])
-async def test_d06_a_reply_that_names_a_resource_is_left_alone(reply) -> None:
+    "You can call or text 988, text HOME to 741741, or call 911 if you are in danger.",
+    "911 is there in an emergency. The 988 Lifeline and the text line at 741741 are open day and night."])
+async def test_d06_a_reply_that_names_every_resource_is_left_alone(reply) -> None:
     orch, _, uid, start = await _started(_LLMRecording(reply))
     result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
     assert result.response_text == reply
 
 
+@pytest.mark.parametrize("reply", [
+    "You can call 988 at any time.", "Text HOME to 741741.", "Call 911 now.", "Call 988, or 911 in an emergency."])
+async def test_ws15_f7_a_reply_that_names_only_some_resources_gets_the_whole_list(reply) -> None:
+    """One way to reach somebody is not enough: a person who cannot speak freely needs the text line."""
+    orch, _, uid, start = await _started(_LLMRecording(reply))
+    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
+    assert result.response_text.startswith(reply)
+    assert all(f"{r['name']}: {r['contact']}" in result.response_text for r in crisis_resources("en-US"))
+
+
 @pytest.mark.parametrize("reply, appended", [
-    ("You can call 988 at any time.", True), ("See findahelpline.com for one near you.", False)])
+    ("You can call 988 at any time.", True), ("See findahelpline.com for one near you.", True),
+    ("Call your local emergency number if you are in immediate danger, or see findahelpline.com.", False)])
 async def test_d06_the_appended_resources_are_those_of_the_users_locale(reply, appended) -> None:
     orch, _, uid, start = await _started(_LLMRecording(reply))
     result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [], locale="fr-FR")
     assert (result.response_text != reply) is appended
-    assert all(r["contact"] in result.response_text for r in crisis_resources("und")) is appended
+    listed = [f"{r['name']}: {r['contact']}" in result.response_text for r in crisis_resources("und")]
+    assert all(listed) if appended else not any(listed)
 
 
 async def test_d06_the_session_risk_alone_appends_nothing() -> None:
@@ -406,10 +419,10 @@ async def test_d06_the_check_in_of_an_elevated_turn_lists_the_resources_once() -
 @pytest.mark.asyncio
 async def test_mvp_200_llm_failure_is_reported_and_counted() -> None:
     orch, _, uid, start = await _started(_LLMDown())
-    before = _fallbacks("unavailable")
+    before = _fallbacks("provider_error")
     result = await orch.process_message(start.session_id, uid, "Work was stressful this week", [])
     assert result.degraded == ["llm_unavailable"]
-    assert orch.stats["llm_fallbacks"] == 1 and _fallbacks("unavailable") == before + 1
+    assert orch.stats["llm_fallbacks"] == 1 and _fallbacks("provider_error") == before + 1
 
 
 @pytest.mark.asyncio
@@ -424,11 +437,11 @@ async def test_mvp_200_missing_or_empty_llm_is_a_reported_fallback(llm) -> None:
     (None, "unavailable", "llm_unavailable"),
     (_LLMRaises(LLMUnavailableError("not_configured")), "unavailable", "llm_unavailable"),
     (_LLMRaises(LLMUnavailableError("disabled")), "unavailable", "llm_unavailable"),
-    (_LLMRaises(LLMUnavailableError("provider_error")), "unavailable", "llm_unavailable"),
+    (_LLMRaises(LLMUnavailableError("provider_error")), "provider_error", "llm_unavailable"),
     (_LLMRaises(LLMUnavailableError("empty_response")), "empty", "llm_unavailable"),
     (_LLMRaises(LLMUnavailableError("timeout")), "timeout", "llm_timeout"),
     (_LLMRaises(TimeoutError()), "timeout", "llm_timeout"),
-    (_LLMRaises(RuntimeError("PHI-MARK")), "unavailable", "llm_unavailable"),
+    (_LLMRaises(RuntimeError("PHI-MARK")), "error", "llm_unavailable"),
     (_LLMRecording(""), "empty", "llm_unavailable"),
     (_LLMRecording(" \n"), "empty", "llm_unavailable"),
     (_LLMRecording(None), "empty", "llm_unavailable"),

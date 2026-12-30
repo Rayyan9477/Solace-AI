@@ -5,7 +5,9 @@ Domain events for orchestrator lifecycle and agent coordination.
 from __future__ import annotations
 import asyncio
 import inspect
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Iterable, Sequence
+from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -15,6 +17,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import structlog
 from solace_clinical import CATEGORIES
 from solace_common.enums import CrisisLevel
+from solace_common.request_context import acting_as_user
 from solace_events.publish_retry import EventPublishRetrier, event_ids, publish_within
 from solace_events.schemas import (
     CrisisDetectedEvent as KafkaCrisisDetected,
@@ -26,6 +29,7 @@ from solace_events.schemas import (
     SessionStartedEvent as KafkaSessionStarted,
 )
 from solace_events.service_plane import ServiceEventPlane
+from solace_infrastructure.gdpr.erasure import run_within
 
 logger = structlog.get_logger(__name__)
 
@@ -94,24 +98,32 @@ class EventFactory:
     """Factory for creating orchestrator events."""
 
     @staticmethod
-    def session_started(session_id: UUID, user_id: UUID, correlation_id: UUID | None = None) -> OrchestratorEvent:
+    def session_started(
+        session_id: UUID, user_id: UUID, correlation_id: UUID | None = None, *, session_number: int = 1,
+        channel: str = "web",
+    ) -> OrchestratorEvent:
         return OrchestratorEvent(
             event_id=uuid4(), event_type=EventType.SESSION_STARTED, timestamp=datetime.now(timezone.utc),
-            session_id=session_id, user_id=user_id, payload={"action": "start"}, correlation_id=correlation_id,
+            session_id=session_id, user_id=user_id,
+            payload={"action": "start", "session_number": session_number, "channel": channel},
+            correlation_id=correlation_id,
         )
 
     @staticmethod
     def session_ended(
         session_id: UUID,
         user_id: UUID,
-        reason: str = "normal",
+        reason: str = "system",
         duration_seconds: int = 0,
-        message_count: int = 0,
+        message_count: int | None = None,
+        correlation_id: UUID | None = None,
     ) -> OrchestratorEvent:
+        """``reason`` is one that the schema knows. ``message_count`` is None when nobody has counted them."""
         return OrchestratorEvent(
             event_id=uuid4(), event_type=EventType.SESSION_ENDED, timestamp=datetime.now(timezone.utc),
             session_id=session_id, user_id=user_id,
             payload={"reason": reason, "duration_seconds": duration_seconds, "message_count": message_count},
+            correlation_id=correlation_id,
         )
 
     @staticmethod
@@ -122,10 +134,16 @@ class EventFactory:
         )
 
     @staticmethod
-    def message_processed(session_id: UUID, user_id: UUID, processing_time_ms: float, intent: str) -> OrchestratorEvent:
+    def message_processed(
+        session_id: UUID, user_id: UUID, processing_time_ms: float, intent: str | None = None, *,
+        response_length: int = 0, correlation_id: UUID | None = None,
+    ) -> OrchestratorEvent:
+        """A reply was made: how long that took, and how many characters it has."""
         return OrchestratorEvent(
             event_id=uuid4(), event_type=EventType.MESSAGE_PROCESSED, timestamp=datetime.now(timezone.utc),
-            session_id=session_id, user_id=user_id, payload={"processing_time_ms": processing_time_ms, "intent": intent},
+            session_id=session_id, user_id=user_id,
+            payload={"processing_time_ms": processing_time_ms, "intent": intent, "response_length": response_length},
+            correlation_id=correlation_id,
         )
 
     @staticmethod
@@ -273,7 +291,7 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
     if event.event_type == EventType.SESSION_ENDED:
         return KafkaSessionEnded(
             **base, duration_seconds=int(event.payload.get("duration_seconds", 0)),
-            message_count=int(event.payload.get("message_count", 0)),
+            message_count=event.payload.get("message_count"),
             end_reason=event.payload.get("reason", "user_initiated"),
         )
 
@@ -286,9 +304,9 @@ def to_kafka_event(event: OrchestratorEvent) -> Any:
 
     if event.event_type == EventType.MESSAGE_PROCESSED:
         return KafkaResponseGenerated(
-            **base, response_id=event.event_id, response_length=0,
+            **base, response_id=event.event_id, response_length=int(event.payload.get("response_length", 0)),
             generation_time_ms=int(event.payload.get("processing_time_ms", 0)),
-            model_used=event.payload.get("model", "unknown"), tokens_used=0,
+            model_used=event.payload.get("model", "unknown"),
         )
 
     if event.event_type == EventType.ERROR_OCCURRED:
@@ -426,7 +444,7 @@ class EventBus:
                     "event_handler_error",
                     event_type=event.event_type.value,
                     handler=getattr(handlers[i], "__name__", str(handlers[i])),
-                    error=str(result),
+                    error_type=type(result).__name__,
                 )
 
     async def _safe_invoke(self, handler: EventHandler, event: OrchestratorEvent) -> None:
@@ -445,13 +463,20 @@ class EventBus:
             logger.error(
                 "event_handler_error",
                 event_type=event.event_type.value,
-                error=str(e),
+                error_type=type(e).__name__,  # never its text: it can quote the event
             )
 
     def get_history(self, event_type: EventType | None = None, limit: int = 100) -> list[OrchestratorEvent]:
         """Get event history, optionally filtered by type."""
         filtered = self._event_history if event_type is None else [e for e in self._event_history if e.event_type == event_type]
         return filtered[-limit:]
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget the events of an erased user. Returns their number."""
+        kept = [event for event in self._event_history if event.user_id != user_id]
+        purged = len(self._event_history) - len(kept)
+        self._event_history = kept
+        return purged
 
     def clear_history(self) -> None:
         """Clear event history."""
@@ -467,3 +492,79 @@ def get_event_bus() -> EventBus:
     if _event_bus is None:
         _event_bus = EventBus()
     return _event_bus
+
+
+# How long one event for analytics may take, and how many may wait: only counts are lost beyond that.
+USAGE_PUBLISH_SECONDS = 10.0
+MAX_WAITING_USAGE_EVENTS = 1000
+
+
+class UsageEvents:
+    """
+    Sends what analytics counts, sessions and replies, one event after the other in the background (WS-11.F7).
+
+    No answer waits for it, and it costs none: an event that fails, or takes too long, is logged and lost. One at a time,
+    because the pages of a crisis use the same connections to the database.
+
+    ``erase`` deletes what is stored of a user. It runs after an event whose user was erased while it went out: the
+    erasure may have deleted their rows before this one was there.
+    """
+
+    def __init__(
+        self, publish: Callable[[OrchestratorEvent], Awaitable[Any]], erase: Callable[[UUID], Awaitable[Any]],
+        limit: int = MAX_WAITING_USAGE_EVENTS,
+    ) -> None:
+        self._publish, self._erase, self._limit = publish, erase, limit
+        self._waiting: deque[OrchestratorEvent] = deque()
+        self._erased: deque[UUID] = deque(maxlen=MAX_WAITING_USAGE_EVENTS)  # the users who were erased last
+        self._sender: asyncio.Task[None] | None = None
+
+    def add(self, made: Sequence[OrchestratorEvent]) -> None:
+        """Queue ``made`` in this order, as far as there is room. Needs a running event loop, and never raises."""
+        made = [event for event in made if event.user_id not in self._erased]
+        taken = made[:max(0, self._limit - len(self._waiting))]
+        self._waiting.extend(taken)
+        if len(taken) < len(made):
+            logger.warning("orchestrator_usage_events_dropped", count=len(made) - len(taken))
+        if self._waiting and self._sender is None:
+            # Not in the context of this request: the events of others go out in the same task.
+            self._sender = asyncio.create_task(self._send(), context=Context())
+
+    async def _send(self) -> None:
+        try:
+            while self._waiting:
+                event = self._waiting.popleft()
+                with acting_as_user(event.user_id):
+                    error_type = await publish_within(self._publish, event, USAGE_PUBLISH_SECONDS,
+                                                      service_name=SERVICE_NAME)
+                    if event.user_id in self._erased:  # also after a failure: it may be stored all the same
+                        await self._erase_again(event.user_id)
+                if error_type is not None:
+                    logger.warning("orchestrator_usage_event_lost", event_type=event.event_type.value,
+                                   error_type=error_type)
+        finally:  # empty, or the event loop is closing
+            self._sender = None
+            self._waiting.clear()
+
+    async def _erase_again(self, user_id: UUID) -> None:
+        try:
+            await run_within(self._erase(user_id), USAGE_PUBLISH_SECONDS)
+        except Exception as e:
+            # The retention removes them.
+            logger.error("orchestrator_usage_event_rows_not_erased", error_type=type(e).__name__)
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget the waiting events of an erased user, and take no more of them: a turn can end after the erasure.
+        Call it before the stored events of the user are deleted. Returns how many were forgotten."""
+        if user_id not in self._erased:  # an erasure calls this twice, and may be repeated
+            self._erased.append(user_id)
+        waiting = len(self._waiting)
+        self._waiting = deque(event for event in self._waiting if event.user_id != user_id)
+        return waiting - len(self._waiting)
+
+    async def finish(self, timeout_seconds: float) -> None:
+        """At a stop: give the events that wait a moment."""
+        if self._sender is not None:
+            await asyncio.wait({self._sender}, timeout=timeout_seconds)
+        if self._waiting:
+            logger.warning("orchestrator_usage_events_left_at_stop", count=len(self._waiting))

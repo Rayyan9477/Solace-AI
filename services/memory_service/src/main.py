@@ -161,6 +161,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         elif is_strict_environment(SETTINGS.environment):
             raise StartupDependencyError("redis", "memory cache requires REDIS_URL in strict environments")
         await memory_service.initialize()
+        memory_service.start_crisis_rescreen()  # its stop is part of memory_service.shutdown
 
         async def _service_ready() -> tuple[bool, str]:
             ready = memory_service._initialized

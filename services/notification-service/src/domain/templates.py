@@ -208,9 +208,11 @@ _EPISODE_LINES = (
 )
 # The closing sentence follows from ack_url itself, so a page can never describe a link it does not carry.
 _ACKNOWLEDGE_LINES = (
-    "Acknowledge: {{ ack_url }}\n\n"
-    "{% if (ack_url | lower).startswith(('http://', 'https://')) %}"
+    "Acknowledge: {{ ack_url }}\n"
+    "{% if sign_in_url %}Sign in: {{ sign_in_url }}\n{% endif %}"
+    "\n{% if (ack_url | lower).startswith(('http://', 'https://')) %}"
     "The acknowledgement link is single-use and expires in 24 hours."
+    "{% if sign_in_url %} If you can sign in, use the second link instead: it also opens the patient record to you.{% endif %}"
     "{% else %}"
     "This alert has no acknowledgement link: open the patient record and act directly."
     "{% endif %}"
@@ -334,7 +336,7 @@ class TemplateRegistry:
                 subject_template="[Solace CRISIS {{ level }}] action required - ref {{ alert_ref }}{{ page_note }}",
                 body_template=_EPISODE_LINES + _ACKNOWLEDGE_LINES,
                 required_variables=[*_EPISODE_VARIABLES, "ack_url"],
-                default_values={"page_note": ""},
+                default_values={"page_note": "", "sign_in_url": ""},
             ),
             NotificationTemplate(
                 template_type=TemplateType.CRISIS_UPDATE,

@@ -39,6 +39,7 @@ _DELIVERY = "a delivery for user-service, whose own route has the row; the answe
 _PROBE = "a probe, the metrics or the API description of the shared runtime"
 NO_ROW = {
     ("GET", ALERTS + "/ack/{token}"): "shows a level and a reference and names nobody; whoever holds the link is not known",
+    ("GET", ALERTS + "/sign-in"): "a static page, the same for everybody; the routes that it calls have the rows",
     ("POST", "/api/v1/notifications/send"): _DELIVERY, ("POST", "/api/v1/notifications/email"): _DELIVERY,
     ("POST", "/api/v1/notifications/sms"): _DELIVERY, ("POST", "/api/v1/notifications/push"): _DELIVERY,
     ("GET", "/api/v1/notifications/templates"): "the fixed templates",

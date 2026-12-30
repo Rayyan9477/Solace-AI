@@ -244,6 +244,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime.register_shutdown("crisis_publish_flush", retrier.flush)
             runtime.register_background_task("crisis_publish_retry", asyncio.create_task(retrier.run()))
 
+        if components.session_store is not None:  # else the memory is all that a development start has
+            runtime.register_background_task(
+                "diagnosis_memory_sweep", asyncio.create_task(components.service.run_memory_sweep()))
+
         if settings.events_enabled:
             from .infrastructure.event_bridge import initialize_event_bridge
             bridge = await initialize_event_bridge(postgres_pool=runtime.pg_pool)

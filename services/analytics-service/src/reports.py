@@ -657,7 +657,9 @@ class ComplianceAuditReportGenerator(ReportGenerator):
                 "safety_check_coverage": "not_assessed",
                 "safety_assessments": total_checks,
                 "messages_received": total_messages,
-                "escalation_protocol_adherence": escalation_rate,
+                # Every escalation over every crisis is no adherence: nobody matches the two, and one manual escalation
+                # hides a crisis without one. That ratio stands above as ``escalation_rate``.
+                "escalation_protocol_adherence": "not_assessed",
                 # A-1 (HIPAA): analytics cannot itself verify retention or audit-chain
                 # integrity — hardcoding True falsely asserted compliance on a
                 # compliance report. Report honestly as not-self-assessed; these must
@@ -666,7 +668,8 @@ class ComplianceAuditReportGenerator(ReportGenerator):
                 "data_retention_compliant": "not_assessed",
                 "audit_log_integrity": "not_assessed",
                 "_note": "retention + audit-chain integrity are verified externally "
-                         "(retention job / audit service), not by analytics.",
+                         "(retention job / audit service), not by analytics. escalation_protocol_adherence is not "
+                         "assessed: analytics counts crises and escalations, but does not match one with the other.",
             }, {"messages_received": "session.message.received"}),
         )
 

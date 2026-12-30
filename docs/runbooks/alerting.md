@@ -38,7 +38,7 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
 | `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
 | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
 
-**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again, [stop the services in order](deploy.md#stop-the-services-in-order) and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
+**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again, [stop the services in order](deploy.md#stop-the-services-in-order) and run `docker compose up -d --force-recreate --no-build` with the `SOLACE_IMAGE_TAG` of the release that ran: a plain `up -d` keeps the old value ([secrets runbook](secrets.md#change-a-secret-on-a-running-stack)).
 
 **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
 
@@ -50,7 +50,7 @@ docker compose logs --tail 20 alertmanager
 docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 alert add AlertingTest severity=page service=test
 ```
 
-`ps` must show `healthy`. The test mail arrives within a minute. If it does not, read the Alertmanager log again.
+`ps` must show `healthy` (after a full disk ask whether it [really runs](#does-it-really-run)). The test mail arrives within a minute. If it does not, read the Alertmanager log again.
 
 ## Work on an alert
 
@@ -65,6 +65,16 @@ docker compose exec prometheus promtool query instant http://localhost:9090 'sol
 docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence add alertname=ServiceNotReady service=analytics-service --duration=30m --author="<your name>" --comment="planned deploy"
 ```
 
+### Does it really run
+
+`docker compose ps` shows what Docker wrote down last. After a full disk that can be wrong for good: it says `Up (healthy)` for a database or a broker that has ended, and `docker compose up -d` then says `Running` and starts nothing. So ask for the state itself, before you trust the list, and before you stop a service that may hold a crisis in memory:
+
+```bash
+for S in postgres redis zookeeper kafka loki; do ID=$(docker compose ps -a -q "$S") && [ -z "$ID" ] && echo "$S no container" || echo "$S $(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $ID)"; done
+```
+
+Ask for any other service in the same way: put its name into the list. Each line must say `running`, and `healthy` if it has a health check. `exited healthy` means that it is dead: the second word is old. Was the disk full? Then go on with [After a full disk](#after-a-full-disk). Otherwise read its log, and start one that says `exited` with `docker compose restart <service>`, never with `up -d`. A line with no state means that Docker did not answer, not that the service is dead: ask again, and restart nothing before you know. `no container` means that Docker did answer: nobody has created that one, so it holds nothing. Step 2 of [After a full disk](#after-a-full-disk) creates it.
+
 ### Is it still happening
 
 An alert that counts failures stays `FIRING` for 1 hour after the last failure, so that a mail outage cannot hide it. A second part of the same alert, labelled `failing="now"`, ends 5 minutes after the last failure:
@@ -74,7 +84,7 @@ docker compose exec prometheus promtool query instant http://localhost:9090 'ALE
 ```
 
 - **An answer** names the channel or the services that failed in the last 5 minutes.
-- **An empty answer** means no failure for 5 minutes. It does not prove a recovery: a service that is down, or that nobody uses, counts no failures. Check `ServiceNotReady` and the cause as well.
+- **An empty answer** means no failure for 5 minutes. It does not prove a recovery: a service that is down, or that nobody uses, counts no failures. Check `ServiceNotReady` and the cause as well. **On a full disk it means nothing:** Prometheus then stores no new value ([HostDiskUsage](#hostdiskusage)).
 - In a mail, `failing = now` under `Firing` means the same. Under `Resolved` it means that the failures paused.
 - A new failure sends another `FIRING` mail, within about 2 minutes, only if `failing="now"` had ended and Alertmanager, which looks once a minute, had mailed that. **A failure less than 7 minutes after the last one may send no mail of its own**, and neither may a failure during a mail outage. No second mail does not mean that nothing else failed: read the counter.
 
@@ -82,11 +92,12 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 
 ## What alerting cannot see
 
-- **Alerting itself.** Nothing reports that Prometheus, Alertmanager or the mail relay is down. After every deploy and at every shift change, check that `docker compose ps alertmanager` shows `healthy` and send the test alert.
-- **Whether autoheal works.** Nothing reports that `autoheal` or `docker-socket-proxy` is down; then a service that hangs stays hung, and [ServiceNotReady](#servicenotready) is the only mail. `docker compose ps autoheal docker-socket-proxy` must show both `healthy`.
+- **Alerting itself.** Nothing on this host reports that Prometheus, Alertmanager or a mail relay is down. The stack `solace-staging-watch` does it from outside, through SNS and not through the relays: the host sends a heartbeat every 5 minutes, and three alarms read it ([alert path](#solace-staging-watch-alert-path), [mail relay](#solace-staging-watch-mail-relay), [edge](#solace-staging-watch-edge)). Until that stack is deployed, its mail is confirmed and its three alarms say `OK`, nobody is told. The heartbeat logs in to the relays and sends no mail, so it does not see a relay that takes the login and then drops the mail: after every deploy and at every shift change, send the test alert.
+- **Anything that begins on a full disk.** Prometheus is on the same disk as the database. When that is full it stores no value any more, but goes on running and answers `/-/healthy` and `/-/ready` with yes. A failure that begins then raises no alert, and one from before ends a few minutes later with a `RESOLVED` that is not true. So an empty answer and a `RESOLVED` are worth nothing until there is space again: work with [HostDiskUsage](#hostdiskusage).
+- **Whether autoheal works.** Nothing reports that `autoheal` or `docker-socket-proxy` is down; then a service that hangs stays hung, and [ServiceNotReady](#servicenotready) is the only mail. `docker compose ps autoheal docker-socket-proxy` must show both `healthy`. That list can be wrong: [does it really run](#does-it-really-run)?
 - **What no rule watches in the logs.** Only the events of the [alerts on log lines](#finding-logs) are watched, and only while the pipeline works ([LogPipelineDown](#logpipelinedown)).
 - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
-- **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches four crisis gauges. After a deploy, run `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
+- **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches five crisis gauges. After a deploy, run `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
 - **A disk that node-exporter may not look at.** [HostDiskUsage](#hostdiskusage) watches only the file systems that it can measure. After a deploy, run `node_filesystem_device_error == 1`: each answer is a mount point that nobody watches. `node_filesystem_size_bytes` must list the root file system and the volume of `BACKUP_TARGET_DIR`.
 - **Whether a backup can be restored.** The backup alerts know its age only. The restore drill is in the [backup runbook](backup-restore.md).
 - **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) can be normal: most have no series before the first failure. It does not tell you whether the rule works.
@@ -94,6 +105,80 @@ To see when it failed, ask for the same expression over time: `docker compose ex
 - **More failures during a mail outage, also a short one.** Alertmanager compares with the last mail that went out. If the first failure was mailed, a new one during the outage may show only in the next repeat, or not at all if the alert ends first. After every mail outage, read the counters and what fired, as above.
 - **Whether a failure is new, right after Prometheus itself was down.** Without 5 minutes of history every failure counter above 0 looks new, so its alert fires for 1 hour. Treat it as a real failure that happened before or during the gap.
 - **A failure within seconds of a service restart.** A counter that restarts and returns to the same value between two scrapes shows no change.
+
+## solace-staging-watch-alert-path
+
+A mail of AWS, not of Alertmanager. For about 15 minutes the heartbeat of the host said that Prometheus did not evaluate its rules or did not reach Alertmanager, or the host sent nothing at all. **Until it is repaired, no alert about the services reaches anybody.** An alarm mails only when it changes its state, so no second mail comes.
+
+1. Tell the on-call clinical lead that failures of the crisis path are not reported now. The crisis pages themselves go another way, and may still work.
+2. Do all three alarms say `ALARM`? Then the host was rebooted and waits for its secrets (DEPLOY.md 6.5), or it sends nothing: it is stopped, or its heartbeat does not run. Open a session (DEPLOY.md section 4).
+3. On the host, as root:
+
+   ```bash
+   bash /opt/solace/deploy/host/solace-host.sh check
+   journalctl -u solace-heartbeat -n 20 --no-pager
+   systemctl list-timers solace-heartbeat.timer
+   ```
+
+   Each heartbeat has a line for each of its three values: `1`, or `0` with the reason. `CloudWatch did not take the heartbeat` means that the stack may be fine: look at the instance role and the way out of the host. A heartbeat that is not listed at all was never installed: `solace-host.sh first-start` does it. When the stack runs, it installs only the heartbeat and refuses the rest, which is right.
+
+   The line `AlertPathOk=0` has one of these reasons:
+   - `docker compose exec failed`: Prometheus does not run, or Alertmanager does not answer it. After a reboot this is normal: run `solace-host.sh unlock`, then `first-start` (DEPLOY.md 6.5).
+   - `Prometheus did not evaluate its rules in the last 2 minutes`: it has just started, or it is overloaded. Look once more after five minutes, then read its log.
+   - `Prometheus has no rules` or `Prometheus cannot evaluate a rule`: a rule file is missing, or does not fit the running version.
+   - `TooLate`: docker or the check did not answer within a minute. The host is overloaded, or its disk is full: `uptime`, `df -h`.
+   - `the settings of the stack`, in all three lines: nothing could be asked, so all three values are `0`, and the services may be fine. `docker compose config failed`: docker does not work, or the settings file is wrong. `there is not exactly one settings file in /etc/solace`: DEPLOY.md 6.1.
+   - Another word is the name of an error that nobody expected. Give the line to an engineer.
+4. Repair Prometheus or Alertmanager: `docker compose ps prometheus alertmanager` (after a full disk the list can be wrong: [does it really run](#does-it-really-run)?), then `docker compose logs --tail 50` of the one that does not run ([Set up](#set-up)).
+5. Send the test alert ([Set up](#set-up)), and read what fired in the meantime ([What alerting cannot see](#what-alerting-cannot-see), "A mail outage of more than an hour").
+6. Look until the alarm says `OK` (DEPLOY.md 3.1). It then sends no mail.
+
+## solace-staging-watch-mail-relay
+
+A mail relay did not take the login of the host for about 15 minutes, Alertmanager failed to send its mails, or the host sent nothing at all. **Crisis pages or alerts may not arrive.**
+
+1. Tell the on-call clinical lead and the clinicians on call by phone that pages may not come, before you look for the cause. Until it is repaired, look every few minutes who waits, and phone the clinician on call for each one ([crisis escalation](crisis-escalation.md)).
+2. On the host, as root:
+
+   ```bash
+   bash /opt/solace/deploy/host/solace-host.sh check
+   journalctl -u solace-heartbeat -n 20 --no-pager
+   ```
+
+   The line `MailRelayOk=0` names what is broken, and the reason:
+   - `FileNotFoundError`: the rendered logins are not on the host. After a reboot this is normal: run `solace-host.sh unlock`, then `first-start` (DEPLOY.md 6.5).
+   - `the relay of the crisis mails`: `EMAIL_SMTP_HOST`, Amazon SES. The pages do not go out. Go on with [CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed).
+   - `the relay of the alert mails`: `ALERTMANAGER_SMTP_SMARTHOST`, the second provider. Pages work, and no alert arrives.
+   - `the alert mails`: `Alertmanager failed to send a mail`: the login works, and the mails are refused all the same. `docker compose logs --tail 50 alertmanager` has the answer of the relay.
+   - `SMTPAuthenticationError`: the relay refuses the login. The login was revoked, or the rendered file is an old one ([secrets runbook](secrets.md)).
+   - `gaierror: the name was not found (DNS)`: the host cannot look up the name of the relay. When both relays say it, the DNS of the host is broken. When one says it, its name in the settings is wrong.
+   - `timeout`, `TooLate`, `ConnectionRefusedError` or `OSError`: the relay is down, or the way out of the host is.
+   - `no TLS or no login is set` or `no TLS is set`: the settings file, or an empty value in the encrypted file ([secrets runbook](secrets.md)). Nothing was sent to the relay.
+   - `SSLCertVerificationError`: the certificate of the relay does not fit its name. `SSLError`: the port and the kind of TLS in the settings do not fit together (`tls` is for 465, `starttls` for 587). `SMTPNotSupportedError`: the relay offers no TLS or no login on this port, so the port in the settings is wrong. `SMTPServerDisconnected`: the relay hung up; look at its status page.
+   - `the count of the failed mails was not kept` is a line of its own, and no mail failed because of it. The disk of the host is full or read-only: `df -h /`.
+   - `docker compose exec failed` or `Alertmanager does not say how many mails failed`: Alertmanager or Prometheus does not answer. Repair [the alert path](#solace-staging-watch-alert-path) first.
+   - `the settings of the stack`, or a word that is not in this list: step 3 of [the alert path](#solace-staging-watch-alert-path).
+3. When it works again, send the test alert ([Set up](#set-up)) and a test page (point 9 of the [backup runbook](backup-restore.md#before-the-services-start-again)), and tell the clinicians. Then look for crisis alerts that nobody acknowledged in the meantime ([CrisisAlertsUnacknowledged](#crisisalertsunacknowledged)).
+
+## solace-staging-watch-edge
+
+`https://api.<DOMAIN>/live` or `https://auth.<DOMAIN>/live` did not answer for about 15 minutes, or the host sent nothing at all. **Users cannot reach the service, and a clinician cannot open the link in a page.**
+
+1. Tell the clinicians on call by phone: they cannot acknowledge an alert until this is repaired.
+2. On the host, as root:
+
+   ```bash
+   bash /opt/solace/deploy/host/solace-host.sh check
+   journalctl -u solace-heartbeat -n 20 --no-pager
+   docker compose logs --tail 50 caddy
+   ```
+
+   - `HTTPError` or `a site does not answer with 200`: Caddy answers and the service behind it does not. See [ServiceNotReady](#servicenotready) for `orchestrator-service` and `user-service`.
+   - `gaierror: the name was not found (DNS)`: the A records are missing or wrong (DEPLOY.md section 2), or the DNS of the host is broken; then the relays say the same.
+   - `ConnectionRefusedError`, `timeout` or `TooLate`: Caddy does not run, or the A records do not point to the address of the host. After a reboot this is normal: run `solace-host.sh unlock`, then `first-start` (DEPLOY.md 6.5).
+   - `SSLCertVerificationError` or `SSLError`: Caddy has no good certificate. Its log names one that it could not get.
+   - `the settings of the stack`, or a word that is not in this list: step 3 of [the alert path](#solace-staging-watch-alert-path).
+3. The heartbeat asks from the host itself. When it says `EdgeOk=1` and users still cannot reach the service, look at the security group and at the DNS from another network.
 
 ## A Kafka topic is missing
 
@@ -110,11 +195,13 @@ Kafka never creates a topic by itself (`KAFKA_AUTO_CREATE_TOPICS_ENABLE` is `"fa
 2. If one is missing, restart one service that has an event plane. It creates every missing topic with its configured partitions: `docker compose restart analytics-service`. This service is not needed to answer a person in crisis. If its log still shows `kafka_topics_not_ensured`, Kafka refuses it: check the broker.
 3. List the topics again, and check that the backlog goes down: `solace_outbox_oldest_pending_seconds`.
 
-**A topic with too few partitions.** The warning `kafka_topic_has_too_few_partitions` names the topic, and in `expected_partitions` how many it needs. No service alters a topic that exists: add the partitions by hand.
+**A topic with too few partitions.** The warning `kafka_topic_has_too_few_partitions` names the topic, and in `expected_partitions` how many it needs. No service adds partitions to a topic that exists: do it by hand.
 
 ```bash
 docker compose exec -e KAFKA_HEAP_OPTS='-Xms32m -Xmx96m' kafka kafka-topics --bootstrap-server localhost:9092 --alter --topic <name> --partitions <n>
 ```
+
+**A topic that keeps its events for too long.** Every topic with events of users keeps them for 7 days, because an erasure deletes nothing in Kafka (D-24). A service that starts gives a topic with a longer retention these 7 days, and logs `kafka_topic_retention_shortened`. The error `kafka_topic_retention_not_shortened` names the topics where that failed. The service runs all the same and crisis events are not affected, but the events of an erased account stay longer than the 7 days that we promise: tell the owner of the platform, and repair the broker. `error_type` says what it answered; `TopicAuthorizationFailedError` or `ClusterAuthorizationFailedError` means that the services may not change the settings of a topic (`AlterConfigs`). Each service tries again by itself, at the latest after 4 minutes, and writes the line again every time that it fails. So no restart is needed, and it is over when no new line comes.
 
 Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the heap size of the broker, and the two do not fit the memory limit of the container.
 
@@ -139,7 +226,7 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 
 **First checks**
 
-1. `docker compose ps kafka` and the Kafka log: is the broker healthy, and is its disk full?
+1. Kafka and its log: [does it really run](#does-it-really-run)? Is its disk full ([HostDiskUsage](#hostdiskusage))?
 2. The log of the service in the mail: look for publish errors.
 3. Kafka is healthy, but the log shows `TimeoutError` as the publish error, or `event_metrics_sample_failed` with `error_type=TopicNotFound`? Then the topic is probably missing, and no service creates it again until one restarts: go to [A Kafka topic is missing](#a-kafka-topic-is-missing).
 4. Do all services have a backlog (broker problem), or only one (that service)?
@@ -159,7 +246,7 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 
 **First checks**
 
-1. `docker compose ps notification-service`. Is `ServiceNotReady` firing for it too?
+1. `docker compose ps notification-service`. After a full disk the list can be wrong: [does it really run](#does-it-really-run)? Is `ServiceNotReady` firing for it too?
 2. Its log: slow or failing handlers, and mail relay timeouts.
 3. Is the lag going down? Query the metric twice, a minute apart.
 4. The topic is `solace.safety`? Then this lists who is waiting for a page, with the user ids:
@@ -179,7 +266,7 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 **First checks**
 
 1. `docker compose logs --since 10m notification-service`: is one message retried again and again?
-2. Are Kafka and Postgres healthy?
+2. Kafka and Postgres: [does it really run](#does-it-really-run)?
 3. Who is waiting? The events are in Kafka, so no alert is open and there is no dead letter. This lists them with the user ids, as `PUBLISHED`:
 
    ```bash
@@ -206,7 +293,15 @@ Keep the small `KAFKA_HEAP_OPTS` in both commands: without it the tool takes the
 
    Give the user ids to the on-call clinical lead by phone, never by mail. What the columns mean: [When delivery fails](crisis-escalation.md#when-delivery-fails-dlq-and-re-drive).
 3. The log of the consuming service around the time of the mail shows the event type and the error.
-4. Fix the cause, then have the message replayed or its work done by hand.
+4. Fix the cause. A row with `is_retriable` `t` is handled at its next turn, and needs nothing more. A parked one (`f`) is not tried again, and **while it is there, another dead letter of the same group sends no new alert**, only the hourly repeat. So settle each parked row. The list is of every group; without `--confirm` the other two commands only say what they would do:
+
+   ```bash
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters list --operator "<your login>"
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters send-again --id <id> --operator "<your login>" --confirm
+   docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.dead_letters close --id <id> --reason by-hand --operator "<your login>" --confirm
+   ```
+
+   Send it again once the cause is gone; close it only when its work was done by hand, for a crisis: a clinician has taken the person over. What the commands hold back and what the reasons mean: [Settle a parked dead letter](crisis-escalation.md#settle-a-parked-dead-letter).
 
 A group `outbox:<service>` is not a consumer: that service could not send the event, so it never reached Kafka and nobody received it. safety-service, orchestrator-service, therapy-service and diagnosis-service publish crisis events: for the `outbox:` group of any of them, assume an undelivered crisis page too, until step 2 shows that it is another event. The service sends the event again by itself, so the page comes late; until then only your call reaches the person. If Kafka is healthy, look first for the cause in [A Kafka topic is missing](#a-kafka-topic-is-missing).
 
@@ -228,6 +323,21 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 
 **Escalate** to the clinical lead at once. Close the case only when a clinician has acknowledged it.
 
+## NoPrimaryOnCall
+
+**Meaning.** For 2 minutes no active clinician has been on call as a primary. Nobody is missed because of this alert alone, but the next crisis page goes only to the clinicians of that patient, if they have some, to the backups and to the fallback mailbox. Metric: `solace_on_call_primaries`, which user-service counts every 30 seconds. A suspended account does not count.
+
+**First checks**
+
+1. Phone somebody who can take the calls now, and put them on call as a primary: [On-call, backup and patients](clinician-onboarding.md#3-on-call-backup-and-patients). The alert ends about 5 minutes later.
+2. Until then somebody watches the fallback mailbox (`NOTIFICATION_FALLBACK_ONCALL_EMAIL`).
+3. Who took the last one off? The answer of that request had the warning `NO_PRIMARY_ON_CALL`, and the audit trail has the row `admin_oncall_changed` with the admin. Nobody on call can delete their own account.
+4. Is this a new stack, or one that was just restored? Then nobody is on call yet: provision the clinicians, or follow [the restore runbook](backup-restore.md).
+
+An empty answer or `NaN` for `solace_on_call_primaries` means that user-service could not count, not that there is nobody: look for `on_call_cover_unknown` in its log, and ask `GET /api/v1/users/on-call-clinicians`.
+
+**Escalate** to the on-call clinical lead at once if nobody can take the calls.
+
 ## CrisisEventPublishFailures
 
 **Meaning.** The service in the mail could not hand an event to Kafka at least once within about the last hour. The event may be a crisis event. Metric: `solace_event_publish_failures_total`.
@@ -235,12 +345,14 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 **First checks**
 
 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="CrisisEventPublishFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
-2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
+2. Kafka and its log: [does it really run](#does-it-really-run)? If it does, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
-5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `docker compose up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
+5. The database: [does it really run](#does-it-really-run)? `docker compose ps` alone can call a dead one healthy. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down, nor therapy-service or diagnosis-service.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first. `up -d --force-recreate` on a running stack takes the database away before it stops them, so [stop the services in order](deploy.md#stop-the-services-in-order) before it.
 6. After a database outage, search the logs of these four services since its start, before you recreate a container (that deletes its log):
    - `safety_crisis_record_lost`, `safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_abandoned` and `orchestrator_crisis_publish_retry_full`, and in therapy-service and diagnosis-service `therapy_crisis_publish_retry_abandoned`, `therapy_crisis_publish_retry_full`, `diagnosis_crisis_publish_retry_abandoned` and `diagnosis_crisis_publish_retry_full`: each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
+   - `safety_assessment_publish_failed` in safety-service: the event of a check could not be stored. For a check at ELEVATED it is tried again until it is stored, and nobody is missed unless `safety_assessment_publish_retry_abandoned` (the service stopped first) or `safety_assessment_publish_retry_full` follows. Such a line is no lost page: the monitoring summary for the clinicians leaves a person out. Give the user id and the time to the clinical lead by phone the same day.
+   - `orchestrator_usage_event_lost` and `orchestrator_usage_events_dropped`, `therapy_intervention_event_lost`, and `orchestrator_kafka_bridge_error` or `therapy_kafka_bridge_error` with an `event_type` that begins with `session`, `message` or `intervention`: only a count for the analytics reports is lost. Nobody was to be paged for it. But the same database holds the crisis events, so go on with the other lines.
    - `safety_manual_escalation_failed` in safety-service: a person or a service has asked for a clinician and was told that it may not have worked. The line has the user id. Tell the on-call clinical lead, unless the table `crisis_alerts` has its `correlation_id` in the column `correlation_ids`.
    - **Finding none of these lines does not prove that nobody was missed.** A service writes them only when it stops in order or its queue is full. If one of these services was killed (out of memory, `docker kill`, a crash of the host) or you do not know how it stopped, treat every `safety_crisis_record_failed`, `orchestrator_crisis_event_publish_failed`, `therapy_crisis_event_publish_failed` and `diagnosis_crisis_event_publish_failed` line since the start of the outage as possibly not paged. Look for its `correlation_id` in the column `correlation_ids` of the table `crisis_alerts`. If it is not there, phone the on-call clinical lead as above.
 
@@ -271,6 +383,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 | `solace_consumer_lag` | `CrisisConsumerStalled`, `NotificationConsumerLag` | every service with an event plane |
 | `solace_outbox_oldest_pending_seconds` | `CrisisOutboxBacklog` | safety-service, for its own outbox |
 | `solace_dlq_unresolved` | `DLQUnresolved` | notification-service for `solace-group-notifications`, safety-service for `outbox:safety-service` (see the `group` label) |
+| `solace_on_call_primaries` | `NoPrimaryOnCall` | user-service |
 
 **First checks**
 
@@ -286,7 +399,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 
 **First checks**
 
-1. `docker compose ps <service>` and its log.
+1. `docker compose ps <service>` and its log. After a full disk the list can be wrong: [does it really run](#does-it-really-run)?
 2. If it is up, query `solace_readiness_check_ok{service="<service>"} == 0`. It names the failing check, for example Postgres, Redis or Kafka.
 3. Do several services fail together? Then look at the shared dependency.
 4. Is notification-service down? Then nobody is paged, and the crises that the other services find wait in Kafka. Find out who waits: with `crisis_lookup` while its container runs ([The event was never sent](crisis-escalation.md#the-event-was-never-sent)), else [with psql](crisis-escalation.md#when-no-notification-container-runs).
@@ -297,7 +410,7 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
 
 **Meaning.** One of two things happened to the service in the mail. Its process is a new one since at most 15 minutes: it hung and autoheal restarted it, it crashed and Docker restarted it, or somebody deployed it. Or one of its background tasks has ended, and autoheal is about to restart it. Metrics: `process_start_time_seconds` and `solace_background_task_up`.
 
-Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed; a hung one needs them all, so it starts again about 2 to 3 minutes after it hung, and then has to come up. When several services hang, they are restarted side by side, and none waits for another. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
+Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed; orchestrator-service gets 185 seconds, because it has more to put away. A hung one needs them all, so it starts again about 2 to 3 minutes after it hung (orchestrator-service: 4 to 5 minutes), and then has to come up. You can end that wait for orchestrator-service: when the log of autoheal says `Restarting container now` for it and the log of the service itself has stopped, the process hangs and puts nothing away any more. Then `docker compose kill orchestrator-service` lets Docker start it again at once; go on with step 5 below. When several services hang, they are restarted side by side, and none waits for another. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
 
 **A deploy or a restart by hand raises it too**, once for each service that was recreated, and it ends about 20 minutes later. Silence it for the planned time, before you start:
 
@@ -307,32 +420,32 @@ docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093
 
 **First checks**
 
-1. Was it a deploy? Then check `docker compose ps`: every service must be `healthy`. That is all.
+1. Was it a deploy? Then check `docker compose ps`: every service must be `healthy`. That is all, unless the disk was full since: then the list can call a dead service healthy ([does it really run](#does-it-really-run)?).
 2. `docker compose logs autoheal`: a line `found to be unhealthy - Restarting container now` names the container and the time. No such line: the process ended by itself, so look for the cause at the end of its log.
 3. The log of the service before the restart (`docker compose logs --since 30m <service>`): `background_task_exited` names a task that ended. If the log just stops, it hung.
 4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
 5. safety-service, orchestrator-service, therapy-service and diagnosis-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For each of these four do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
 
-Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds. The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds if the service had already got its stop signal.
+Autoheal restarts only the unhealthy app services (label `solace.autoheal`) of its own compose project, never those of a second stack on the host, and never Postgres, Redis or Kafka. It asks Docker again right before each restart, and leaves a service alone that has recovered, is stopped or paused, or got a stop signal within the last 90 seconds (orchestrator-service: 215 seconds). The log then says `leaving it alone`. A line `the restart failed` means that Docker or the proxy refused; autoheal tries again 10 seconds later, or after 90 seconds (orchestrator-service: 215) if the service had already got its stop signal.
 
-**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more: at once if there is none, else after 2 minutes at most:
+**Before you stop, remove or redeploy a service that hangs, or the whole stack while one hangs, stop autoheal.** Docker does not take back a restart that has begun: it would start the service again after your stop. This command returns when no restart is running any more: at once if there is none, else after 4 minutes at most:
 
 ```bash
 docker compose stop autoheal && docker compose stop <service>
 ```
 
-Do the same when you give a stop more time than the usual 60 seconds (`stop -t`). Afterwards look at `docker compose ps`, and start autoheal again: `docker compose up -d autoheal`.
+Do the same when you give a stop more time than usual (`stop -t`). Afterwards look at `docker compose ps` (after a full disk: does it [really run](#does-it-really-run)?), and start autoheal again: `docker compose up -d autoheal`.
 
 **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service, therapy-service, diagnosis-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
 
 ## RateLimitBackendErrors
 
-**Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metric: `solace_rate_limit_backend_errors_total`.
+**Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metrics: `solace_rate_limit_backend_errors_total`, and `solace_ws_limiter_errors_total` for the messages over a WebSocket.
 
 **First checks**
 
 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="RateLimitBackendErrors",failing="now"}`: an empty answer means no failure in the last 5 minutes.
-2. `docker compose ps redis` and its log: memory, disk, a refused password.
+2. Redis and its log ([does it really run](#does-it-really-run)?): memory, disk, a refused password.
 3. If only one service is affected, check its `REDIS_URL` (by name; never print the value).
 4. Watch the request rate for abuse: `sum by (service) (rate(solace_http_requests_total[5m]))`.
 
@@ -349,6 +462,41 @@ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`)
 3. Was a session revoked for a security reason (stolen device, password reset) before or during the failures? [Is it still happening](#is-it-still-happening) shows how to find when they were. List those accounts for the security owner.
 
 **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
+
+## LlmAnswersLost
+
+**Meaning.** The service in the mail got no usable answer from the language model 5 times or more within half an hour. Users get fixed replies instead. The crisis lexicon, the pages and the crisis resources do not need the model and go on, but the second crisis check is weaker: a crisis in words that the lexicon does not know can be missed. An LLM that is switched off on purpose does not count. Metric: `solace_llm_fallback_total`.
+
+| `reason` | Meaning |
+|---|---|
+| `setting_refused` | The model refuses a setting that we send, so no request succeeds. The log line `llm_setting_refused_by_model` names the variable and what to set. |
+| `truncated` | The reply was cut: there was no room, or a model that thinks spent it on its reasoning. |
+| `stopped` | A filter, a guardrail or a refusal of the model ended the reply. |
+| `timeout`, `provider_error` | Bedrock was too slow, or answered with an error. `diagnosis-service` waits 7 seconds at the most for a whole turn, so it can be the only one that is named: its log then has `assessment_timeout` or `symptom_extraction_timeout`. |
+| `empty_response`, `empty`, `invalid_response` | The reply had no text, or could not be read. |
+| `error` | A fault in our own code around the call. The field `error_type` in the log of the service names it. |
+| `disabled`, `not_configured`, `unavailable` | The LLM is switched off or has no model. This alert does not count them. `therapy-service` writes `unavailable` for both, and `diagnosis-service` and `personality-service` do not count it at all. |
+
+**First checks**
+
+1. Which reason, and is it one service or all? `sum by (service, reason) (increase(solace_llm_fallback_total[30m]))`.
+2. `setting_refused`: do what the line `llm_setting_refused_by_model` in the log of the service says, and restart the service. `/ready` names the setting under `llm` until a request succeeds.
+3. `truncated`: raise `BEDROCK_REASONING_TOKENS`, or set `BEDROCK_EFFORT=low` for a model that has effort levels; for `safety-service` also `LLM_ASSESSOR_MAX_TOKENS`.
+4. `timeout` and `provider_error`: the field `error_code` of the line `llm_generation_failed`, and the AWS Health Dashboard for Bedrock. A new model or a new model id needs the model check of `infrastructure/aws-staging/DEPLOY.md` (0.4).
+
+**Escalate** to the platform owner. Tell the clinical lead too when `safety-service` or `orchestrator-service` is named: until it is repaired only the lexicon looks for a crisis.
+
+## MemoryWritesFailing
+
+**Meaning.** The service in the mail could not write more than 5 messages of chats to memory-service within 15 minutes. People get their answers, and crisis pages are not affected, but these messages are missing in every later chat and in the summaries. Nothing writes them again. The mail stays `FIRING` for an hour after the last such quarter of an hour. Metric: `solace_orchestrator_memory_write_failures_total`.
+
+**First checks**
+
+1. The log of orchestrator-service: `memory_write_failed` has the `error_type`, an HTTP status or the kind of the error, and no user.
+2. `docker compose ps memory-service`, and its log at the same time. After a full disk the list can be wrong: [does it really run](#does-it-really-run)? Is [ServiceNotReady](#servicenotready) firing for it? Then work on that first.
+3. `HTTP 401` or `HTTP 403`: the two services do not know each other's keys, for example because only one of them was recreated after a rotation ([secrets runbook](secrets.md#change-a-secret-on-a-running-stack)). After an upgrade: were memory-service and orchestrator-service started together ([Upgrade](deploy.md#upgrade))?
+
+**Escalate** to the owner of memory-service the same day.
 
 ## CrisisResourcesLocaleFallback
 
@@ -386,15 +534,27 @@ Do the same when you give a stop more time than the usual 60 seconds (`stop -t`)
 
 ## Finding logs
 
-Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to Loki, which keeps them for 31 days, also after a container is replaced. The 6-year audit trail is not in these logs: it is the table `audit_events` in Postgres. The lines of postgres, kafka, redis, caddy and the monitoring containers are **not** copied (they can hold statement text or a one-time token); read those with `docker compose logs <service>`, which loses them when the container is replaced, and keeps only the last 30 MB of each service.
+Alloy copies the lines of the nine app services, `migrate` and `alertmanager` to Loki, which keeps them for 31 days, also after a container is replaced. When they need more than 6 GB (`LOKI_KEEP_MB`), the oldest go earlier, and the log of Loki says so (`keep-size`). The 6-year audit trail is not in these logs: it is the table `audit_events` in Postgres. The lines of postgres, kafka, redis, caddy and the monitoring containers are **not** copied (they can hold statement text or a one-time token); read those with `docker compose logs <service>`, which loses them when the container is replaced, and keeps only the last 30 MB of each service.
 
 Each line has two labels, `service` and `container`. Search for an id or an event name inside the line. Ask in Grafana (Explore, data source Loki), or on the host, after [Set up](#set-up):
 
 ```bash
-docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service="safety-service"} |= "safety_crisis_record_lost"' --data-urlencode since=24h --data-urlencode limit=100
+docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service="safety-service"} |= "safety_crisis_record_lost"' --data-urlencode since=24h --data-urlencode limit=1000
 # one request through all services
-docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} |= "<request id>"' --data-urlencode since=24h
+docker compose exec grafana curl -sG http://loki:3100/loki/api/v1/query_range --data-urlencode 'query={service=~".+"} |= "<request id>"' --data-urlencode since=24h --data-urlencode limit=1000
 ```
+
+**An answer holds at most `limit` lines, and does not say when others are missing.** So count them. When there are as many as `limit`, a shorter `since` shows the same newest lines again, and the oldest line that you see is no place to go on from: newer ones can be missing too. Ask for the time in parts: in the place of `since` give `start=` and `end=`, in UTC as `2026-12-25T09:30:00Z`, and make each part shorter until fewer than `limit` lines come. Only an answer that begins with `{"status":"success"` is one: an error or an empty answer does not mean that there are no lines. It often means that they were too much for one answer, more than 4 MB or more than a minute of reading: make the part shorter then too, and do not raise `limit`. In Grafana set the time range in the same way. The block in point 3 of [Before the services start again](backup-restore.md#before-the-services-start-again) does this by itself: put your own query and start into it.
+
+**Lines from more than about 2 and a half hours ago can be missing while Loki holds them only in memory**, for up to half an hour after they came: after a long stop of the stack, or when Alloy catches up after an outage. Loki also finds nothing old while it still starts. So wait for it, and have it write them to its disk before you search:
+
+```bash
+until docker compose exec -T grafana curl -fsS http://loki:3100/ready < /dev/null; do sleep 5; done
+docker compose exec -T grafana curl -fsS -X POST http://loki:3100/flush < /dev/null && sleep 10 &&
+  docker compose exec -T grafana curl -fsS http://loki:3100/metrics < /dev/null | grep -cE '^loki_ingester_(chunks_flush_failures_total|flush_queue_length) 0$' | grep -x 2 && echo "flush=done"
+```
+
+It is safe to repeat. Search only after `flush=done`. Without it Loki could not write some of the lines, since it started or just now, although `/flush` itself gives no error: `docker compose logs --tail 20 loki` says why. Make room on the disk when it is full, and only then `docker compose restart loki`, and repeat the block.
 
 A line holds user and session ids. Do not copy it into a mail, a ticket or a chat that is not meant for patient data.
 
@@ -437,9 +597,9 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
 
 **First checks**
 
-1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out), then `docker compose logs --tail 50 alloy loki`.
+1. `docker compose ps -a alloy loki docker-socket-proxy` (without `-a` a container that has stopped is left out; after a full disk ask whether it [really runs](#does-it-really-run)), then `docker compose logs --tail 50 alloy loki`.
 2. Is the disk full ([HostDiskUsage](#hostdiskusage))? Loki then still takes every line, but holds them in memory only. **Free the disk before you restart Loki or the host:** then Loki keeps what it took. After a restart with a full disk the lines since then are gone, and Alloy does not send them again. Docker writes the logs of the containers to the same disk, so lines from the time when it was full can be missing everywhere: go through step 4 in any case.
-3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|consent_claim_unavailable"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes. **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
+3. After it is back, search for the time of the outage: `{service=~".+"} |~ "crisis_record_lost|crisis_record_retry_full|publish_retry_abandoned|publish_retry_full|crisis_screen_failed|refused_message|crisis_event_not_published|crisis_event_build_failed|publish_retry_error|therapy_crisis_not_kept|therapy_user_risk_not_kept|orchestrator_risk_not_reported|user_pii_unreadable|care_team_patient_unreadable|erased_account_sessions_not_revoked|kafka_topic_retention_not_shortened|consent_claim_unavailable|erasure_not_confirmed|erasure_repeat_"` ([Finding logs](#finding-logs)). Alloy needs a few minutes to catch up, so search again after 10 minutes, and have Loki write to its disk before each search (the block that ends with `flush=done`, in the same section). **An empty answer is no proof**, also when no container was restarted or replaced. Always search the containers too: `docker compose logs --since <start of the outage> | grep -E "<the same words>"`. A line that you find may send no mail any more: do what the section of its alert says.
 4. Which lines are gone from the containers as well? This prints the time (UTC) of the oldest line that Docker still has of each service, also of one that has stopped, and nothing of the line:
 
    ```bash
@@ -545,7 +705,9 @@ If no step gives a user, tell the clinical lead so, with the time of the line, t
 1. Find the line: `{service=~".+"} |= "crisis_screen_failed"` ([Finding logs](#finding-logs)). The line holds `error_type`. In the memory service it also holds `user_id`, `session_id`, `record_id` and `lexicon_version`. In the orchestrator, therapy and diagnosis it names no user.
 2. For a line without a user, take its `request_id` and go [from the line to the person](#from-a-line-to-a-person).
 3. In the orchestrator, therapy and diagnosis the turn goes on as a crisis; check that a page went out. In the memory service the record is left out of the crisis history until it is screened again.
-4. Records that could not be screened have to be screened again once the fault is fixed.
+4. Records that the memory service could not screen are screened again by the service itself, once at each of its starts. Fix the fault, then restart it: `docker compose restart memory-service`.
+5. See what the pass did: `{service="memory-service"} |~ "crisis_rescreen_finished|crisis_rescreen_stopped|crisis_rescreen_user_failed|crisis_rescreen_record_failed"`. `crisis_rescreen_finished` ends a pass and holds its counts: `users` looked at, `unscreened` records found, of them `marked` as crisis content, `cleared`, and `left` as they were, plus `unreadable` records, `failed_records` and `failed_users`. It is done when `left`, `unreadable`, `failed_records` and `failed_users` are 0. A record stays `left` when the screen still fails on it (`crisis_screen_failed` names it), or when it is a fact whose message is gone, so that nothing can clear it. `crisis_rescreen_record_failed` names a record that could not be read again or written, and the pass goes on with the next one. For a fact this happens when any record of its session cannot be read: `memory_row_unreadable` just before it names that record (`row_id`). A restart helps only when the cause is gone, such as a database that was away or an encryption key that was missing. When the stored value itself is damaged, the fact stays as it is, and `failed_records` does not go back to 0; everything else is screened all the same. `crisis_rescreen_stopped` means that the pass broke off; restart the service again.
+6. Only the stored records are screened again. A session summary that was made during the fault keeps its crisis sentence.
 
 **Escalate** to the on-call clinical lead, and to the platform owner if more lines follow.
 
@@ -641,6 +803,17 @@ The reason `not_screened_no_message` in the same table is another case, for whic
 
 **Escalate** to the privacy owner.
 
+## KafkaRetentionNotShortened
+
+**Meaning.** A service could not give a Kafka topic the 7 days for which it may keep the events of users (`kafka_topic_retention_not_shortened`): the events of an erased account stay longer than we promise. Crisis events are not affected. Each service tries again, at the latest after 4 minutes. The mail stays `FIRING` for an hour after the last such line.
+
+**First checks**
+
+1. Find the line: `{service=~".+"} |= "kafka_topic_retention_not_shortened"` ([Finding logs](#finding-logs)). The line holds `topics` and `error_type`, and no user. Nothing leads from it to a person: it is about every erased account.
+2. Repair the broker as in [A Kafka topic is missing](#a-kafka-topic-is-missing), "A topic that keeps its events for too long". No restart is needed.
+
+**Escalate** to the platform owner, and to the privacy owner when it lasts for more than a day.
+
 ## ConsentClaimUnavailable
 
 **Meaning.** The user service could not read the consent of more than 5 users in 10 minutes (`consent_claim_unavailable`): chat is closed for everybody who signs in or refreshes. The mail stays `FIRING` while the last 10 minutes hold more than 5 such lines; a second part, `failing="now"`, needs as many and ends 5 minutes after the last one. Up to 5 lines in 10 minutes send no mail: each is one person who has to sign in or refresh again.
@@ -652,22 +825,101 @@ The reason `not_screened_no_message` in the same table is another case, for whic
 
 **Escalate** to the platform owner at once: people in need cannot chat.
 
-## HostDiskUsage
+## ErasureNotConfirmed
 
-**Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops, and no crisis can be recorded. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
-
-**A `RESOLVED` mail does not mean that there is space again.** When node-exporter stops, or can no longer measure the disk, the alert ends about 5 minutes later. Look at `df -h`, and at [NodeExporterDown](#nodeexporterdown).
+**Meaning.** A user has deleted their account more than 24 hours ago, and at least one service has not reported that it erased their data (`erasure_not_confirmed`). D-24 promises these 24 hours. User-service writes the line every 5 minutes for each such request, so the mail stays `FIRING` until it is confirmed, and for an hour after that.
 
 **First checks**
 
-1. On the host: `df -h`. How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
-2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees old images safely.
+1. Find the requests: `{service="user-service"} |= "erasure_not_confirmed"` ([Finding logs](#finding-logs)). The line holds `request_id`, the id of the erasure, and no user on purpose. Nothing leads from it to a person, and nobody has to be phoned.
+2. Which service has not reported? With the login of an admin: `GET https://auth.<DOMAIN>/api/v1/admin/erasure-requests/<request_id>`. A service with `null` is one that has not. All open ones, on the host:
+
+   ```bash
+   docker compose exec -T postgres psql -U postgres -d solace -c "SELECT r.id, r.requested_at, ARRAY(SELECT unnest(r.expected_services) EXCEPT SELECT service_name FROM erasure_service_completions WHERE request_id = r.id) AS missing FROM erasure_requests r WHERE r.status = 'fanout' ORDER BY r.requested_at"
+   ```
+3. The log of that service since the time of the request: did it get `user.deleted`, and did a store fail? Is [DLQUnresolved](#dlqunresolved) firing for its group? Then repair the cause, and send the message again as step 4 there says.
+4. After the second repeat, 23 hours after the deletion, user-service sends nothing more by itself. When the service has no dead letter to send again, give the request id and the name of the service to the engineering team: the data has to be erased there, and only the report of the service closes the request.
+
+**Escalate** to the privacy owner the same day: the promised time is over.
+
+## ErasureRepeatFailing
+
+**Meaning.** User-service repeats every erasure 1 hour and 23 hours after the deletion, for what was stored about the user in between. It has failed at least 3 times within an hour (`erasure_repeat_failed` for one request, `erasure_repeat_pass_failed` for a whole pass). The first erasure is done, but newer rows about that user stay. It tries again every 5 minutes, and one or two failures send no mail.
+
+**First checks**
+
+1. Find the lines: `{service="user-service"} |~ "erasure_repeat_(failed|pass_failed)"` ([Finding logs](#finding-logs)). The line holds `error_type`, and for one request its `request_id`. It names no user, on purpose. Nothing leads from it to a person, and nobody has to be phoned.
+2. The database and Kafka: [does it really run](#does-it-really-run)? The repeats go on by themselves when both are back.
+3. The same request at every pass, while others work: the store that fails is in the log of user-service just before the line.
+
+**Escalate** to the privacy owner if it lasts longer than a day: then [ErasureNotConfirmed](#erasurenotconfirmed) can follow.
+
+## HostDiskUsage
+
+**Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops or refuses every new row, and no crisis can be recorded. The crises that the services find then wait in their memory only. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
+
+**A `RESOLVED` mail does not mean that there is space again.** While the disk is full, a `RESOLVED` mail of any alert is worth nothing, and so is an empty answer of Prometheus: it stores no new value then, and every alert ends by itself, this one too, at 100% ([What alerting cannot see](#what-alerting-cannot-see)). This alert also ends about 5 minutes after node-exporter stopped or could no longer measure the disk ([NodeExporterDown](#nodeexporterdown)). Look at `df -h`.
+
+On the AWS host CloudWatch watches the data volume (`/var/lib/docker`) from outside, and mails at 80, 90 and 95 percent. Each of these alarms mails once.
+
+**First checks**
+
+1. On the host: `df -h`. **More than 98% full, or a service that cannot write? Go to [After a full disk](#after-a-full-disk) at once.** How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
+2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees images without a tag. Those of older releases have one: remove them as in the last step of [Upgrade](deploy.md#upgrade). Prometheus, Loki, the logs of the containers and the build cache have a cap, so what grows beside them is Postgres, its WAL or Kafka. Of Kafka look at the volume `kafka_data` too: its topics `solace.safety`, `solace.users` and `solace.audit` have no cap on their size, because a cap deletes events that nobody has read. The first two keep everything for 7 days. `solace.audit` has no limit of age either, and nothing is written to it. A topic from before this release has no cap either, only its 7 days. The largest ones, in MB: `docker compose exec kafka sh -c 'du -sm /var/lib/kafka/data/*-[0-9]* | sort -n | tail'`. One that grows fast has a sender in a loop: find it in the logs. If the disk fills meanwhile, make the volume larger.
 3. The volume `pg_wal_spool` grows after a crash of the backup agent, and while its target is full: all WAL waits there until it is shipped. See [WalArchiveStale](#walarchivestale).
 4. The disk of `BACKUP_TARGET_DIR`: old backups go by themselves after `BACKUP_RETENTION_DAYS`. Make the volume larger instead of deleting files by hand.
 
-**Never** run `docker volume prune` or `docker compose down -v`, and never delete files of Postgres or in `pg_wal_spool`: that is the database, or the only copy of its last changes.
+**Never** run `docker volume prune` or `docker compose down -v`, and never delete files of Postgres or in `pg_wal_spool`: that is the database, or the only copy of its last changes. **Never** delete files, events or topics of Kafka by hand either: `solace.safety` can hold a crisis that nobody was paged for yet, and `solace.users` an erasure that is not done.
 
 **Escalate** to the platform owner, at once if less than 10% is left or the root disk will be full within a day.
+
+### After a full disk
+
+**Tell the on-call clinical lead first:** while the disk is full no crisis is stored, and nobody is paged. **Do not stop, restart or redeploy safety-service, orchestrator-service, therapy-service or diagnosis-service:** what they could not store is in their memory only.
+
+A database or a broker that ended on the full disk does not come back when there is space again. Its restart needed the disk too, and Docker gave up. This makes room (the reserve is a file of 2 GB that is there to be deleted), stops autoheal, which could restart one of these four, and then starts what has certainly ended: first the stores, then the two services that page. It waits only for the stores: a page that goes out before user-service is ready goes to the fallback mailbox, and the clinicians are tried again. It leaves alone what runs, and also a service of which Docker does not say that it has ended: that one may still hold a crisis:
+
+```bash
+cd /opt/solace
+rm -f /var/lib/docker/solace-reserve
+df -h /var/lib/docker
+docker compose stop autoheal
+state() {
+  ID=$(docker compose ps -a -q "$1") || { echo "no answer"; return; }
+  [ -n "$ID" ] || { echo "no container"; return; }
+  SAID=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $ID) && echo "$SAID" || echo "no answer"
+}
+FIRST="postgres redis zookeeper kafka user-service notification-service loki alloy"
+for S in $(printf '%s\n' $FIRST $(docker compose config --services) | awk '!seen[$0]++'); do
+  STATE=$(state "$S")
+  case "$S $STATE" in
+    *" no container") echo "$S has no container: create it as step 2 says"; continue ;;
+    "migrate "* | *" running "*) continue ;;
+    *" exited "* | *" dead "* | *" created "* | *" restarting "*) ;;
+    *) echo "$S: Docker says '$STATE'. LEFT ALONE, it may still run"; continue ;;
+  esac
+  echo "$S does not run: starting it"
+  docker compose restart "$S"
+  case "$S" in postgres | redis | zookeeper | kafka) ;; *) continue ;; esac      # nobody waits for the others
+  for TRY in $(seq 60); do
+    case "$(state "$S")" in "running healthy" | "running ") break ;; esac
+    sleep 5
+  done
+done
+for S in $(docker compose config --services); do echo "$S $(state "$S")"; done
+```
+
+1. Is there no reserve, and `df` still shows no space? Remove the images of older releases ([Upgrade](deploy.md#upgrade), last step), or make the volume larger, and run the block again.
+2. In the list at the end every service must say `running`, and `healthy` if it has a health check; `migrate` says `exited`. `running starting` needs a few minutes more: repeat the last line of the block. `no answer`, or `LEFT ALONE` above: Docker did not say whether the service runs. Do not restart it: wait a minute, and run the block again. **`no container`:** Docker did answer, and there is nothing to wait for. That service was never created, for example because the disk became full during a start, and it holds nothing. Set `SOLACE_IMAGE_TAG` to the tag of the release (`docker compose images` shows it) and create this one alone: `docker compose up -d --no-deps --no-build <service>`. Are several missing? Take them in the order of `FIRST` in the block, and wait until Postgres and Kafka say `running healthy` before you create a service. `migrate` comes right after Postgres, also when it says `created`: `docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' $(docker compose ps -a -q migrate)` must say `exited 0` before you go on. Then run the block again. `paused`: `docker compose unpause <service>` lets it go on with what it holds. For any other one: `docker compose logs --tail 50 <service>`, repair it, and run the block again. Do not use `docker compose up -d` for one that has ended, only for `no container`: it believes that the dead one runs.
+3. Did the block start one of the four services above? Then it had ended, and what it held is lost. For all four, whether they ran or not, do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures) for the time since the disk was full. Prometheus knows nothing of that time, so read the containers:
+
+   ```bash
+   docker compose logs --since <UTC time at which the disk was full> safety-service orchestrator-service therapy-service diagnosis-service | grep -E "safety_crisis_record_failed|orchestrator_crisis_event_publish_failed|therapy_crisis_event_publish_failed|diagnosis_crisis_event_publish_failed|_lost|_abandoned|retry_full"
+   ```
+
+   Docker writes these lines to the same disk, so some can be missing: no line is no proof. Ask the clinical lead to look at the crisis alerts of that time. The lines of Loki: [LogPipelineDown](#logpipelinedown).
+4. Find what filled the disk (steps 2 and 3 above), and repair that.
+5. When `df -h /var/lib/docker` shows less than 80%, make the reserve again: `fallocate -l 2G /var/lib/docker/solace-reserve`.
 
 ## NodeExporterDown
 
@@ -675,9 +927,9 @@ The reason `not_screened_no_message` in the same table is another case, for whic
 
 **First checks**
 
-1. `docker compose ps node-exporter` and its log.
-2. `docker compose up -d node-exporter`. If it does not start, the error names the cause.
-3. Until it is back, check by hand once a day: `df -h` and `docker compose run --rm backup status`.
+1. `docker compose ps node-exporter` and its log. After a full disk the list can be wrong: [does it really run](#does-it-really-run)?
+2. `docker compose up -d node-exporter`, or `docker compose restart node-exporter` if it has ended and the list says that it runs. If it does not start, the error names the cause.
+3. Until it is back, check by hand once a day: `df -h` and `docker compose run --rm --quiet-build backup status`.
 
 **Escalate** to the platform owner if it is not back within an hour.
 
@@ -690,10 +942,10 @@ The reason `not_screened_no_message` in the same table is another case, for whic
 **First checks**
 
 1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown, and the backup may be fine. Work on that first.
-2. `docker compose run --rm backup status`: the last successes, and the reason if something is wrong.
-3. `docker compose ps pg-backup` and its log. If the container does not exist, `docker-compose.backup.yml` is missing in `COMPOSE_FILE`. If it does not start, the volume of `BACKUP_TARGET_DIR` is probably not mounted.
+2. `docker compose run --rm --quiet-build backup status`: the last successes, and the reason if something is wrong.
+3. `docker compose ps pg-backup` and its log. After a full disk the list can be wrong: [does it really run](#does-it-really-run)? If the container does not exist, `docker-compose.backup.yml` is missing in `COMPOSE_FILE`. If it does not start, the volume of `BACKUP_TARGET_DIR` is probably not mounted.
 4. Is the target full? See [HostDiskUsage](#hostdiskusage).
-5. When the cause is gone: `docker compose run --rm backup backup-now`.
+5. When the cause is gone: `docker compose run --rm --quiet-build backup backup-now`.
 
 On the first start of a new environment the alert can fire until the first backup is finished.
 
@@ -705,11 +957,25 @@ On the first start of a new environment the alert can fire until the first backu
 
 **First checks**
 
-1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown: work on that first, and use `docker compose run --rm backup status` to see whether WAL still arrives. If not, go on as for [BackupStale](#backupstale), steps 2 to 4. In a development stack the alert always fires, as described there.
+1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown: work on that first, and use `docker compose run --rm --quiet-build backup status` to see whether WAL still arrives. If not, go on as for [BackupStale](#backupstale), steps 2 to 4. In a development stack the alert always fires, as described there.
 2. Is Postgres up and archiving? The log of `pg-backup` names an archive error.
 3. Watch the disk: after a crash of the agent, or with a full target, all WAL waits in `pg_wal_spool`, and it is the only copy. Bring the agent back with `docker compose up -d pg-backup`; do not remove the volume.
 
 **Escalate** to the platform owner at once if step 1 does not explain it within 15 minutes.
+
+## PostgresCertificateExpires
+
+**Meaning.** The certificate of Postgres or the CA that signed it ends within 30 days. Both are made together, for 365 days, and no render renews them. Every client checks them (D-15): from that day on no service, migration or backup can open a new connection to the database, no crisis is stored and nobody is paged. Metric: `solace_certificate_expiry_timestamp_seconds`, which the backup agent writes every hour.
+
+**First checks**
+
+1. Which one, and when: `docker compose exec -T pg-backup cat /textfile/solace_certificates.prom`. The number is in seconds since 1970; `date -u -d @<number>` shows it as a date. `server.crt` is the one that the running Postgres uses.
+2. A `0` means that the agent could not read that certificate, not that it has ended: its log names the file. Is the file in `SOLACE_SECRETS_DIR` whole?
+3. Choose a quiet hour within the next days and [renew the certificate](secrets.md#renew-the-postgres-certificate). The stack starts again for it, so tell the on-call clinical lead first.
+
+**It is over** within about an hour and a half after the start, when the agent has written the new dates.
+
+**Escalate** to the platform owner at once if less than 3 days are left.
 
 ## AuditWriteFailures
 
@@ -718,7 +984,7 @@ On the first start of a new environment the alert can fire until the first backu
 **First checks**
 
 1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="AuditWriteFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
-2. `docker compose ps postgres` and its log: the rows go to the table `audit_events`.
+2. Postgres and its log ([does it really run](#does-it-really-run)?): the rows go to the table `audit_events`.
 3. The log of the service: `audit_write_failed` has the kind of event and of error. Note the times and the number of rows for the security owner.
 4. `unconfigured`: search all service logs for `audit_unconfigured`, and check the last deploy.
 
@@ -740,7 +1006,7 @@ On the first start of a new environment the alert can fire until the first backu
    ```
 
    Exit code 0 and `"ok": true` mean that the rows that are there fit together. The last line on stderr has the reason and `tip_seq`.
-3. `unknown_key`, or every row bad: was `AUDIT_HMAC_KEY` changed without keeping the old key as a retired one? See the [secrets runbook](secrets.md).
+3. `unknown_key`, or every row bad: was `AUDIT_HMAC_KEY` changed without keeping the old key as a retired one? See the [secrets runbook](secrets.md#rotate-the-audit-key).
 4. If only a text file says 0 (`solace_audit_chain_verify_ok{job="node"}`), the nightly job found it or could not run: read the log of that job.
 
 **Escalate** to the security owner at once if anything says broken. Treat it as tampering until it is explained. Change and delete nothing in `audit_events`, and keep the backups of the last days: they show what was there.

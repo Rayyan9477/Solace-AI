@@ -69,6 +69,7 @@ from .auth import (
     open_session,
 )
 from .domain.entities import normalize_email
+from .domain.service import NOT_ADMITTED
 from .domain.value_objects import DISPLAY_NAME_MAX_LENGTH, AccountStatus, clean_display_name
 from .infrastructure.jwt_service import identity_backend, password_mark
 from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
@@ -978,7 +979,7 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
         "link_required", user_id=existing.user_id, password_mark=password_mark(existing.password_hash))
 
 
-async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID) -> None:
+async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID | None) -> None:
     """The row of an account that Google made or of an address that it confirmed, with the codes of a registration and of
     verify-email (WS-13.F6). Waits for it a second at most: the browser is in the middle of a sign-in."""
     await bounded(audit_auth_event(
@@ -1030,6 +1031,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) 
 
     The audit row of the account is written at once: a later step can fail, and nobody need come for the code. It says
     that the address is verified too, which has no row of its own here.
+
+    An address that no operator admitted gets none (WS-14.F7), and the app hears ``account_unavailable``: the person has
+    proved the address, so the answer tells nobody else anything.
     """
     password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
     result = await svc.user_service.create_user(
@@ -1042,6 +1046,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) 
     if result.success:
         await _audit_account(AuditOutcome.SUCCESS, "account_created", action=_CALLBACK, user_id=result.user.user_id)
         return await _mark_email_verified(svc, result.user)
+    if result.error_code == NOT_ADMITTED:
+        await _audit_account(AuditOutcome.DENIED, "address_not_admitted", action=_CALLBACK, user_id=None)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This address may not register")
     if result.user_id is not None:  # the insert was begun, and its answer may be all that was lost
         await _audit_unconfirmed_account(svc, identity, result.user_id)
     return None

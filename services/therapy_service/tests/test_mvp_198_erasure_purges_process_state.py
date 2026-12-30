@@ -176,7 +176,8 @@ async def test_mvp_198_each_part_counts_what_it_purges(part) -> None:
         await orch._event_bus.publish(SessionStartedEvent.create(uuid4(), uid, uuid4(), 2))
     parts = {"planner": orch._treatment_planner, "homework": orch._homework_manager, "bus": orch._event_bus,
              "selector": orch._technique_selector, "tracker": orch._progress_tracker}
-    expected = {"planner": 1, "homework": 1, "selector": 1, "tracker": 1, "bus": 2}
+    await asyncio.sleep(0.05)  # the event of the intervention goes out behind the reply (WS-11.F7)
+    expected = {"planner": 1, "homework": 1, "selector": 1, "tracker": 1, "bus": 3}
     before = _held(orch, other)
     assert parts[part].purge_user(gone) == expected[part] and parts[part].purge_user(gone) == 0
     assert _held(orch, other) == before

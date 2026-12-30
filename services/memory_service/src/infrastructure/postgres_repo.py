@@ -37,11 +37,13 @@ from sqlalchemy import (
     Text,
     and_,
     case,
+    column,
     delete,
     func,
     insert,
     or_,
     select,
+    table,
     tuple_,
     update,
 )
@@ -94,7 +96,7 @@ session_summaries = Table(
     "session_summaries", metadata,
     Column("id", PG_UUID(as_uuid=True), primary_key=True),
     Column("user_id", PG_UUID(as_uuid=True), nullable=False),
-    Column("session_id", PG_UUID(as_uuid=True), nullable=False, unique=True),
+    Column("session_id", PG_UUID(as_uuid=True), nullable=False),  # unique per user, migration 023
     Column("session_number", Integer, nullable=False),
     Column("summary_text", Text, nullable=False),
     Column("key_topics", JSONB, nullable=False),
@@ -131,6 +133,10 @@ therapeutic_events = Table(
     Column("payload", JSON, default=dict),
     Column("retention_strength", Numeric(5, 4), default=Decimal("1.0")),
 )
+
+
+# Only listed here, by the rescreen: the identity services own it. It has no row level security.
+_users = table("users", column("id", PG_UUID(as_uuid=True)))
 
 
 # The encrypted columns of each table. ``record_metadata`` holds the envelope of its JSON text.
@@ -451,7 +457,8 @@ class PostgresRepository:
         each is left out until a turn is added to it.
         """
         self._stats["queries"] += 1
-        summary = select(session_summaries.c.id).where(session_summaries.c.session_id == memory_records.c.session_id)
+        summary = select(session_summaries.c.id).where(session_summaries.c.session_id == memory_records.c.session_id,
+                                                       session_summaries.c.user_id == user_id)
         covered = summary.where(or_(~memory_records.c.is_safety_critical,
                                     memory_records.c.created_at <= session_summaries.c.session_date)).exists()
         is_crisis = func.bool_or(memory_records.c.is_safety_critical)
@@ -500,11 +507,12 @@ class PostgresRepository:
             return result.rowcount > 0
 
     async def store_session_summary(self, summary_data: dict[str, Any]) -> UUID:
-        """Store the summary of a session, replacing the one it already has.
+        """Store the summary of a user's session, replacing the one it already has.
 
         A replaced row keeps its own ``id`` and ``created_at``; the returned id is then not its id.
-        ``key_topics`` is stored empty (minimum necessary: nothing reads it). A session id that
-        belongs to another user is refused by row level security.
+        ``key_topics`` is stored empty (minimum necessary: nothing reads it). The session id is the
+        client's own label, so a summary is one user's and one session's: two users with the same id
+        each have their own.
         """
         self._stats["inserts"] += 1
         summary_id = summary_data.get("summary_id", uuid4())
@@ -520,7 +528,7 @@ class PostgresRepository:
             "retention_strength": 1.0, "created_at": now, "updated_at": now,
         }))
         stmt = stmt.on_conflict_do_update(
-            index_elements=[session_summaries.c.session_id],
+            index_elements=[session_summaries.c.user_id, session_summaries.c.session_id],
             set_={name: stmt.excluded[name] for name in (
                 "session_number", "summary_text", "key_topics", "message_count", "duration_minutes",
                 "session_date", "retention_strength", "updated_at", "encryption_key_id")},
@@ -606,6 +614,64 @@ class PostgresRepository:
             if isinstance(found, list):
                 codes.update(code for code in found if isinstance(code, str) and code in CATEGORIES)
         return sorted(codes), latest
+
+    async def get_user_ids(self, *, after: UUID | None, limit: int) -> list[UUID]:
+        """The next ``limit`` user ids after ``after``, in order."""
+        stmt = select(_users.c.id).order_by(_users.c.id).limit(limit)
+        if after is not None:
+            stmt = stmt.where(_users.c.id > after)
+        async with self.session() as session:
+            return [row[0] for row in (await session.execute(stmt)).fetchall()]
+
+    async def get_safety_critical_records(
+            self, user_id: UUID, *, after: UUID | None, limit: int,
+    ) -> tuple[list[dict[str, Any]], int, UUID | None]:
+        """One page of the user's safety-critical records, the archived ones included, in id order.
+
+        Returns the readable rows, how many could not be read (each is logged), and the id to continue after,
+        None at the end. Only the rows of the acting user are visible.
+        """
+        stmt = select(memory_records).where(and_(memory_records.c.user_id == user_id,
+                                                 memory_records.c.is_safety_critical))
+        if after is not None:
+            stmt = stmt.where(memory_records.c.id > after)
+        async with self.session() as session:
+            found = (await session.execute(stmt.order_by(memory_records.c.id).limit(limit))).fetchall()
+        rows: list[dict[str, Any]] = []
+        for row in found:
+            try:
+                rows.append(self._opened(memory_records, row))
+            except Exception:  # noqa: S112 - _opened has logged the row and the type
+                continue
+        return rows, len(found) - len(rows), found[-1]._mapping["id"] if len(found) == limit else None
+
+    async def rewrite_crisis_mark(self, record: MemoryRecordProtocol) -> bool:
+        """Store the crisis mark of a screened record: the flag, the retention and the metadata, sealed again.
+
+        The content is sealed again too, as one key id stands for both. Nothing is inserted: a record that
+        has been erased meanwhile stays erased.
+        """
+        self._stats["updates"] += 1
+        row = self._sealed(memory_records, {
+            "user_id": record.user_id, "content": record.content,
+            "record_metadata": json.dumps(record.metadata, default=str)})
+        del row["user_id"]
+        async with self.session() as session:
+            result = await session.execute(update(memory_records).where(and_(
+                memory_records.c.id == record.record_id, memory_records.c.user_id == record.user_id,
+            )).values(**row, is_safety_critical=record.is_safety_critical,
+                      retention_category=record.retention_category,
+                      importance_score=float(record.importance_score), updated_at=datetime.now(UTC)))
+            return result.rowcount > 0
+
+    async def get_summary_totals(self, user_id: UUID) -> tuple[int, datetime | None]:
+        """How many sessions of the user have a summary, and the date of the earliest."""
+        self._stats["queries"] += 1
+        async with self.session() as session:
+            row = (await session.execute(select(
+                func.count(session_summaries.c.id), func.min(session_summaries.c.session_date),
+            ).where(session_summaries.c.user_id == user_id))).fetchone()
+        return (0, None) if row is None else (int(row[0]), row[1])
 
     async def store_therapeutic_event(self, event_data: dict[str, Any]) -> UUID:
         """Refused: it has no caller and would store the title and description in clear text."""

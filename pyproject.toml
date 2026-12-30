@@ -23,6 +23,12 @@ classifiers = [
 # compiled into the hash-pinned requirements.lock / requirements-dev.lock (WS-01.2, D-16).
 dependencies = []
 
+[tool.uv]
+# WS-01.F6: `uv pip compile` leaves these two out of both locks. orjson has a CRITICAL without a fix, and langgraph-sdk one
+# whose fix langgraph 1.0 does not take. Nothing of ours uses them: langsmith and bm25s fall back to the standard library,
+# and only langgraph's RemoteGraph and PostgresStore, which we do not use, need them.
+override-dependencies = ["orjson ; python_version < '3'", "langgraph-sdk ; python_version < '3'"]
+
 [tool.black]
 line-length = 100
 target-version = ['py312']

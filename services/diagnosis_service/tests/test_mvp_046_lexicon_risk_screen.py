@@ -275,7 +275,10 @@ async def test_mvp_047_timeout_keeps_the_screen_and_reports_degraded() -> None:
     svc._active_sessions[start.session_id].phase = DiagnosisPhase.ASSESSMENT  # the phase of the request is ignored
     result = await asyncio.wait_for(_assess(svc, uid, start.session_id, ELEVATED, existing_symptoms=[known]),
                                     timeout=2.0)
-    assert result.phase is DiagnosisPhase.ASSESSMENT and result.extracted_symptoms == [known]
+    assert result.phase is DiagnosisPhase.ASSESSMENT
+    # What step 1 has found in the message, as after a whole turn, and not the list of the client (WS-15.F7).
+    assert [s.name for s in result.extracted_symptoms] == ["depressed_mood", "hopelessness"]
+    assert result.symptoms_from_client is False
     screen = screen_diagnosis_message(ELEVATED)
     assert result.degraded == ["reasoning_timeout"] and "reasoning_timeout" not in result.safety_flags
     assert result.risk_level == screen.level is CrisisLevel.ELEVATED

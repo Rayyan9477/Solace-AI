@@ -17,6 +17,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -241,13 +242,15 @@ class SessionSummary(ClinicalBase):
 
     __tablename__ = "session_summaries"
     __phi_fields__: ClassVar[list[str]] = ["summary_text", "progress_notes"]
+    # two people can use the same session label, so an id is unique only for its person (migration 023)
+    __table_args__ = (Index("uq_session_summaries_user_session", "user_id", "session_id", unique=True),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, nullable=False,
     )
 
     session_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), nullable=False, index=True, unique=True,
+        UUID(as_uuid=True), nullable=False, index=True,
         comment="Source session ID (cross-service reference)"
     )
     session_number: Mapped[int] = mapped_column(Integer, nullable=False)

@@ -2,9 +2,9 @@
 
 The one shared definition of crisis-screening text normalization, the risk categories,
 max-only risk fusion (MVP-030, D-05), crisis lexicon v1 and ``screen_text`` (D-05 provisional),
-the per-locale versioned crisis resources (D-29) and the ``escalation_reason`` format (IF-06,
-crisis-review F10). No I/O at import; the lexicon file is read once, on the first ``screen_text``
-or ``load_lexicon`` call, and cached.
+the per-locale versioned crisis resources (D-29), the ``escalation_reason`` format (IF-06,
+crisis-review F10) and the published score bands of the questionnaires (WS-15.F7). No I/O at import;
+the lexicon file is read once, on the first ``screen_text`` or ``load_lexicon`` call, and cached.
 """
 
 from .escalation_reason import ESCALATION_REASON_PATTERN, format_escalation_reason, parse_escalation_reason
@@ -26,6 +26,7 @@ from .resources import (
     served_locale,
     supported_locales,
 )
+from .score_bands import SCORE_BANDS, band_of, score_band
 from .screen import ScreenResult, screen_text
 
 __all__ = [
@@ -58,4 +59,8 @@ __all__ = [
     "ESCALATION_REASON_PATTERN",
     "format_escalation_reason",
     "parse_escalation_reason",
+    # Score bands of the questionnaires
+    "SCORE_BANDS",
+    "band_of",
+    "score_band",
 ]

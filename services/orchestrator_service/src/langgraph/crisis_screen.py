@@ -24,6 +24,7 @@ from solace_clinical import (
     normalize_text,
     screen_text,
 )
+from solace_clinical.lexicon import load_lexicon
 from solace_common.enums import CrisisLevel
 from solace_common.peer_http import peer_limits
 from solace_security.service_auth import service_auth_headers
@@ -79,6 +80,46 @@ def screen_local(text: str) -> ScreenResult:
             negated_rule_ids=(),
             lexicon_version=LEXICON_VERSION,
         )
+
+
+# How much of each message, next to the border of the two, is read together: the lexicon needs time for each character.
+_ACROSS_CHARS = 500
+# Words that say nothing, in place of the one message or the other.
+_NOTHING_BEFORE = ("okay so", "the weather and")
+_NOTHING_AFTER = ("and the weather", "so okay")
+
+
+def screen_across(first: str, second: str) -> ScreenResult | None:
+    """
+    What two messages say only together: a sentence that was sent in two parts. None when that is nothing.
+
+    A rule counts when it matches the two joined with a space and needs both of them: not one of them alone, and not one
+    of them beside words that say nothing. An ordinary message often stays below a rule only because its sentence ends
+    there. Provisional, for the clinician (docs/CLINICAL-VALIDATION.md 11.10). Never raises.
+    """
+    if len(first) > _ACROSS_CHARS:
+        first = first[-_ACROSS_CHARS:].partition(" ")[2]
+    if len(second) > _ACROSS_CHARS:
+        second = second[:_ACROSS_CHARS].rpartition(" ")[0]
+    both = screen_local(f"{first} {second}")
+    needed = set(both.rule_ids)
+    for text in (first, second, *(f"{nothing} {second}" for nothing in _NOTHING_BEFORE),
+                 *(f"{first} {nothing}" for nothing in _NOTHING_AFTER)):
+        if not needed:
+            return None
+        needed.difference_update(screen_local(text).rule_ids)
+    if SCREEN_ERROR_RULE_ID in needed:
+        return both
+    rules = [rule for rule in load_lexicon().rules if rule.id in needed]
+    if not rules:
+        return None
+    return ScreenResult(
+        level=max_level(*(rule.level for rule in rules)),
+        categories=frozenset(rule.category for rule in rules),
+        rule_ids=tuple(sorted(rule.id for rule in rules)),
+        negated_rule_ids=(),
+        lexicon_version=both.lexicon_version,
+    )
 
 
 # Everything that releases a match is in the closed lists below. A phrase counts only when it is complete and then ends;
@@ -265,6 +306,14 @@ class RemoteCheck:
     risk_score: float | None
     detection_layer: int | None
     requires_escalation: bool
+    degraded: tuple[str, ...] = ()
+    # The service knows of a crisis of the person not long ago (D-06): then the reply shows the resources. It is a reason
+    # to show them and never one to stop, so an older service, or a check without an answer, changes nothing.
+    in_crisis_watch: bool = False
+
+
+# What an answered check can say that it did without. Only a code of this list goes on: an answer is a peer's text.
+_LOST_LAYER_CODES = ("safety_llm_unavailable",)
 
 
 def failed_check(status: Literal["timeout", "error", "unauthorized"]) -> RemoteCheck:
@@ -297,7 +346,7 @@ def _read_answer(answer: Any) -> RemoteCheck | None:
     level = _read_level(answer) if isinstance(answer, dict) else None
     if level is None:
         return None
-    categories, layer = answer.get("categories"), answer.get("detection_layer")
+    categories, layer, lost = answer.get("categories"), answer.get("detection_layer"), answer.get("degraded")
     return RemoteCheck(
         status="ok",
         level=level,
@@ -306,6 +355,8 @@ def _read_answer(answer: Any) -> RemoteCheck | None:
         risk_score=_read_score(answer.get("risk_score")),
         detection_layer=layer if type(layer) is int and 1 <= layer <= 4 else None,
         requires_escalation=answer.get("requires_escalation") is True,
+        degraded=tuple(code for code in _LOST_LAYER_CODES if isinstance(lost, list) and code in lost),
+        in_crisis_watch=answer.get("in_crisis_watch") is True,
     )
 
 
@@ -422,7 +473,7 @@ def fuse_screen(local: ScreenResult, remote: RemoteCheck | None) -> IngressScree
         detection_layer=layer,
         confidence=deciding.confidence,
         signals=fused,
-        degraded=() if remote is None else _DEGRADED_CODES[remote.status],
+        degraded=() if remote is None else (*_DEGRADED_CODES[remote.status], *remote.degraded),
         local=local,
         remote=remote,
     )
@@ -498,6 +549,7 @@ __all__ = [
     "max_level",
     "primary_category",
     "risk_rank",
+    "screen_across",
     "screen_local",
     "screen_message",
     "screen_reply",

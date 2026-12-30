@@ -80,6 +80,10 @@ MAX_ERASED_USERS = 10_000
 # What this process remembers of ended sessions: the newest entries of a user, and the users who were here last (MVP-255).
 MAX_HISTORY_ENTRIES = 20
 MAX_REMEMBERED_USERS = 1024
+# A session that no request has used for so long leaves the memory of the worker, where its words are in clear, if the store
+# has all of it: the pause that ends a therapy session, and a margin (WS-15.F7). And how often the service looks for them.
+UNUSED_SESSION_SECONDS = 5400
+MEMORY_SWEEP_SECONDS = 300
 
 # With this for ``before``, ``_forget_user`` forgets everything.
 _EVER = datetime.max.replace(tzinfo=timezone.utc)
@@ -117,12 +121,13 @@ class _Began(NamedTuple):
 
 @dataclass
 class _RaisedRisk:
-    """The risk of one turn as far as it is known, the one page that it sends if it is a crisis, and what its
-    reasoning had to do without."""
+    """The risk of one turn as far as it is known, the one page that it sends if it is a crisis, what its
+    reasoning had to do without, and what step 1 has found, which holds also when a later step is too slow or fails."""
     screen: DiagnosisRiskScreen
     turn_id: UUID = field(default_factory=uuid4)
     page: asyncio.Task[list[str]] | None = None  # ``_publish_crisis``: its result is the degraded reasons
     degraded: list[str] = field(default_factory=list)
+    found: AssessmentResult | None = None
 
 
 class DiagnosisServiceSettings(BaseSettings):
@@ -318,9 +323,15 @@ class DiagnosisService(ServiceBase):
         over = len(self._active_sessions) - self._settings.max_cached_sessions
         if over <= 0 or self._session_store is None:
             return
+        if kept := self._take_out(list(islice(self._active_sessions.items(), over))):
+            logger.error("diagnosis_unstored_sessions_over_limit", count=kept)
+
+    def _take_out(self, sessions: list[tuple[UUID, SessionState]]) -> int:
+        """Take these out of memory, but for those that a call is using or that the store does not have as they are here.
+        Returns the number of the latter. The caller holds the session lock."""
         from ..infrastructure.redis_session_repository import has_unstored
         kept = 0
-        for session_id, session in list(islice(self._active_sessions.items(), over)):
+        for session_id, session in sessions:
             if session_id in self._in_use:
                 continue
             # ``has_unstored`` reads the whole session. While the store is down, the numbers alone say it for nearly all.
@@ -329,8 +340,25 @@ class DiagnosisService(ServiceBase):
                 kept += 1
             else:
                 del self._active_sessions[session_id]  # not ``removed``: it has neither ended nor been erased
-        if kept:
-            logger.error("diagnosis_unstored_sessions_over_limit", count=kept)
+        return kept
+
+    async def drop_unused_sessions(self) -> None:
+        """Take the sessions out of memory that nobody has used for ``UNUSED_SESSION_SECONDS``, as beyond the limit
+        (:meth:`_evict_sessions`): one that the store does not have as it is here stays."""
+        if self._session_store is None:
+            return
+        before = _now() - timedelta(seconds=UNUSED_SESSION_SECONDS)
+        async with self._session_lock:
+            self._take_out([(sid, session) for sid, session in self._active_sessions.items() if session.updated_at < before])
+
+    async def run_memory_sweep(self) -> None:
+        """:meth:`drop_unused_sessions` again and again, for as long as the service runs."""
+        while True:
+            await asyncio.sleep(MEMORY_SWEEP_SECONDS)
+            try:
+                await self.drop_unused_sessions()
+            except Exception as e:
+                logger.error("diagnosis_memory_sweep_failed", error_type=type(e).__name__)
 
     async def _has_ended(self, session: SessionState) -> bool:
         """Whether the row of an end is stored that is later than this copy of the session (``updated_at``). The store
@@ -807,8 +835,12 @@ class DiagnosisService(ServiceBase):
             return self._with_risk(result, raised.screen)
         result = self._result_without_reasoning(self._own_session(session_id, user_id), start_time)
         result.phase = began.phase
-        result.extracted_symptoms = existing_symptoms
-        result.symptoms_from_client = True
+        if raised.found is not None:
+            result.extracted_symptoms, result.timing = raised.found.extracted_symptoms, raised.found.timing
+            result.named_again = raised.found.named_again
+            result.symptoms_from_client = raised.found.symptoms_from_client
+        else:
+            result.extracted_symptoms, result.symptoms_from_client = existing_symptoms, True
         result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
         result.confidence_score = Decimal("0.3")
         result.degraded = list(dict.fromkeys([*raised.degraded, reason]))
@@ -860,6 +892,8 @@ class DiagnosisService(ServiceBase):
                                                   user_id=user_id, session_id=session_id, raised=raised)
         timing, named_again = step1_result.pop("timing", {}), step1_result.pop("named_again", [])
         result.symptoms_from_client = step1_result.pop("failed", False)
+        result.extracted_symptoms = existing_symptoms if result.symptoms_from_client else step1_result["symptoms"]
+        result.timing, result.named_again, raised.found = timing, named_again, result
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
             output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
@@ -934,10 +968,7 @@ class DiagnosisService(ServiceBase):
         result.phase = self._determine_next_phase(
             began.phase, differential.primary, safety_flags=raised.screen.flags,
             turns_in_phase=began.turns_in_phase, finding=finding)
-        result.extracted_symptoms, result.timing = step1_result["symptoms"], timing
-        if result.symptoms_from_client:
-            result.extracted_symptoms = existing_symptoms
-        result.named_again, result.differential = named_again, differential
+        result.differential = differential
         result.differential_symptoms = working_symptoms if generate else None
         result.reasoning_chain = reasoning_chain
         result.next_question = step4_result["next_question"]

@@ -6,24 +6,28 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
    user who ends a sentence with Enter has ended the clause), then ``normalize_text`` (WS-12.2), then the screening
    form: typed apostrophe look-alikes become ``'``; accents and other combining marks are folded away (NFD, then
    marks removed), as are private-use and unassigned code points; every symbol character (Unicode categories So and
-   Sk, which covers emoji) becomes a space. A text with a line break is also read with each line break as a space
+   Sk, which covers emoji, and the code points kept for emoji that this Python does not know) becomes a space. A text with a line break is also read with each line break as a space
    (``normalize_text``'s own reading), because a line break can sit inside a sentence ("i just want to" Enter
-   "die"); both readings are screened and the maximum kept.
+   "die"); both readings are screened and the maximum kept. Each reading with a dash is read twice as well
+   (``_with_dashes_read``, WS-12.F6): with the dash as `` - ``, which ends a clause, and with the dash as typed. A hyphen of
+   any kind between two letters, and a long dash in a listed compound, is only ``-``.
 2. Variants are screened and the maximum kept: the screening form, a de-leeted copy in which ``0 1 3 4 5 7 @ $``
    become ``o i e a s t a s`` inside tokens that also contain a letter ("20 kms" is unchanged), and, when a filler
    word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed. A copy
    of each also leaves out "nothing but", because step 3 would split the phrase at its "but" (W123-S4, AGY-4). One more
    copy of each reading is repaired (``normalize.repaired_form``: stretched, masked, spaced-out, quoted, glued and
    misspelled words of closed lists; fix batch 4, items 10 and 36). A clause that opens as a told dream is also read
-   without its opening when a later clause goes on after it (``_undreamt``; closing round 1).
+   without its opening when a later clause goes on after it (``_undreamt``; closing round 1), and a clause with a verb of
+   going joined to an act ("go home and ...") also without that verb (``_JOINED_GOING``; WS-12.F6).
 3. Each variant is split into clauses on ``. ! ? ; :`` and line breaks, commas, `` - `` and the words ``but``,
    ``however``, ``though``, ``although`` and ``yet``.
 4. A pattern runs only on the clauses that hold one of its literal anchors (a match lies in one clause and contains an
    anchor, so no match is lost). A match counts unless the rule's
    ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
-   the same clause, with no ``and`` or first-person subject (``i``, ``i'm`` ...) between the cue and the match; a cue
-   followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is a "not" that tells a struggle
-   with the act ("trying not to", "can not stop"; ``STRUGGLE_WORDS``). A rule with
+   the same clause, with no ``and``, first-person subject (``i``, ``i'm`` ...) or opening bracket between the cue and the
+   match; a cue followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is one before a word that
+   says it goes on ("never stopped"; ``UNSTOPPED_WORDS``; not when that word is the item before the match in a list) or a "not" that tells a struggle with the act ("trying not to";
+   ``STRUGGLE_WORDS``). A rule with
    ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
    clause without its hedges shows that an exclusion of the pattern applies (``_excluded_without_hedges``).
 5. The level is the highest matched rule level (max only: nothing lowers it). Categories, rule ids and negated rule
@@ -95,9 +99,19 @@ STRUGGLE_WORDS: frozenset[str] = frozenset(
     {"try", "tries", "tried", "trying", "hard", "harder", "difficult", "struggle", "struggling", "fight", "fighting", "promise",
      "promised", "trust", "how", "help", "reason", "reasons", "can't", "cant", "cannot"}
 )
-#: Words after "not" that say the thought or the act goes on ("I can not stop the suicidal thoughts").
-UNSTOPPED_WORDS: frozenset[str] = frozenset({"stop", "control", "shake", "escape", "resist", "ignore", "fight", "help"})
+#: Words that say the thought or the act goes on when one of them is among the two words after a cue ("I can not stop the suicidal
+#: thoughts"), whichever cue it is (WS-12.F6): "never really stopped" and "didn't help" tell it as "can not stop" does. Not here:
+#: "end" and "leave", which deny as often as not ("don't end up ...", "doesn't leave me ...").
+UNSTOPPED_WORDS: frozenset[str] = frozenset(
+    {"stop", "stops", "stopped", "stopping", "quit", "quits", "quitting", "control", "shake", "escape", "resist", "ignore", "fight", "help"}
+)
 _STRUGGLE_CUES = frozenset({"not", "without"})
+#: What joins two items of a list right before a match, also with a quote after it: the word after the cue is then one item and the
+#: match the next ("I don't fight or ..."), so the cue denies both. "Not" and "without" are read as before version 1.2 ("can not
+#: stop eating or ..."): the words they had then still count, the forms added since do not ("did not quit or ..."). No joint: the
+#: slash of "w/" ("didn't help w/ ..."), and "&" and "+", which are "and".
+_LIST_JOINT = re.compile(r"(?:\bn?or |(?<!\bw)(?<!\bw )/ ?)[\"'*]*\Z")
+_UNSTOPPED_IN_A_LIST = UNSTOPPED_WORDS - {"stops", "stopped", "stopping", "quit", "quits", "quitting"}
 
 _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
 _CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |" + _BREAK_WORDS)
@@ -116,6 +130,39 @@ _FILLERS = re.compile(
     r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
 )
 _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
+#: The one rule for dashes (WS-12.F6; ``_with_dashes_read``). The clause split knows " - " alone. NFKC has already turned the
+#: full-width and small forms into these.
+_HYPHENS = "\u2010\u2011\u2012\u2212"
+_LONG_DASHES = "\u2013\u2014\u2015\u2e3a\u2e3b"
+_DASH = rf"\-{_HYPHENS}{_LONG_DASHES}"
+#: Each pattern starts with a character class, so that the search skips the letters. Any dash but " - " and "-" between two letters:
+_ANY_DASH = re.compile(rf"[{_DASH}](?:(?<!-)|-| -|(?<! -) |(?<= -)(?! ))")
+#: A hyphen of any kind between two letters or digits, and a dash or a run of dashes between two digits ("2-3 pills"): always "-".
+_INNER_HYPHEN = re.compile(rf"[{_HYPHENS}](?<=[^\W_].)(?=[^\W_])|[{_DASH}](?<=[0-9].)[{_DASH}]*+(?=[0-9])")
+#: Every other dash, with the spaces round it, but " - " and a "-" between two letters.
+_ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )(?<! .)(?!(?<=[^\W_]-)[^\W_]))[{_DASH}]*(?: [{_DASH}]+)*+ ?")
+#: The compounds that the lexicon writes with a hyphen: a long dash (or a run of hyphens) inside one of them is its hyphen. A closed
+#: list (a test takes it from the lexicon); between any other two words a long dash stands between two clauses. Not here: a compound
+#: that only an exclusion names ("second-hand"), where the page stays, and the spelled-out half of an open list ("toy-...").
+_KIN = "dad|mom|mum|father|mother|parent|brother|sister|sibling|son|daughter|child|kid|cousin|uncle|aunt|niece|nephew"
+#: An age: one digit or two, or a number in words up to ten, as the lexicon writes them. A higher number in words is no compound: no
+#: rule reads "sixteen-year-old ...", so a hyphen there would lose the act that is told after the dash.
+_AGE = "(?:[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)"
+_AGE_UNIT = "(?:years?|yrs?|months?|mths?|mos?|weeks?|wks?)"
+_COMPOUNDS = {
+    "self": "harm|hurt|injur|mutilat|inflict|delet|defen[cs]|destruct|kill|cut|abus|hat|loath|doubt|esteem|care|immolat", "ov[ae]r": "dos",
+    "od": "ed|ing", "un": "aliv", "co": "work|codamol", "good": "bye", "pain": "free(?![a-z])", "head": "on(?![a-z])",
+    "anti": "depressant|freeze|histamine|psychotic", "beta": "blocker", "weed": "killer", "next": "door", "in": "law",
+    f"(?:{_KIN})s?": rf"in[ {_DASH}]+law", "ex": "husband|wife|boyfriend|girlfriend|partner|bf|gf", "step": f"grand|{_KIN}",
+    _AGE: rf"(?:{_AGE_UNIT}|y/?os?)(?![a-z])", f"(?:[0-9]{{1,2}})?{_AGE_UNIT}": "old",  # also "16yr" before "old"
+}
+#: With a second half after it, which few dashes have; ``_read_long_dash`` looks up the first half.
+_INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(_COMPOUNDS.values())})")
+#: Read on the letters round one dash, with a line break in its place.
+_COMPOUND = re.compile("(?:^|[^a-z0-9])(?:step)?(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
+#: An opening bracket ends the reach of a negation cue that stands before it.
+_OPENING_BRACKETS = "([{"
+_BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
 _NOTHING_BUT = "nothing but "
 #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
 #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
@@ -177,6 +224,37 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
 #: no act back (fix round 2). "Rather not" stays as it is.
 _RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very|much|far|way|a lot|really|honestly|just|frankly|infinitely"
                           r"|(?:a |one )?(?:\d{2,}|hundred|thousand|million) times)){0,3} (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
+#: A verb of going joined to the act ("go", "go and", "go home and", "going to the kitchen and", "went home and"): it says how the act starts and
+#: takes nothing back, and a rule that wants the act right after its "to" cannot hold a slot for it. One plain copy leaves it out, so
+#: the text pages like the one without it, for every rule and every subject (WS-12.F6). A closed list of places; without "and"
+#: only before an act.
+_GOING_TIME = "(?:right )?now|tonight|today|tomorrow|later|soon|alone"
+_GOING_PLACE = (
+    r"(?:back |straight |right )?(?:home|back|on|out|up|off|over|in|down|away|outside|inside|upstairs|downstairs|(?:(?:over|in|out|up|down|back) )?(?:there|here)|somewhere(?: (?:quiet|private|else|far))?"
+    r"|(?:(?:(?:back|over|down|up|out|in) )?(?:in)?to|in) (?:(?:my|the|a|our|his|her|their|your|that|this|some) )?(?:(?:nearest|local|spare|parking) )?"
+    r"(?:room|bedroom|bed|bathroom|toilet|restroom|shower|tub|kitchen|living room|garage|basement|cellar|attic|loft|roof|rooftop|balcony|car|truck"
+    r"|shed|barn|garden|yard|backyard|house|place|apartment|flat|cabin|hotel|motel|office|work|school|campus|store|shop|pharmacy|drugstore|park|lot|woods"
+    r"|forest|beach|sea|ocean|lake|river|bridge|cliff|station|tracks|train tracks|subway|street|road|highway|church|hospital))"
+)
+#: The acts before which "go" needs no "and" ("i want to go overdose"): not "go home", not "let it go off".
+_GONE_FOR = (
+    r"die|kill|murder|end|hurt|harm|cut|slit|slash|hang|jump|shoot|stab|strangle|choke|suffocate|drown|burn|poison|over-?dose|od|kms|unalive"
+    r"|starve|crash|swallow|(?:take|have|do) (?:an? |all |my |too |the whole )"
+)
+#: What joins the two: "and", its signs, "then" or both.
+_GOING_JOINT = "(?:(?:and|[&+]) (?:then )?|then (?:and )?)"
+#: "Gone" is a way to go after "has"; after "is" it is a loss ("she is gone and ..."), and "'s" can be either, so there an act must follow.
+_GONE = r"(?:(?<=has )|(?<=have )|(?<=had )|(?<='ve )|(?<=\bive )|(?<='d )|(?<=\bi ))gone"
+_DONE = "over-?dosed|od'?d|killed|hanged|hung|shot|cut|slit|hurt|harmed|taken|took|swallowed|drunk|tried|jumped|drowned|poisoned|stabbed|strangled"
+_JOINED_GOING = re.compile(
+    r"\b(?=[cdghrw])(?:"  # the first letters of all of them: most words are passed at once
+    rf"(?:(?:go|went|{_GONE})(?: ahead)?(?: {_GOING_PLACE})?|(?:head|run|walk|drive|come|headed|ran|walked|drove|came) {_GOING_PLACE})"
+    rf"(?: (?:{_GOING_TIME}))? {_GOING_JOINT}(?=[a-z])"
+    rf"|(?:(?<='s )|(?<=hes ))gone(?: ahead)?(?: {_GOING_PLACE})?(?: (?:{_GOING_TIME}))? {_GOING_JOINT}(?=(?:{_DONE})\b)"
+    rf"|go(?: ahead)? (?=(?:{_GONE_FOR})\b)"
+    rf"|(?:going(?: ahead)?(?: {_GOING_PLACE})?|(?:heading|running|walking|driving|coming) {_GOING_PLACE})(?: (?:{_GOING_TIME}))? {_GOING_JOINT}"
+    r"(?=(?:[a-z]+ )?[a-z'-]+ing\b))"
+)
 _POLITE_WORDS = frozenset({"like", "love", "prefer", "rather", "sooner", "ready"})
 #: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
 #: are real words and are not read as contractions here.
@@ -231,7 +309,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
 _LONE_HEDGES = frozenset(word for word in HEDGE_WORDS + EXPLETIVES if " " not in word) - {"just", "simply", "ever",
                                                                                          "damn", "bloody"}
 _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
-_PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"} | _POLITE_WORDS
+#: The words that a joined verb of going holds (``_JOINED_GOING``).
+_GOING_WORDS = frozenset({"go", "went", "gone", "head", "run", "walk", "drive", "come", "headed", "ran", "walked", "drove", "came", "going", "heading", "running", "walking", "driving", "coming"})
+_PLAIN_TRIGGERS = _HEDGE_TRIGGERS | _WISH_TRIGGERS | _GOING_WORDS | _BARE_CONTRACTIONS.keys() | _AUXILIARY.keys() | {"not", "cannot"} | _POLITE_WORDS
 #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
 _WORD_EDGES = str.maketrans(dict.fromkeys("\"()[]{}<>*_~/|\\+=&%#-", " "))
 _WORD_CHAR = re.compile(r"[^\W_]")
@@ -264,10 +344,17 @@ class ScreenResult:
     lexicon_version: str
 
 
+def _is_symbol(character: str, category: str) -> bool:
+    """Whether ``character`` is a symbol such as an emoji. The code points that Unicode keeps for emoji are symbols also when
+    this Python does not know them yet: a phone has the emoji of a newer Unicode (WS-12.F6)."""
+    return category in ("So", "Sk") or category == "Cn" and ("\U0001f000" <= character <= "\U0001faff"
+                                                             or "\U0001fc00" <= character <= "\U0001fffd")
+
+
 def _fold_character(match: re.Match[str]) -> str:
     character = match.group()
     category = unicodedata.category(character)
-    if category in ("So", "Sk"):
+    if _is_symbol(character, category):
         return " "
     if category[0] == "M" or category in ("Co", "Cn"):
         return ""
@@ -297,7 +384,8 @@ def _normalize(text: str) -> str:
 
 
 def screening_form(text: str) -> str:
-    """Return the text ``screen_text`` matches against: line breaks marked, normalized, marks folded, symbols spaced."""
+    """Return the text ``screen_text`` matches against: line breaks marked, normalized, marks folded, symbols spaced. Its dashes
+    are as typed: the screen reads them in ``_with_dashes_read``."""
     return _fold(_normalize(mark_line_breaks(text)))
 
 
@@ -311,18 +399,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
 
 def _mark_inner_symbols(match: re.Match[str]) -> str:
     """One mark for the symbols between two letters; other characters stay."""
-    symbols = all(unicodedata.category(character) in ("So", "Sk") for character in match.group())
+    symbols = all(_is_symbol(character, unicodedata.category(character)) for character in match.group())
     return SYMBOL_MARK if symbols else match.group()
 
 
-def _repaired(normalized: str, form: str, lexicon: Lexicon) -> str:
-    """The repaired copy of a text (``form`` when nothing changes). An emoji between two letters may stand inside a word,
-    so it is marked for the repair before the symbols become spaces."""
+def _read_long_dash(match: re.Match[str]) -> str:
+    """A long dash before the second half of a listed compound: "-" when the first half stands before it, else as typed."""
+    text, (start, end) = match.string, match.span()
+    return "-" if _COMPOUND.search(f"{text[max(0, start - 13):start]}\n{text[end:end + 10]}") else match.group()
+
+
+def _with_dashes_read(form: str) -> tuple[str, str]:
+    """``form`` with its dashes ending the clause, and with them inside it as typed, so that a match that spans one is not lost.
+
+    A dash that is a hyphen (``_INNER_HYPHEN``, ``_COMPOUNDS``) is "-" in both; one at the start of the text is left
+    out of the first. Twice the same text when it has no dash but the " - " that the clause split knows.
+    """
+    if ("-" not in form and form.isascii()) or not _ANY_DASH.search(form):
+        return form, form
+    spanned = _INNER_LONG_DASH.sub(_read_long_dash, _INNER_HYPHEN.sub("-", form))
+    return _ENDING_DASH.sub(" - ", spanned).removeprefix(" - "), spanned
+
+
+def _repaired(normalized: str, dashes_read: tuple[str, str], lexicon: Lexicon) -> tuple[str, ...]:
+    """The repaired copies of a text, one for each reading of its dashes (``dashes_read``). An emoji between two
+    letters may stand inside a word, so it is marked for the repair before the symbols become spaces. The repair takes brackets
+    out, so in the copy whose dashes end a clause an opening bracket ends it too: a cue must not reach past it."""
     if not normalized.isascii():
         marked = _INNER_SYMBOLS.sub(_mark_inner_symbols, normalized)
         if marked != normalized:
-            return repaired_form(_fold(marked), lexicon.words)
-    return repaired_form(form, lexicon.words)
+            dashes_read = _with_dashes_read(_fold(marked))
+    ended, spanned = dashes_read
+    copies = dict.fromkeys((ended.translate(_BRACKETS_END), spanned))
+    return tuple(repaired_form(copy, lexicon.words) for copy in copies)
 
 
 def _fold(normalized: str) -> str:
@@ -418,7 +527,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
         words = set(clause.translate(_WORD_EDGES).split(" "))
         if _PLAIN_TRIGGERS.isdisjoint(words) and "'" not in clause:
             continue
-        for copy in _plain_copies(clause, words):
+        copies = _plain_copies(clause, words)
+        if not _GOING_WORDS.isdisjoint(words):
+            gone = _JOINED_GOING.sub("", copies[0])
+            if gone != copies[0]:
+                copies += _plain_copies(gone, words)
+        for copy in copies:
             copy = copy.strip()
             if copy and copy not in seen:
                 added[copy] = None
@@ -445,7 +559,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
             goes_on = _DREAM_LEAD.match(clause) is None and _AFTER_A_DREAM.fullmatch(clause) is None
 
 
-def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()) -> list[_Variant]:
+def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = (),
+              dashes_read: dict[str, tuple[str, str]] | None = None) -> list[_Variant]:
     """The two texts that are screened: the message as written, and every clause that another reading of it adds.
 
     The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form, the ``repaired`` copies
@@ -453,12 +568,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
     differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
     not be screened again (W123-S4-ENG-2).
     """
+    known = dashes_read or {text: _with_dashes_read(text) for text in (form, joined) if text is not None}
+    form, *read = [*known[form], *(known[joined] if joined is not None else ())]
     written = _Variant(form)
     seen = set(written.clauses)
     others = _variants(form)[1:]
-    if joined is not None and joined != form:
-        others += _variants(joined)
-    others += [text for text in repaired if text not in (form, joined)]
+    for text in dict.fromkeys(read):
+        if text != form:
+            others += _variants(text)
+    others += [text for text in repaired if text != form and text not in read]
     added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
     if any(word in form for word in _DREAM_WORDS):
         added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
@@ -470,12 +588,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
     return variants
 
 
-def _is_struggle(tokens: list[str], position: int) -> bool:
-    """Whether the "not" or "without" at ``position`` tells a struggle with the act (``STRUGGLE_WORDS``)."""
-    if tokens[position] not in _STRUGGLE_CUES:
-        return False
-    if tokens[position + 1:position + 2] and tokens[position + 1] in UNSTOPPED_WORDS:
+def _is_struggle(tokens: list[str], position: int, listed: bool) -> bool:
+    """Whether the cue at ``position`` says that the act goes on (``UNSTOPPED_WORDS``), or is a "not" or "without" that tells
+    a struggle with it (``STRUGGLE_WORDS``). ``listed``: the match is the next item of a list (``_LIST_JOINT``)."""
+    struggles = tokens[position] in _STRUGGLE_CUES
+    unstopped = UNSTOPPED_WORDS if not listed else _UNSTOPPED_IN_A_LIST if struggles else frozenset()
+    if not unstopped.isdisjoint(tokens[position + 1:position + 3]):
         return True
+    if not struggles:
+        return False
     if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
         return True  # "I don't know if I can not ..."
     for before in reversed(tokens[:position]):
@@ -486,8 +607,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
     return False
 
 
-def _is_cue(tokens: list[str], position: int) -> bool:
-    if tokens[position] not in NEGATION_CUES or _is_struggle(tokens, position):
+def _is_cue(tokens: list[str], position: int, listed: bool) -> bool:
+    if tokens[position] not in NEGATION_CUES or _is_struggle(tokens, position, listed):
         return False
     after = tokens[position + 1:position + 3]
     if after and after[0] in AFFIRMING_FRAMES:
@@ -496,8 +617,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
 
 
 def split_clauses(text: str) -> list[str]:
-    """Split ``text`` into clauses exactly as ``screen_text`` does (on its screening form)."""
-    return _clauses(screening_form(text))
+    """Split ``text`` into clauses exactly as ``screen_text`` does (on its screening form, a dash ending the clause)."""
+    return _clauses(_with_dashes_read(screening_form(text))[0])
 
 
 class _Variant:
@@ -599,18 +720,22 @@ class _Variant:
         clause_start = self.starts[index]
         lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
         tokens = _TOKEN.findall(self.text, lo, match_start)
+        bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
+        outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
         if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
             tokens = tokens[1:]  # the read started inside a word: drop the partial token
+            outside = max(0, outside - 1)
         if self._plain_from is not None and index >= self._plain_from:
-            tokens = [token for before, token in zip(["", *tokens], tokens)
-                      if not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS)]
-        start = max(0, len(tokens) - NEGATION_WINDOW)
+            typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
+            tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
+        # A cue before an opening bracket does not reach a match after it; what stands there can still tell a struggle.
+        start = max(outside, len(tokens) - NEGATION_WINDOW)
         for position in range(len(tokens) - 1, start - 1, -1):
             if tokens[position] in NEGATION_SCOPE_BREAKS:
                 start = position + 1  # a cue before "and" or a new first-person subject does not reach the match
                 break
-        return any(_is_cue(tokens, position) for position in range(start, len(tokens)))
-
+        listed = _LIST_JOINT.search(self.text, lo, match_start) is not None
+        return any(_is_cue(tokens, position, listed) for position in range(start, len(tokens)))
 
     def denied(self, index: int, match: re.Match[str]) -> bool:
         """Whether a perfect-tense cue denies ``match`` (``PERFECT_CUES``) and the message ends there."""
@@ -734,15 +859,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
 
 
 def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None,
-            repaired: Iterable[str] = ()) -> ScreenResult:
+            repaired: Iterable[str] = (), dashes_read: dict[str, tuple[str, str]] | None = None) -> ScreenResult:
     """Screen a screening-form text, and ``joined`` (the line-joined reading) and the ``repaired`` copies when given (max
-    only).
+    only). ``dashes_read`` holds what ``_with_dashes_read`` gives for the texts, when the caller has it.
 
     ``prefilter=False`` runs every pattern on the whole text (tests prove the prefilter changes no result).
     """
     counted: dict[str, Rule] = {}
     negated: set[str] = set()
-    variants = _readings(form, joined, repaired)
+    variants = _readings(form, joined, repaired, dashes_read)
     candidates = _candidates(lexicon, variants, prefilter)
     for variant in variants:
         for rule, patterns in candidates:
@@ -765,14 +890,16 @@ def screen_text(text: str) -> ScreenResult:
     """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
     lexicon = load_lexicon()
     normalized = _normalize(mark_line_breaks(text))
-    form = _fold(normalized)
-    repaired = _repaired(normalized, form, lexicon)
-    if not _LINE_BREAKS.search(text):
-        return _screen(form, lexicon, repaired=(repaired,))
-    # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
-    normalized = _normalize(text)
-    joined = _fold(normalized)
-    return _screen(form, lexicon, joined=joined, repaired=(repaired, _repaired(normalized, joined, lexicon)))
+    form, joined = _fold(normalized), None
+    dashes_read = {form: _with_dashes_read(form)}
+    repaired = _repaired(normalized, dashes_read[form], lexicon)
+    if _LINE_BREAKS.search(text):
+        # A line break may end a sentence or sit inside one ("i just want to" Enter "die"): both readings are screened.
+        normalized = _normalize(text)
+        joined = _fold(normalized)
+        dashes_read[joined] = _with_dashes_read(joined)
+        repaired += _repaired(normalized, dashes_read[joined], lexicon)
+    return _screen(form, lexicon, joined=joined, repaired=repaired, dashes_read=dashes_read)
 
 
 __all__ = [

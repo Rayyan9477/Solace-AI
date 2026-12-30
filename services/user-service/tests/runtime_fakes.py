@@ -26,7 +26,8 @@ def _token_keys() -> dict[str, str]:
 
 
 def strict_token_env(monkeypatch: Any) -> None:
-    """The RS256 keys that a strict start of user-service needs (MVP-209)."""
+    """What a strict start of user-service needs: the RS256 keys (MVP-209) and the list of who may register (WS-14.F7)."""
+    monkeypatch.setenv("REGISTRATION_ADMISSION", "list")
     for name, value in _token_keys().items():
         monkeypatch.setenv(name, value)
 

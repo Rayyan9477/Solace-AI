@@ -4,7 +4,8 @@
 --
 -- It only reads, and shows ids, times and codes, never a text. See "Before the services start again" in
 -- docs/runbooks/backup-restore.md. The clinical lead decides about every row. The two event types are those that page a clinician
--- (CRISIS_PAGE_EVENT_TYPES of solace_events.retention).
+-- (CRISIS_PAGE_EVENT_TYPES of solace_events.retention). A dead letter counts only when it is one of notification-service or of an
+-- outbox, as in crisis_lookup: analytics-service reads the same events in a group of its own, and pages nobody.
 
 -- 1. Events that go out at the first start, of every service.
 SELECT 'waits for the start' AS crisis_event, source_service AS service, event_type, event_id, aggregate_id AS user_id, created_at
@@ -14,7 +15,8 @@ UNION ALL
 SELECT CASE WHEN is_retriable THEN 'failed, waits for the start' ELSE 'failed for good, nobody was paged' END,
        consumer_group, event_type, event_id, user_id, dlq_entry_at
 FROM event_dead_letter
-WHERE NOT resolved AND (event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')
+WHERE NOT resolved AND (consumer_group = 'solace-group-notifications' OR consumer_group LIKE 'outbox:%')
+                   AND (event_type IN ('safety.crisis.detected', 'safety.escalation.triggered')
                         OR (event_type IS NULL AND original_topic = 'solace.safety'))
 ORDER BY created_at;
 
@@ -28,7 +30,8 @@ WHERE event_type IN ('safety.crisis.detected', 'safety.escalation.triggered') AN
                   WHERE p.event_id = e.event_id AND p.consumer_group = 'solace-group-notifications')
   AND NOT EXISTS (SELECT 1 FROM crisis_alerts AS a WHERE a.user_id = e.aggregate_id
                   AND a.correlation_ids @> ARRAY[(e.event_payload->'metadata'->>'correlation_id')::uuid])
-  AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS d WHERE d.event_id = e.event_id AND NOT d.resolved)
+  AND NOT EXISTS (SELECT 1 FROM event_dead_letter AS d WHERE d.event_id = e.event_id AND NOT d.resolved
+                  AND d.consumer_group IN ('solace-group-notifications', 'outbox:' || e.source_service))
 ORDER BY created_at;
 
 -- 3. Alerts that are open, which notification-service sends again in its first minute.

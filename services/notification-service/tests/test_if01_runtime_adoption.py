@@ -16,7 +16,7 @@ def test_if01_notification_spec_declares_every_flag_through_w5() -> None:
     spec = main.SPEC
     assert spec.service_name == "notification-service"
     assert (spec.uses_postgres, spec.uses_redis, spec.event_plane) == (True, True, "publish_consume")
-    assert (spec.handles_phi, spec.audited, spec.rate_limited, spec.edge) == (False, True, False, False)
+    assert (spec.handles_phi, spec.audited, spec.rate_limited, spec.edge) == (False, True, True, False)  # WS-13.F11: the limiter
 
 
 def test_if01_main_has_no_local_platform_boilerplate() -> None:

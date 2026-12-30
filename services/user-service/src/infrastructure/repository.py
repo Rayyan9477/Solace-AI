@@ -22,7 +22,7 @@ import structlog
 
 from ..domain.entities import User, UserPreferences
 from ..domain.erasure import ErasureRepeat, ErasureStatus
-from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType, UserRole
+from ..domain.value_objects import CareAssignment, ClinicianContact, ConsentRecord, ConsentType, UserRole
 
 if TYPE_CHECKING:
     import asyncpg
@@ -83,6 +83,13 @@ class DuplicateEntityError(RepositoryError):
         self.entity_type = entity_type
         self.identifier = identifier
         super().__init__(f"{entity_type} with identifier {identifier} already exists")
+
+
+class AddressNotAdmitted(RepositoryError):
+    """The address of a new account is not on the list of those that may register (WS-14.F7)."""
+
+    def __init__(self) -> None:
+        super().__init__("The address may not register")
 
 
 class ConcurrencyError(RepositoryError):
@@ -150,6 +157,7 @@ class UserRepository(ABC):
         preferences_repository: UserPreferencesRepository,
         external_identity: ExternalIdentity | None = None,
         oauth_account_repository: OAuthAccountRepository | None = None,
+        admitted_only: bool = False,
     ) -> User:
         """
         Save a new user, their preferences and their link to an external identity: all are stored, or nothing (MVP-106).
@@ -163,11 +171,14 @@ class UserRepository(ABC):
                 SQL implementations write both rows in one transaction and ignore it.
             external_identity: The identity that signs in to the new account, if there is one
             oauth_account_repository: Stores that link; needed with ``external_identity``
+            admitted_only: Store it only if an operator admitted the address (WS-14.F7). The refusal costs as much as the
+                one of a known address, so its time does not tell who is on the list
 
         Returns:
             Saved user
 
         Raises:
+            AddressNotAdmitted: With ``admitted_only``: the address is not on the list, whether or not it is known
             DuplicateEntityError: If email already exists
             OAuthSubjectAlreadyLinked: If the external identity has an account
         """
@@ -213,9 +224,11 @@ class UserRepository(ABC):
         locale: str | None = None,
         avatar_url: str | None = None,
         bio: str | None = None,
+        phone_number: str | None = None,
     ) -> User:
         """
-        Write the given profile columns; None leaves a column as it is. The caller validates the values.
+        Write the given profile columns; None leaves a column as it is. The caller validates the values. An empty
+        ``phone_number`` removes the stored one.
 
         Returns:
             The stored user
@@ -475,6 +488,13 @@ class UserRepository(ABC):
         self, clinician_id: UUID, patient_id: UUID,
     ) -> bool:
         """Remove a patient assignment from a clinician."""
+        pass
+
+    @abstractmethod
+    async def list_assignments(
+        self, *, clinician_id: UUID | None = None, patient_id: UUID | None = None, limit: int, offset: int = 0,
+    ) -> list[CareAssignment]:
+        """The assignments of a clinician or of a patient, the oldest first. One of the two is given."""
         pass
 
     @abstractmethod
@@ -862,6 +882,16 @@ class ErasureRequestRepository(ABC):
         Args:
             delays: When the first, second, ... repeat is due, counted from the request; no further one follows
             finished_since: Leaves out the requests that were complete before this time
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
+        """
+        pass
+
+    @abstractmethod
+    async def unconfirmed(self, age: timedelta) -> list[UUID]:
+        """
+        The requests older than ``age`` that some service has not confirmed, oldest first (WS-04.F6).
 
         Raises:
             RepositoryError: The database refused a statement. The text quotes nothing.

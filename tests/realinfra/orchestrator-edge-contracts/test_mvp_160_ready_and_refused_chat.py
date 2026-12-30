@@ -198,6 +198,7 @@ async def test_f3_a_refused_crisis_message_is_paged_for_once(pg_migrated, kafka_
         assert refused.status_code == 429 and refused.json()["crisis"]["level"] in ("HIGH", "CRITICAL")
         got = await kafka_bootstrap.consume_until("solace.safety", lambda m: m.get("user_id") == user, timeout=60)
     assert [(event["event_type"], event["session_id"]) for event in got] == [("safety.crisis.detected", session)]
-    rows = await pg_migrated.superuser_fetch("SELECT status FROM event_outbox WHERE event_payload->>'user_id' = $1", user)
+    rows = await pg_migrated.superuser_fetch(
+        "SELECT status FROM event_outbox WHERE event_payload->>'user_id' = $1 AND event_type LIKE 'safety.%'", user)
     assert len(rows) == 1
     assert CRISIS_TEXT not in (tmp_path / "service.log").read_text(encoding="utf-8", errors="replace") + repr(got)

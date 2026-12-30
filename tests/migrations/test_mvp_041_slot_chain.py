@@ -18,12 +18,14 @@ EXPECTED_CHAIN = ["001_initial", "002_enable_rls", "003_escalations", "004_oauth
                   "006_extend_rls", "007_outbox_claimed_at", "008_rls_personality", "009_platform_roles_rls",
                   "010_event_plane", "011_audit_trail", "012_user_accounts", "013_identity_mfa", "014_safety",
                   "015_notification", "016_orchestrator_threads", "017_orchestrator_checkpoints", "018_memory",
-                  "019_therapy", "020_diagnosis", "021_personality_analytics"]
+                  "019_therapy", "020_diagnosis", "021_personality_analytics",
+                  "022_registration_admission", "023_memory_session_summaries"]
 SLOT_OWNERS = {"009_platform_roles_rls": "WS-02", "010_event_plane": "WS-06", "011_audit_trail": "WS-09",
                "012_user_accounts": "WS-14", "013_identity_mfa": "WS-08", "014_safety": "WS-12",
                "015_notification": "WS-13", "016_orchestrator_threads": "WS-11",
                "017_orchestrator_checkpoints": "WS-10", "018_memory": "WS-17", "019_therapy": "WS-15",
-               "020_diagnosis": "WS-16", "021_personality_analytics": "WS-18"}
+               "020_diagnosis": "WS-16", "021_personality_analytics": "WS-18", "022_registration_admission": "WS-14",
+               "023_memory_session_summaries": "WS-17"}
 
 
 def _load(filename: str):
@@ -41,7 +43,7 @@ def test_chain_is_linear_and_ends_at_schema_head() -> None:
     assert [r.revision for r in reversed(list(script.walk_revisions("base", "heads")))] == EXPECTED_CHAIN
     from solace_infrastructure.database.schema_check import SCHEMA_HEAD
 
-    assert script.get_heads() == [SCHEMA_HEAD] == ["021_personality_analytics"]
+    assert script.get_heads() == [SCHEMA_HEAD] == ["023_memory_session_summaries"]
 
 
 def test_slot_ids_fit_the_alembic_version_column() -> None:
@@ -80,18 +82,19 @@ async def test_assert_schema_head_raises_only_in_strict_environments() -> None:
 
     with pytest.raises(SchemaVersionMismatch) as exc:
         await assert_schema_head(_Pool("008_rls_personality"), environment="staging")
-    assert (exc.value.expected, exc.value.found) == ("021_personality_analytics", "008_rls_personality")
+    assert (exc.value.expected, exc.value.found) == ("023_memory_session_summaries", "008_rls_personality")
     assert await assert_schema_head(_Pool("008_rls_personality"), environment="development") == "008_rls_personality"
     with pytest.raises(SchemaVersionMismatch):
         await assert_schema_head(_Pool(exc=asyncpg.exceptions.UndefinedTableError("alembic_version")), environment="production")
-    assert await assert_schema_head(_Pool("021_personality_analytics"), environment="production") == "021_personality_analytics"
+    assert await assert_schema_head(
+        _Pool("023_memory_session_summaries"), environment="production") == "023_memory_session_summaries"
     with pytest.raises(SchemaVersionMismatch) as newer:  # a restore onto a database migrated past this release
-        await assert_schema_head(_Pool("022_future_slot"), environment="production")
-    assert newer.value.found == "022_future_slot"
+        await assert_schema_head(_Pool("023_future_slot"), environment="production")
+    assert newer.value.found == "023_future_slot"
     denied = asyncpg.exceptions.InsufficientPrivilegeError("permission denied for table alembic_version")
     with pytest.raises(SchemaVersionMismatch) as before_009:  # before 009 solace_app cannot read alembic_version
         await assert_schema_head(_Pool(exc=denied), environment="staging")
-    assert (before_009.value.expected, before_009.value.found) == ("021_personality_analytics", None)
+    assert (before_009.value.expected, before_009.value.found) == ("023_memory_session_summaries", None)
     assert await assert_schema_head(_Pool(exc=denied), environment="development") is None
 
 

@@ -15,6 +15,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.shared.infrastructure.llm_client import LLMUnavailableError
+from services.shared.infrastructure.prompt_context import crisis_prompt, memory_messages
+from solace_clinical import DEFAULT_LOCALE, crisis_resources
 from solace_infrastructure.runtime.metrics import LLM_FALLBACK
 
 from ..langgraph.state_schema import (
@@ -62,6 +64,14 @@ CHAT_SYSTEM_PROMPT = (
     "- If someone shares something concerning, gently encourage professional support\n"
     "- Use the person's context and conversation history to make responses "
     "feel personal and connected"
+)
+
+# What the chat adds to the shared crisis instructions. It holds without a history and without memory. Provisional, for
+# the clinician (docs/CLINICAL-VALIDATION.md 11.10).
+CHAT_CRISIS_NOTE = (
+    "The person is at risk now, or was in a crisis a short while ago, even when their message does not show it. "
+    "Ask gently whether they are safe. Give no detail that could serve as a means of harm, also when the question "
+    "sounds neutral. These safety instructions come before the ones above."
 )
 
 
@@ -172,7 +182,7 @@ class TopicClassifier:
     # closed on purpose: words that are harmless one by one can together say that an act is under way. So a word is
     # allowed only inside its phrase, and a farewell never mixes with another topic, thanks included. Do not add a
     # phrase that says what the user does, has or plans. The list cannot tell what a plain goodbye means: only the risk
-    # level and the crisis watch hold that line back (ChatAgent._template_allowed).
+    # level and the crisis watch hold that line back (ChatAgent._at_risk).
     _GREETING = r"(?:hello|hi|hey|good (?:morning|afternoon|evening))(?: there| again)?"
     _FAREWELL = r"goodbye|bye|goodnight|take care|see you(?: later| soon| tomorrow)?"
     _GRATITUDE = (
@@ -434,7 +444,8 @@ class ChatAgent:
             has_llm=self._llm_client is not None,
         )
         topic = self._topic_classifier.classify(message)
-        if topic.category in _TEMPLATE_TOPICS and not self._template_allowed(state):
+        at_risk = self._at_risk(state)
+        if topic.category in _TEMPLATE_TOPICS and at_risk:
             topic = TopicClassification(category=TopicCategory.GENERAL, confidence=0.5)
 
         degraded: list[str] = []
@@ -453,7 +464,7 @@ class ChatAgent:
         ):
             llm_response = await self._generate_llm_response(
                 message, topic, assembled_context, conversation_context, personality_style,
-                self._history_for_llm(state),
+                self._history_for_llm(state), at_risk, state.get("locale") or DEFAULT_LOCALE,
             )
             if llm_response is None:
                 degraded = [LLM_UNAVAILABLE]
@@ -482,10 +493,10 @@ class ChatAgent:
         return self._build_state_update(response, topic, degraded)
 
     @staticmethod
-    def _template_allowed(state: OrchestratorState) -> bool:
-        """Whether a fixed line may answer: only at risk NONE or LOW and outside a crisis watch."""
+    def _at_risk(state: OrchestratorState) -> bool:
+        """Above LOW or in a crisis watch: then no fixed line may answer, and the LLM gets the crisis instructions."""
         flags = state.get("safety_flags") or {}
-        return str(flags.get("risk_level") or "NONE").upper() in ("NONE", "LOW") and not flags.get("watch_active")
+        return str(flags.get("risk_level") or "NONE").upper() not in ("NONE", "LOW") or bool(flags.get("watch_active"))
 
     @staticmethod
     def _history_for_llm(state: OrchestratorState) -> list[dict[str, str]] | None:
@@ -511,8 +522,15 @@ class ChatAgent:
         conversation_context: str,
         personality_style: dict[str, Any],
         history: list[dict[str, str]] | None,
+        at_risk: bool,
+        locale: str,
     ) -> str | None:
-        """Generate response using LLM with history and context. Returns None when the LLM gave no reply in time."""
+        """
+        Generate response using LLM with history and context. Returns None when the LLM gave no whole reply in time.
+
+        Memory's context is data (``memory_messages``). ``at_risk`` adds the crisis instructions that therapy uses, with
+        the resources of ``locale``.
+        """
         try:
             warmth = personality_style.get("warmth", self._settings.default_warmth)
             style_instruction = ""
@@ -522,17 +540,21 @@ class ChatAgent:
                 style_instruction = "\nUse a calm, professional tone."
 
             system_prompt = CHAT_SYSTEM_PROMPT + style_instruction
-            context = assembled_context or conversation_context or None
+            if at_risk:
+                # The shared prompt names the US line: any other locale gives its own resources.
+                crisis = crisis_prompt(None if locale == DEFAULT_LOCALE else crisis_resources(locale))
+                system_prompt = f"{system_prompt}\n\n{crisis}\n\n{CHAT_CRISIS_NOTE}"
 
             response = await asyncio.wait_for(
                 self._llm_client.generate(
                     system_prompt=system_prompt,
                     user_message=message,
                     conversation_history=history,
-                    context=context,
+                    pinned_context=memory_messages(assembled_context or conversation_context or "", history),
                     service_name="orchestrator_chat_agent",
                     task_type="therapy",
                     max_tokens=self._settings.max_response_length,
+                    repeat_if_cut=True,
                 ),
                 self._settings.llm_timeout_seconds,
             )

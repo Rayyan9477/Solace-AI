@@ -170,9 +170,10 @@ def test_the_tools_image_installs_the_runtime_locks_pins():
 def test_the_tools_image_holds_no_repository_code_and_no_secret():
     text = (REPO / "deploy/sops/Dockerfile").read_text(encoding="utf-8")
     base = re.search(r"^FROM (\S+)", (REPO / "services/user-service/Dockerfile").read_text(encoding="utf-8"), re.M).group(1)
-    assert set(re.findall(r"^FROM (\S+)", text, re.M)) == {base} and "@sha256:" in base
+    go, *rest = re.findall(r"^FROM (\S+)", text, re.M)   # WS-01.F6: the first stage only builds sops and age
+    assert rest == [base] and "@sha256:" in base and re.fullmatch(r"golang:\S+@sha256:[0-9a-f]{64}", go)
     copied = [word for line in re.findall(r"^(?:COPY|ADD) (.*)$", text, re.M) for word in line.split()[:-1]]
-    assert sorted(copied) == ["deploy/sops/install_tools.sh", "deploy/sops/requirements.txt", "deploy/sops/tools.json"]
+    assert sorted(copied) == ["--from=tools", "/out/", "deploy/sops/go.mod", "deploy/sops/go.sum", "deploy/sops/requirements.txt"]
     assert "--require-hashes" in text
 
 
@@ -799,7 +800,7 @@ def test_the_runbook_rotates_the_audit_key_with_the_retired_list():
     assert "nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`" not in text
     section = " ".join(re.split(r"\n#{2,3} ", text.split("\n### Rotate the audit key\n", 1)[1], maxsplit=1)[0].split())
     for needle in ("AUDIT_HMAC_RETIRED_KEYS_JSON", "--force-recreate", "audit_runtime verify", "/app/docker/entrypoint.sh",
-                   "unknown_key", "audit_chain_verify_failed", "no alert", "6 years", "--expect-tip",
+                   "unknown_key", "audit_chain_verify_failed", "(alerting.md#auditchainverifyfailed)", "6 years", "--expect-tip",
                    "new escrow bundle for each custodian"):   # both values are key material (WS-03.10)
         assert needle in section, needle
 
@@ -889,8 +890,8 @@ def test_the_runbook_changes_the_database_passwords(generated_project):
     block, = (b for b in _blocks(RUNBOOK, "Database passwords") if "ALTER ROLE" in b)
     # `docker compose` as the runbook writes it, on this project; its last line would start the whole stack
     prelude = "docker() { shift; command " + " ".join(f"'{part}'" for part in project._cmd([])) + ' "$@"; }\n'
-    *lines, last = block.splitlines()
-    assert last == "docker compose up -d --force-recreate"
+    *lines, last = block.replace("<PRESENT_TAG>", project.name).splitlines()
+    assert last == "docker compose up -d --force-recreate --no-build"
     res = subprocess.run(["bash", "-euc", prelude + "\n".join(lines)], cwd=REPO, env=_scrubbed_env(),  # noqa: S603, S607
                          capture_output=True, text=True, timeout=600, check=False)
     assert res.returncode == 0, res.stderr[-2000:]

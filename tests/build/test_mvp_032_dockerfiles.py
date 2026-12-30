@@ -122,3 +122,23 @@ def test_ws_01_5_gitattributes_pins_shell_scripts_to_lf() -> None:
                          cwd=ROOT, capture_output=True, text=True, check=True).stdout
     assert out.strip().endswith("eol: lf"), out
     assert "*.sh text eol=lf" in (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
+
+
+def test_ws04_f6_every_dockerfile_of_the_repository_pins_its_base() -> None:
+    """The images outside the registry too: a test double that changes by itself changes what the suites prove."""
+    tracked = subprocess.run(["git", "ls-files", ":!docs"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+    files = [p for p in tracked if re.search(r"(^|[./])dockerfile$", p, re.I)]
+    assert len(files) > 14 and "infrastructure/test/fake-llm/Dockerfile" in files
+    bases: dict[str, set[str]] = {}
+    for name in files:
+        if name == "services/config_service/Dockerfile":
+            continue        # frozen and not deployed (D-19)
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for arg, value in re.findall(r"^ARG (\w+)=(\S+)", text, re.M):
+            text = text.replace("${" + arg + "}", value)
+        stages = set(re.findall(r"^FROM .* AS (\S+)", text, re.M | re.I))
+        for ref in re.findall(r"^FROM (?:--\S+ )*(\S+)", text, re.M | re.I):
+            if ref not in stages:
+                bases.setdefault(ref, set()).add(name)
+    assert {ref: names for ref, names in bases.items() if not re.search(r"@sha256:[0-9a-f]{64}$", ref)} == {}
+    assert len([ref for ref in bases if PY_BASE.match(ref)]) == 1       # one Python for all of them

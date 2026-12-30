@@ -113,6 +113,7 @@ class ConsentType(str, Enum):
     - ANALYTICS_TRACKING: Analytics and telemetry consent
     - CRISIS_CONTACT: The care team may see the user's name and contact details in a crisis (optional)
     - AI_COMPANION_DISCLOSURE: The user knows that the companion is an AI and not a clinician
+    - AGE_18_OR_OLDER: The user says that they are 18 or older (WS-14.F7). No birth date is asked or stored
 
     Immutable: Consent types are predefined and immutable.
     """
@@ -126,6 +127,7 @@ class ConsentType(str, Enum):
     ANALYTICS_TRACKING = "analytics_tracking"
     CRISIS_CONTACT = "crisis_contact"
     AI_COMPANION_DISCLOSURE = "ai_companion_disclosure"
+    AGE_18_OR_OLDER = "age_18_or_older"
 
     def is_required(self) -> bool:
         """Check if chat needs this consent (``REQUIRED_CONSENTS``)."""
@@ -139,12 +141,13 @@ class ConsentType(str, Enum):
         }
 
 
-# Chat needs each of these at the current document version (D-23). A user can revoke them; that ends their sessions.
+# Chat needs each of these at the current document version (D-23, and the age since WS-14.F7). A user can revoke them; that ends their sessions.
 REQUIRED_CONSENTS: tuple[ConsentType, ...] = (
     ConsentType.TERMS_OF_SERVICE,
     ConsentType.PRIVACY_POLICY,
     ConsentType.DATA_PROCESSING,
     ConsentType.AI_COMPANION_DISCLOSURE,
+    ConsentType.AGE_18_OR_OLDER,
 )
 
 
@@ -220,6 +223,15 @@ class ClinicianContact:
 
 
 @dataclass(frozen=True)
+class CareAssignment:
+    """One patient of one clinician."""
+
+    clinician_id: UUID
+    patient_id: UUID
+    assigned_at: datetime
+
+
+@dataclass(frozen=True)
 class CareTeam:
     """A patient's assigned clinicians and, only with ``crisis_contact`` consent, the patient's own contact details.
 
@@ -232,6 +244,10 @@ class CareTeam:
     contact_phone_e164: str | None
     crisis_contact_consent: bool
     clinicians: tuple[ClinicianContact, ...]
+
+
+# A phone number as E.164 writes it: +, the country code and the number, digits only. Use it with ``fullmatch``.
+E164_NUMBER = re.compile(r"\+[1-9][0-9]{7,14}")
 
 
 class EmailAddress(BaseModel):

@@ -1,0 +1,63 @@
+name: Documents
+
+# ci.yml leaves a change that touches only documents alone. But tests read the runbooks, the README files and the clinical
+# record, and the secret scan (tests/build) covers docs/ too, so such a change gets this one job (WS-13.F11).
+
+"on":
+  push:
+    branches: [main]
+    paths:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.md"
+      - "docs/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  UV_VERSION: "0.8.2"
+  ENVIRONMENT: test
+  KAFKA_ENABLED: "false"
+  LOG_LEVEL: WARNING
+
+jobs:
+  documents:
+    name: Documents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ hashFiles('requirements-dev.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-
+
+      - name: Install dependencies from the hashed lock
+        run: |
+          python -m pip install "uv==${UV_VERSION}"
+          uv pip sync --system --require-hashes requirements-dev.lock
+
+      - name: Generate throwaway test secrets
+        run: |
+          python -c "import base64,os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);fern=lambda:base64.urlsafe_b64encode(secrets.token_bytes(32)).decode();[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD','USER_DB_PASSWORD')];[e(k,secrets.token_urlsafe(24)) for k in ('ENCRYPTION_MASTER_KEY','USER_SERVICE_FIELD_ENCRYPTION_KEY')];[e(k,fern()) for k in ('FERNET_TOKEN_KEY','FERNET_FIELD_KEY')]"
+
+      # Every suite and not a list of files: a list would miss the next test that reads a document.
+      - name: Run the unit suites
+        run: python scripts/ci/run_suites.py --tier unit

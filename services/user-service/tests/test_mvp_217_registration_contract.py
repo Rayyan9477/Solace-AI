@@ -610,6 +610,8 @@ async def test_mvp_221_a_profile_update_stores_the_normalized_locale():
 class _HarnessStack:
     """The auth site of an E2E stack, answered by the identity app in this process."""
 
+    config = SimpleNamespace(profile="dev")
+
     def __init__(self, client: TestClient) -> None:
         self._client = client
 

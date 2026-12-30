@@ -183,7 +183,7 @@ async def test_mvp_099_reset_email_goes_to_notification_with_a_service_token(mon
                                  http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     user = SimpleNamespace(email="alice@example.com", display_name="Alice")
     assert await mailer.send(user, "raw-token-1", expiry_minutes=30) is True
-    assert await mailer.send(user, "raw-token-2", expiry_minutes=30) is False
+    assert await mailer.send(user, "raw-token-2", expiry_minutes=30) is None  # after a 500 nobody knows (WS-08.F6)
     first = requests[0]
     body = json.loads(first.content)
     assert str(first.url) == "http://notification.test/api/v1/notifications/email"
@@ -310,13 +310,14 @@ async def test_mvp_099_a_mail_that_is_not_accepted_logs_a_code_and_nothing_else(
 
     settings = ServiceIntegrationSettings(notification_service_url="http://notification.test", frontend_url="https://app.example")
     user, lines = SimpleNamespace(email=ALICE, display_name="Alice"), []
-    for handler, headers in ((lambda _: httpx.Response(502), fake_headers), (lambda _: httpx.Response(302), fake_headers),
-                             (unreachable, fake_headers), (unreachable, no_token)):
+    for handler, headers, sent in (  # after a 502 nobody knows (WS-08.F6)
+            (lambda _: httpx.Response(502), fake_headers, None), (lambda _: httpx.Response(302), fake_headers, False),
+            (unreachable, fake_headers, False), (unreachable, no_token, False)):
         monkeypatch.setattr(password_reset, "service_auth_headers", headers)
         mailer = PasswordResetMailer(
             settings=settings, http_client_factory=lambda h=handler: httpx.AsyncClient(transport=httpx.MockTransport(h)))
         with capture_logs() as logs:
-            assert await mailer.send(user, "raw-token", expiry_minutes=30) is False
+            assert await mailer.send(user, "raw-token", expiry_minutes=30) is sent
         lines += logs
     assert lines == [{"event": "password_reset_email_failed", "log_level": "warning", **why} for why in (
         {"status": 502}, {"status": 302}, {"error_type": "ConnectError"}, {"error_type": "RuntimeError"})]
@@ -484,7 +485,7 @@ async def test_mvp_099_a_stopped_account_stays_stopped(status):
 
 async def test_mvp_099_a_reset_gives_no_session_and_does_not_skip_the_second_factor():
     app, state = build_identity_app()
-    user = await seed_user(state)
+    user = await seed_user(state, role=UserRole.CLINICIAN)  # of a user the first reset takes the factor off (WS-08.F6)
     await seed_totp(state, user)
     async with client_for(app) as c:
         r = await _reset(c, await _link(c, state))

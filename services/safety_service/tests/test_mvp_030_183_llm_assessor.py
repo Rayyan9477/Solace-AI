@@ -346,7 +346,7 @@ async def test_the_real_shared_client_gets_only_the_static_prompt_and_the_text()
         UnifiedLLMClient,
     )
     bedrock = MagicMock()
-    bedrock.converse.return_value = {"output": {"message": {"content": [{"text": SHORT_REPLY}]}}}
+    bedrock.converse.return_value = {"output": {"message": {"content": [{"text": SHORT_REPLY}]}}, "stopReason": "end_turn"}
     client = UnifiedLLMClient(LLMClientSettings(provider="bedrock"), bedrock_settings=BedrockSettings(model_id="test-model"),
                               bedrock_client_factory=lambda **_: bedrock)
     await client.initialize()

@@ -6,14 +6,18 @@ Commands (run from anywhere; paths are resolved from this file's location):
                             that vanished from the plans. Phase and dependency level come from the
                             scheduler output (default D:\\tmp\\mvp-plan\\schedule_dag.json); a trimmed
                             copy is kept in docs/mvp/data/tasks.json so later builds work without it.
+                            Follow-up tasks of the ledger that no plan has are listed at the end.
   set TASK STATUS [--note TEXT]
                             Set one task's Status (and optionally its Notes), then refresh the counts.
   refresh                   Recount the summaries in TRACKER.md and README.md without reading the plans.
-  check                     Report invalid statuses and tasks missing from the tracker or the plans.
+  register                  Render the statuses and the summary of docs/MVP-ISSUE-REGISTER.md from TRACKER.md.
+                            build, set and refresh do this too.
+  check                     Report invalid statuses, tasks missing from the tracker or the plans, and register
+                            entries whose status is not that of the tracker.
 
 Statuses: todo, in-progress, review, fixing, done, blocked, deferred.
 
-build, set and refresh run under the state lock of exec-state/tools/mvp_exec.py (W1 ruling R-34), so
+build, set, refresh and register run under the state lock of exec-state/tools/mvp_exec.py (W1 ruling R-34), so
 concurrent calls never lose a row; a call that cannot get the lock in time writes nothing and exits 1.
 """
 import argparse, importlib.util, json, os, re, sys, collections
@@ -25,6 +29,9 @@ PLAN_DIR = os.path.join(REPO, "docs", "superpowers", "plans", "2026-10-18-mvp-re
 PLAN_REL = "../superpowers/plans/2026-10-18-mvp-remediation"
 TRACKER = os.path.join(MVP, "TRACKER.md")
 README = os.path.join(MVP, "README.md")
+REGISTER = os.path.join(REPO, "docs", "MVP-ISSUE-REGISTER.md")
+REPORTS = os.path.join(MVP, "exec-state", "reports")
+LEDGERS = [os.path.join(MVP, "LOG.md"), os.path.join(MVP, "exec-state", "ledger", "progress.md")]
 DATA = os.path.join(MVP, "data", "tasks.json")
 EXEC_TOOL = os.path.join(MVP, "exec-state", "tools", "mvp_exec.py")
 DEFAULT_SCHEDULE = r"D:\tmp\mvp-plan\schedule_dag.json"
@@ -33,6 +40,8 @@ ACTIVE = {"in-progress", "review", "fixing"}
 TID = r"WS-\d{2}\.[A-Za-z0-9]+"
 WAVE_NAMES = {0: "Build, migrate and boot", 1: "Crisis path", 2: "Chat turn and durable state",
               3: "Privacy controls", 4: "Enterprise basics", 5: "Residual defects and release gate"}
+SEVERITIES = ["blocker", "high", "medium", "low", "post-mvp"]
+REG_START, REG_END = "<!-- mvp:register:start -->", "<!-- mvp:register:end -->"
 SUM_START, SUM_END = "<!-- mvp:summary:start -->", "<!-- mvp:summary:end -->"
 ROW_RE = re.compile(r"^\|\s*\[?(" + TID + r")\]?")
 _lock_tool = None
@@ -199,7 +208,7 @@ def render(tasks, rows, meta):
             if not ids:
                 continue
             ids.sort(key=lambda k: (-tasks[k]["height"], k))
-            label = {"A": "Phase A (platform)", "B": "Phase B (services)", "?": "Phase not scheduled yet"}[ph]
+            label = {"A": "Phase A (platform)", "B": "Phase B (services)", "?": "Added later, in no phase"}[ph]
             L.append(f"### W{wv} {label}: {len(ids)} tasks\n")
             L.append("| Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |")
             L.append("|---|---|---|---|---|---|---|---|---|---|")
@@ -220,8 +229,84 @@ def render(tasks, rows, meta):
         for k in gone:
             L.append(f"| {k} | `{rows[k]['status']}` | {rows[k]['notes']} |")
         L.append("")
+    L += follow_ups(tasks)
     write(TRACKER, "\n".join(L))
     return status
+
+
+def follow_ups(tasks):
+    """The follow-up tasks (WS-NN.F<k>) that the ledger names and no plan has: a bullet each, which is no row."""
+    text = "".join(open(path, encoding="utf-8").read() for path in LEDGERS if os.path.exists(path))
+    ids = set(re.findall(r"\bWS-\d{2}\.F\d+\b", text)) - set(tasks)
+    if not ids:
+        return []
+    L = ["## Follow-up tasks outside the plans\n",
+         "Tasks that a review, a bug round or the final round added. They count in no number above. The ledger "
+         "([progress.md](exec-state/ledger/progress.md)) and [LOG.md](LOG.md) have their state; a title comes from the report.\n"]
+    for tid in sorted(ids, key=lambda t: (t[:5], int(t.split(".F")[1]))):
+        name = f"{tid}-report.md"
+        path = os.path.join(REPORTS, name)
+        if not os.path.exists(path):
+            L.append(f"- {tid}: no report")
+            continue
+        title = open(path, encoding="utf-8").readline().strip().lstrip("# ")
+        title = re.sub(rf"^{re.escape(tid)}(?: report)?(?::\s*)?", "", title)
+        L.append(f"- [{tid}](exec-state/reports/{name})" + (f": {title}" if title else ""))
+    return [*L, ""]
+
+
+def register_row(line):
+    """(id, the plan tasks, the cells) of a row of the register's section 3, or None."""
+    if not re.match(r"\| MVP-\d{3} \|", line):
+        return None
+    cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+    return cells[0], re.findall(TID, cells[-2]), cells
+
+
+def register_status(tasks, status):
+    """An entry is fixed when every task that covers it is done. One that no task covers stays open."""
+    done = sum(status.get(t) == "done" for t in tasks)
+    if not done:
+        return "open"
+    return "fixed" if done == len(tasks) else f"partly fixed ({done} of {len(tasks)} tasks done)"
+
+
+def render_register(text):
+    """The register with the statuses of TRACKER.md; then the ids whose status changed."""
+    status = {k: v["status"] for k, v in read_rows().items()}
+    start, end = text.index("\n## 3. Register"), text.index("\n## 4. ")
+    changed, count, severity, lines = [], collections.Counter(), None, []
+    for line in text[start:end].split("\n"):
+        head = re.match(r"### 3\.\d+ (Blocker|High|Medium|Low|Post-MVP)", line)
+        severity = head.group(1).lower() if head else severity
+        row = register_row(line)
+        if row:
+            tid, tasks, cells = row
+            now = register_status(tasks, status)
+            count[severity, "listed"] += 1
+            count[severity, now.split(" (")[0]] += 1
+            if cells[-1] != now:
+                changed.append(tid)
+                line = line[:line.rstrip().rstrip("|").rindex("|")] + f"| {now} |"
+        lines.append(line)
+    L = [REG_START, "", "*Rendered by `docs/mvp/tools/mvp_docs.py` from docs/mvp/TRACKER.md. An entry is fixed when all its plan "
+         "tasks are done.*", "", "| | " + " | ".join(SEVERITIES) + " | total |", "|---|" + "---|" * (len(SEVERITIES) + 1)]
+    for state in ("listed", "fixed", "partly fixed", "open"):
+        numbers = [count[s, state] for s in SEVERITIES]
+        L.append(f"| {state} | " + " | ".join(map(str, numbers)) + f" | {sum(numbers)} |")
+    text = text[:start] + "\n".join(lines) + text[end:]
+    if REG_START in text:
+        a, b = text.index(REG_START), text.index(REG_END)
+        text = text[:a] + "\n".join([*L, "", ""]) + text[b:]
+    return text, changed
+
+
+def refresh_register():
+    if os.path.exists(REGISTER):
+        text = open(REGISTER, encoding="utf-8").read()
+        new, _ = render_register(text)
+        if new != text:
+            write(REGISTER, new)
 
 
 def refresh_readme(tasks, status):
@@ -274,6 +359,8 @@ def run(a):
         write(TRACKER, replace_block(text, summary(tasks, status)[0]))
         refresh_readme(tasks, status)
         print(f"{a.task} -> {a.status}")
+    elif a.cmd == "register":
+        print("register rendered" if os.path.exists(REGISTER) else "no register")
     elif a.cmd == "refresh":
         tasks = tasks_from_tracker()
         status = {k: v["status"] for k, v in read_rows().items()}
@@ -281,6 +368,7 @@ def run(a):
         write(TRACKER, replace_block(text, summary(tasks, status)[0]))
         refresh_readme(tasks, status)
         print("refreshed")
+    refresh_register()
 
 
 def main():
@@ -288,7 +376,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build"); b.add_argument("--schedule")
     st = sub.add_parser("set"); st.add_argument("task"); st.add_argument("status", choices=STATUSES); st.add_argument("--note")
-    sub.add_parser("refresh"); sub.add_parser("check")
+    sub.add_parser("refresh"); sub.add_parser("register"); sub.add_parser("check")
     a = ap.parse_args()
     if a.cmd == "check":
         rows, tasks = read_rows(), parse_plans()
@@ -296,7 +384,9 @@ def main():
         print("invalid statuses:", bad or "none")
         print("in plans, not in tracker:", sorted(set(tasks) - set(rows)) or "none")
         print("in tracker, not in plans:", sorted(set(rows) - set(tasks)) or "none")
-        sys.exit(1 if bad else 0)
+        stale = render_register(open(REGISTER, encoding="utf-8").read())[1] if os.path.exists(REGISTER) else []
+        print("register out of date:", stale or "none")
+        sys.exit(1 if bad or stale else 0)
     tool = lock_tool()
     try:
         with tool.state_lock(f"mvp_docs {a.cmd} {getattr(a, 'task', '')}".rstrip()):
@@ -312,7 +402,7 @@ One row per plan task. **Status** is the only cell to edit by hand (or run
 Allowed values: `todo`, `in-progress`, `review`, `fixing`, `done`, `blocked`, `deferred`.
 A task is `done` only after its review is clean and its ledger line is written (master plan, section 5.2).
 After editing, run `python docs/mvp/tools/mvp_docs.py refresh`; after the plans change, run `build`.
-The register's statuses are derived from this file at each barrier (`fixed` when every covering task is done).
+The register's statuses are derived from this file (`fixed` when every covering task is done): each command renders them.
 
 """
 

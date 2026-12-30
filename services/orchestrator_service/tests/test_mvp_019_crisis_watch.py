@@ -263,11 +263,12 @@ async def test_mvp_019_a_new_crisis_restarts_the_whole_watch(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mvp_019_a_watch_belongs_to_one_thread(monkeypatch):
+    """The other threads of the person show the resources too (WS-11.F6, ruling 1); the watch is not theirs."""
     _stub_nodes(monkeypatch)
     chat = Chat()
     await chat.turn(CRISIS_TEXT)
     r = await chat.turn(thread="t-other")
-    assert r.response_text == "Tell me more." and r.crisis_watch_until is None
+    assert r.response_text == f"Tell me more.\n\n{FOOTER}" and r.crisis_watch_until is None
 
 
 @pytest.mark.asyncio

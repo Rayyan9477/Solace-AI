@@ -87,7 +87,7 @@ class _Assembler:
             raise self._error
         return MemoryContext(assembled_context="memory")
 
-    def pinned_context(self, context):
+    def pinned_context(self, context, history=None):
         return [{"role": "system", "content": context.assembled_context}]
 
 

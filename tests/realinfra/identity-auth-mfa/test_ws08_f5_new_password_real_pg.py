@@ -16,6 +16,7 @@ from identity_testkit import (
     PASSWORD,
     EntityNotFoundError,
     GoogleIdentity,
+    PostgresMFARepository,
     PostgresOAuthAccountRepository,
     PostgresPasswordResetTokenStore,
     PostgresUserPreferencesRepository,
@@ -67,7 +68,8 @@ async def _sets(way: str, user_id, *, token_hash: str = "", old_hash: str = "", 
         return await PostgresUserRepository().change_password(
             user_id, old_hash=old_hash, new_hash=NEW_HASH, oauth_account_repository=links)
     done = await PostgresPasswordResetTokenStore().complete_reset(
-        token_hash, NEW_HASH, user_repository=PostgresUserRepository(), oauth_account_repository=links)
+        token_hash, NEW_HASH, user_repository=PostgresUserRepository(), oauth_account_repository=links,
+        mfa_repository=PostgresMFARepository())
     assert done is None or done[0] == user_id
     return None if done is None else done[1]
 

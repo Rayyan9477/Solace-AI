@@ -17,6 +17,8 @@ TEMPLATE = AWS_DIR / "solace-staging.yaml"
 POLICY_FILE = AWS_DIR / "solace-staging-deployer-policy.json"
 POLICY = json.loads(POLICY_FILE.read_text(encoding="utf-8"))
 HOST_POLICY_FILE = AWS_DIR / "solace-staging-deployer-host-policy.json"
+ROLES_POLICY_FILE = AWS_DIR / "solace-staging-roles-policy.json"
+BOUNDARY_FILE = AWS_DIR / "solace-staging-boundary.json"
 DEPLOY = (AWS_DIR / "DEPLOY.md").read_text(encoding="utf-8")
 ACCOUNT = "253025918446"
 EC2 = f"arn:aws:ec2:us-east-1:{ACCOUNT}:"
@@ -27,18 +29,18 @@ BOUNDARY = f"arn:aws:iam::{ACCOUNT}:policy/solace-staging-boundary"
 # names and paths that would hand a container AWS credentials other than the instance role (handed over by WS-03.19)
 CREDENTIAL_FILE_NAMES = {"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE"}
 
-def _runbook_policy(name):
-    """The policy document that DEPLOY.md 0.1 has the owner write to ``/tmp/<name>.json``."""
-    found = re.findall(rf"^cat >/tmp/{name}\.json <<'JSON'\n(.*?)^JSON$", DEPLOY, re.M | re.S)
-    assert len(found) == 1, f"DEPLOY.md has {len(found)} documents named {name}"
-    return json.loads(found[0])
+def _roles_policy():
+    return json.loads(ROLES_POLICY_FILE.read_text(encoding="utf-8"))
+
+def _boundary():
+    return json.loads(BOUNDARY_FILE.read_text(encoding="utf-8"))
 
 def _host_policy():
     return json.loads(HOST_POLICY_FILE.read_text(encoding="utf-8"))
 
 def _deployer():
-    """Every statement MedCodex-Local gets: the two JSON files and the role policy of the runbook."""
-    return POLICY["Statement"] + _runbook_policy("solace-staging-roles")["Statement"] + _host_policy()["Statement"]
+    """Every statement MedCodex-Local gets: the three JSON files of its policies."""
+    return POLICY["Statement"] + _roles_policy()["Statement"] + _host_policy()["Statement"]
 
 def _list(value):
     return [value] if isinstance(value, str | dict) else list(value or [])
@@ -72,7 +74,7 @@ def test_policy_is_a_managed_policy_for_the_existing_user():
     assert set(POLICY) == {"Version", "Statement"}
     assert re.search(r"create-policy\s.*?--policy-name SolaceStagingDeployerForMedCodexLocal\b", DEPLOY, re.S)
     assert re.search(r"create-policy\s.*?--policy-name SolaceStagingHostForMedCodexLocal\b", DEPLOY, re.S)
-    for doc in (POLICY, _host_policy(), _runbook_policy("solace-staging-roles"), _runbook_policy("solace-staging-boundary")):
+    for doc in (POLICY, _host_policy(), _roles_policy(), _boundary()):
         assert set(doc) == {"Version", "Statement"} and doc["Version"] == "2012-10-17"
         assert len(json.dumps(doc, separators=(",", ":"))) <= 6144  # IAM managed-policy size limit
     assert "MedCodex-Local" in DEPLOY and "attach-user-policy" in DEPLOY
@@ -91,7 +93,9 @@ def _when(equals):
 # Sid -> (resources, condition) of every statement the deployer gets. A wider ARN, a lost condition or an extra
 # statement in the grant of a long-lived access key has to be a decision, so it fails here first.
 SCOPES = {
-    "Stacks": ([f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging*/*"], None),
+    "Stacks": ([f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging/*"], None),
+    # the watcher is the owner's: the deployer reads its topic, to see whether its mail is confirmed (WS-03.F10)
+    "WatchStackOutputs": ([f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/solace-staging-watch/*"], None),
     "UnscopedReads": (["*"], None),
     "LaunchTagged": ([EC2 + "instance/*", EC2 + "volume/*"], _when({"aws:RequestTag/Project": "solace-staging"})),
     "LaunchAmazonImage": (["arn:aws:ec2:us-east-1::image/*"], _when({"ec2:Owner": "amazon"})),
@@ -140,6 +144,8 @@ SCOPES = {
                                     "arn:aws:automate:us-east-1:ec2:recover", "arn:aws:automate:us-east-1:ec2:reboot"]}}),
     "AlarmActionsRole": ([f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/events.amazonaws.com/AWSServiceRoleForCloudWatchEvents"],
                          _when({"iam:AWSServiceName": "events.amazonaws.com"})),
+    # it only reads, and only what this user itself may do (the preflight of the release gate, DEPLOY.md 0.2)
+    "SimulateOwnGrant": ([f"arn:aws:iam::{ACCOUNT}:user/MedCodex-Local"], None),
     "DnsZone": (["arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"], None),
     "DnsAddressRecords": (["arn:aws:route53:::hostedzone/HOSTEDZONEIDNOTSET"], {"ForAllValues:StringEquals": {
         "route53:ChangeResourceRecordSetsRecordTypes": ["A"]}}),
@@ -164,6 +170,7 @@ def test_deployer_iam_actions_are_exactly_the_reviewed_ones():
         "SolaceStagingAttachSsmCoreOnly": {"iam:AttachRolePolicy"},
         "SolaceStagingPassRoleToEc2": {"iam:PassRole"},
         "AlarmActionsRole": {"iam:CreateServiceLinkedRole"},
+        "SimulateOwnGrant": {"iam:SimulatePrincipalPolicy"},
         "SolaceStagingInstanceProfile": {
             "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:UntagRole", "iam:DeleteRolePolicy", "iam:GetRolePolicy",
             "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:DetachRolePolicy", "iam:CreateInstanceProfile",
@@ -189,7 +196,7 @@ SSM_CORE_ACTIONS = {
     "ec2messages:GetMessages", "ec2messages:SendReply"}
 
 def test_the_boundary_allows_only_what_the_host_may_ever_hold(cfn_template):
-    everything = _runbook_policy("solace-staging-boundary")["Statement"]
+    everything = _boundary()["Statement"]
     assert all(set(s) <= {"Sid", "Effect", "Action", "Resource", "Condition"} for s in everything)
     assert {s["Sid"]: (s["Effect"], set(_acts(s)), _list(s["Resource"]), s.get("Condition")) for s in everything
             if s["Effect"] != "Allow"} == {
@@ -222,7 +229,7 @@ def _denied_by_the_boundary(action, arn, context):
     return any(s["Effect"] == "Deny" and applies(s.get("Condition", {}))
                and any(fnmatch.fnmatchcase(action, a) for a in _acts(s))
                and any(fnmatch.fnmatchcase(arn, r) for r in _list(s["Resource"]))
-               for s in _runbook_policy("solace-staging-boundary")["Statement"])
+               for s in _boundary()["Statement"])
 
 def test_no_role_of_the_deployer_can_reach_or_remove_a_backup_from_outside():
     # the user may create a bounded role, trust itself and assume it, so the deny on the user alone stops nothing
@@ -704,12 +711,12 @@ def test_the_revocation_looks_for_everything_the_deployer_can_create():
                  "sns:Subscribe": "aws sns list-subscriptions",
                  "route53:ChangeResourceRecordSets": "aws route53 list-resource-record-sets"}
     harmless = {"cloudformation:CreateStack": "stacks", "cloudformation:CreateChangeSet": "stacks",
-                "ec2:CreateSecurityGroup": "security groups", "budgets:CreateBudget": "budgets",
+                "ec2:CreateSecurityGroup": "security groups", "budgets:ModifyBudget": "budgets",
                 "iam:CreateInstanceProfile": "instance profiles", "ses:CreateEmailIdentity": "SES identities",
                 "ec2:CreateVolume": "empty volumes", "ec2:AllocateAddress": "Elastic IP addresses", "sns:CreateTopic": "alarm topics",
                 "iam:CreateServiceLinkedRole": "service-linked role"}
     only_attributes = {"ec2:CreateTags"}
-    creates = {a for a in _policy_actions() if re.search(r":(Create|Run|Allocate|Subscribe|PutMetricAlarm|ChangeResource)", a)}
+    creates = {a for a in _policy_actions() if re.search(r":(Create|Run|Allocate|Subscribe|PutMetricAlarm|ChangeResource|ModifyBudget)", a)}
     assert creates == set(looks_for) | set(harmless) | only_attributes
     revoke = _revocation()
     for command in looks_for.values():

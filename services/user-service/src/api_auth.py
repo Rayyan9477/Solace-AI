@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal, NoReturn
 from uuid import UUID, uuid4
@@ -31,7 +31,7 @@ from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
 
 from .domain.entities import User, normalize_email, normalize_locale
-from .domain.service import UserService
+from .domain.service import NOT_ADMITTED, STILL_ON_CALL, UserService
 from .domain.value_objects import clean_display_name
 from .infrastructure.jwt_service import (
     REAUTH_TOKEN_TTL_SECONDS,
@@ -123,7 +123,9 @@ def _mask_email(email: str) -> str:
     if "@" not in email:
         return "***"
     local, domain = email.rsplit("@", 1)
-    if len(local) <= 2:
+    if len(local) <= 1:
+        masked = "***"
+    elif len(local) == 2:
         masked = local[0] + "***"
     else:
         masked = local[0] + "***" + local[-1]
@@ -317,20 +319,28 @@ def _reset_resend_throttle() -> None:
     _resend_attempts.clear()
 
 
+def _resend_emails_allowed(budgets: Mapping[str, int], *, now: float | None = None) -> bool:
+    """Whether every budget, a name and its limit, has room for one more email. It is recorded in all of them or, if one is used
+    up, in none: a request that sends nothing costs nothing (WS-08.F6). Enumeration-safe by construction: it neither reads
+    account state nor branches on registration status — it only counts requests per normalized name."""
+    now = time.monotonic() if now is None else now
+    window_start = now - _RESEND_THROTTLE_WINDOW_SECONDS
+    recent = {key: [t for t in _resend_attempts.get(key, []) if t >= window_start] for key in budgets}
+    allowed = all(len(recent[key]) < limit for key, limit in budgets.items())
+    for key, attempts in recent.items():
+        if allowed:
+            attempts.append(now)
+        if attempts:
+            _resend_attempts[key] = attempts
+        else:
+            _resend_attempts.pop(key, None)
+    return allowed
+
+
 def _resend_email_allowed(email: str, *, now: float | None = None) -> bool:
     """Record a resend attempt for ``email`` and report whether it is within the
-    per-account budget. Enumeration-safe by construction: it neither reads account state
-    nor branches on registration status — it only counts requests per normalized address."""
-    now = time.monotonic() if now is None else now
-    key = (email or "").strip().lower()
-    window_start = now - _RESEND_THROTTLE_WINDOW_SECONDS
-    recent = [t for t in _resend_attempts.get(key, []) if t >= window_start]
-    if len(recent) >= _RESEND_THROTTLE_MAX:
-        _resend_attempts[key] = recent
-        return False
-    recent.append(now)
-    _resend_attempts[key] = recent
-    return True
+    per-account budget."""
+    return _resend_emails_allowed({(email or "").strip().lower(): _RESEND_THROTTLE_MAX}, now=now)
 
 
 async def _audit_account_event(
@@ -563,6 +573,9 @@ async def register(
     after the response, so it does not wait for either; the audit row of each case is written there too, before the mail.
     The caller's password is stored for a new address only, so
     ``login`` must not tell the two cases apart either.
+
+    With REGISTRATION_ADMISSION=list an address that no operator admitted gets the same answer after the same work, and
+    no account and no mail (WS-14.F7).
     """
     # Hash password
     password_hash = await password_service.hash_password_async(request_data.password)
@@ -582,6 +595,12 @@ async def register(
             "outcome": AuditOutcome.DENIED, "action": _REGISTER, "reason_code": "address_not_available"}
         background_tasks.add_task(_write_account_row, request)
         background_tasks.add_task(_notify_account_exists, user_service, request_data.email)
+        return RegisterResponse()
+
+    if result.error_code == NOT_ADMITTED:
+        request.state.account_row = {
+            "outcome": AuditOutcome.DENIED, "action": _REGISTER, "reason_code": "address_not_admitted"}
+        background_tasks.add_task(_write_account_row, request)
         return RegisterResponse()
 
     if not result.success or not result.user:
@@ -1162,7 +1181,7 @@ async def change_password(
     only if ``new_password`` is not the password either. Without that count ``new_password`` could be used for guessing.
 
     A reset link that is out ends first, so that it cannot undo the change. If the change is then refused, the user asks for a
-    new link.
+    new link. The same call keeps what a link to a Google account proves for the second factor (WS-08.F6).
     """
     user_id, session_id = current_user.user_id, current_user.session_id
     if session_id is None:
@@ -1266,6 +1285,8 @@ async def delete_current_user(
     fails, the answer stays the same: the erasure cannot be repeated, and its id is the user's only receipt. A refresh
     of such a session is refused, because the account is read again there.
 
+    Whoever is on call gets a 409 and stays: the crisis pages would go to nobody (WS-14.F7). An admin takes them off first.
+
     After a failed erasure the account is read again. If that fails too, the sessions end: an owner who still has the
     account can sign in again, also with Google, because the links to external accounts end only with the account.
     """
@@ -1313,6 +1334,14 @@ async def delete_current_user(
                                    user_id=user_id, reason_code="account_deleted" if gone else "deletion_unconfirmed")
 
     if not result.success:
+        if result.error_code == "ON_CALL":
+            await audit_auth_event(
+                AuditEventType.ACCOUNT_DELETED, outcome=AuditOutcome.DENIED, action=_DELETE_ACCOUNT, user_id=user_id,
+                reason_code="on_call", session_id=current_user.session_id)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "ON_CALL", "message": STILL_ON_CALL},
+            )
         if result.error_code == "USER_NOT_FOUND":
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

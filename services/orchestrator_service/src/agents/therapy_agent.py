@@ -13,8 +13,7 @@ import structlog
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from solace_clinical import DEFAULT_LOCALE, UNDETERMINED_LOCALE, crisis_resources, served_locale
-from solace_clinical.resources import FALLBACK_RESOURCES
+from solace_clinical import DEFAULT_LOCALE
 
 from ..events import session_uuid
 from ..infrastructure.clients import (
@@ -33,7 +32,7 @@ from ..langgraph.state_schema import (
     AgentResult,
     found_level,
 )
-from ..response.safety_copy import safety_footer
+from ..response.safety_copy import listed_resources, safety_footer
 from .provider_sessions import (
     ProviderRisk,
     answer_body,
@@ -262,6 +261,10 @@ def _running_watch(state: OrchestratorState) -> dict[str, Any] | None:
     if not (state.get("safety_flags") or {}).get("watch_active"):
         return None
     watch: dict[str, Any] = state.get("crisis_watch") or {}
+    if watch.get("elsewhere"):  # a crisis of another chat, of which the provider has its report
+        if not watch.get("own"):
+            return None
+        watch = watch["own"]  # and one of this chat before it, which still runs
     try:
         times = {name: datetime.fromisoformat(watch[name]) for name in ("started_at", "until")}
         turns = watch["turns_remaining"]
@@ -280,8 +283,7 @@ def _with_our_list(reply: str, locale: str | None) -> str:
     The provider lists them when it knows of a risk, and the graph adds them to each reply in a crisis watch and at
     ELEVATED, unless it finds its own list there. So the user would read every contact twice.
     """
-    served = served_locale(locale)  # nothing is served here, so the counter of served fallbacks must not move
-    resources = FALLBACK_RESOURCES if served == UNDETERMINED_LOCALE else crisis_resources(served)
+    resources = listed_resources(locale)
     listed = "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
     return reply.replace(listed, safety_footer(resources).partition("\n")[2])
 

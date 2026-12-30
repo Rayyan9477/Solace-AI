@@ -275,6 +275,19 @@ async def test_mvp_070_a_strict_service_without_a_pool_does_not_start(composed, 
     assert refused.value.component == "thread_registry"
 
 
+@pytest.mark.parametrize("own,bare", [("staging", "test"), ("production", "production"), ("development", "production")])
+async def test_mvp_294_a_strict_start_with_the_replay_buffer_is_refused(composed, monkeypatch, own, bare):
+    """WS-11.F6: the lifespan itself asks ``assert_replay_allowed``, before it builds anything."""
+    monkeypatch.setattr(composed.main, "assert_peer_endpoints", lambda environment: None)
+    monkeypatch.setenv("ENVIRONMENT", bare)
+    monkeypatch.setenv("ORCHESTRATOR_ENVIRONMENT", own)
+    monkeypatch.setenv("ORCHESTRATOR_ENABLE_WS_REPLAY", "true")
+    with pytest.raises(StartupDependencyError) as refused:
+        async with composed.main.lifespan(composed.app):
+            pytest.fail("the service must not start")
+    assert refused.value.component == "ws_replay" and _LLM.built == 0
+
+
 async def test_mvp_160_the_graph_is_built_after_the_llm_is_configured(composed, monkeypatch):
     """The builder keeps the supervisor's client at build time: built first, it never asks the LLM about a crisis."""
     from services.orchestrator_service.src.langgraph.supervisor import get_supervisor_llm_client

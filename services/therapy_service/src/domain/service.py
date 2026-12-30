@@ -98,6 +98,8 @@ FINAL_PERSIST_RESERVE_SECONDS = 1.0
 # A turn after a long pause waits this long for the end of the old session. The orchestrator then still has to start the
 # next one and to get the reply, all within the 10 s of its agent node.
 IDLE_END_SECONDS = 2.0
+# How long the event of a delivered intervention may take, its wait for the ones before it included.
+INTERVENTION_EVENT_SECONDS = 10.0
 
 # A start waits this long for the number of its session, and then fails.
 NUMBER_READ_SECONDS = 2.0
@@ -130,6 +132,20 @@ MAX_UNANSWERED_ENDS = 1024
 # the removal expires (REMOVED_MARKER_TTL_SECONDS). The gap is for two clocks and a slow turn. No turn uses the copy
 # then, but it still becomes the record of the session if there is none (``_unrecorded_copy``).
 MAX_UNCONFIRMED_COPY_SECONDS = 6600
+
+# A session that no request has used for ``session_timeout_minutes`` and so much longer leaves the memory of the worker,
+# where its words are in clear, if Redis has all of it (WS-15.F7). With the pause between two sweeps that is before
+# MAX_UNCONFIRMED_COPY_SECONDS: after that nobody can tell whether another worker has removed the session.
+MEMORY_MARGIN_SECONDS = 1800
+MEMORY_SWEEP_SECONDS = 300
+
+# So many sessions stay in memory. Beyond it the least recently used ones go, but none that a turn can still be using.
+MAX_CACHED_SESSIONS = 1024
+IN_USE_SECONDS = 60
+
+# So long does the session store keep a session after its last write (its ``session_ttl``). What it does not have any
+# more, or never got, is not kept in clear for longer.
+MAX_UNSTORED_COPY_SECONDS = 14 * 86400
 
 # So often does an end record the session again because another turn was stored before it could be removed.
 MAX_REMOVAL_TRIES = 5
@@ -487,6 +503,7 @@ class TherapyOrchestrator(ServiceBase):
         self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
         self._crisis_retrier = crisis_retrier  # goes on with a page whose first publish failed
         self._erase_events = erase_events  # deletes the event rows of a user
+        self._intervention_events = asyncio.Lock()  # one at a time: the page of a crisis needs a connection too
         self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
         # The sessions of which this process has seen the removal marker; without a store, the ones that it has removed.
         self._removed_sessions: OrderedDict[UUID, None] = OrderedDict()
@@ -500,6 +517,7 @@ class TherapyOrchestrator(ServiceBase):
         self._user_risks: OrderedDict[UUID, SessionState] = OrderedDict()
         # The idle ends whose removal was sent, with their time: nobody has heard yet whether it was carried out.
         self._unanswered_ends: OrderedDict[UUID, tuple[SessionState, datetime]] = OrderedDict()
+        self._sweeping = False  # ``drop_unused_sessions`` runs
         self._initialized = False
         self._stats = {
             "sessions_started": 0,
@@ -584,6 +602,127 @@ class TherapyOrchestrator(ServiceBase):
         if durable is not None:
             return self._reconcile(session, durable)
         return None if self._is_unconfirmed(session) else session
+
+    async def run_memory_sweep(self) -> None:
+        """Take unused sessions out of memory for as long as the service runs."""
+        while True:
+            await asyncio.sleep(MEMORY_SWEEP_SECONDS)
+            try:
+                await self.drop_unused_sessions()
+            except Exception as e:
+                logger.error("therapy_memory_sweep_failed", error_type=type(e).__name__)
+
+    def _make_room(self) -> None:
+        """Start a sweep when there are more sessions than ``MAX_CACHED_SESSIONS``; nobody waits for it."""
+        if (self._session_store is not None and self._session_manager is not None and not self._sweeping
+                and self._session_manager.get_active_session_count() > MAX_CACHED_SESSIONS):
+            _keep_running(self.drop_unused_sessions())
+
+    async def drop_unused_sessions(self) -> int:
+        """Take the sessions out of memory that nobody has used for the pause that ends a session plus
+        ``MEMORY_MARGIN_SECONDS``, and the least recently used ones beyond ``MAX_CACHED_SESSIONS``. Returns how many went.
+
+        The next request brings a session back from the store. So one that the store does not have as it is here stays,
+        or is stored first when there are too many (:meth:`_let_go`), and without a store, which only a development start
+        lacks, every one stays. While the store does not answer only the limit holds, and only for sessions without a risk."""
+        if self._session_store is None or self._session_manager is None or self._sweeping:
+            return 0
+        self._sweeping, dropped, answers = True, 0, True
+        pause = self._settings.session_timeout_minutes * 60 + MEMORY_MARGIN_SECONDS
+        beyond = self._session_manager.get_active_session_count() - MAX_CACHED_SESSIONS
+        try:
+            for session in self._session_manager.least_used_first():
+                used, stored, removed = self._session_manager.last_used(session.session_id), None, False
+                readable = True
+                if used is None:
+                    continue
+                if time.monotonic() - used < (IN_USE_SECONDS if dropped < beyond else pause):
+                    break  # the others were used later
+                if answers:
+                    try:
+                        stored, removed = await _within(
+                            self._read_unused(session), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+                    except UNREADABLE_SESSION as e:  # this copy is all that anybody can read
+                        readable = False
+                        logger.warning("therapy_unused_session_unreadable", error_type=type(e).__name__)
+                    except Exception as e:
+                        logger.warning("therapy_memory_sweep_without_store", error_type=type(e).__name__)
+                        answers = False  # the others would only wait for it as well
+                if not answers and dropped >= beyond:
+                    break
+                if self._session_manager.last_used(session.session_id) == used:  # else in use again, or erased
+                    with acting_as_user(session.user_id):
+                        dropped += await self._let_go(session, stored, removed, answers=answers, readable=readable,
+                                                      beyond_limit=dropped < beyond)
+        finally:
+            self._sweeping = False
+        if dropped:
+            logger.info("therapy_unused_sessions_dropped", count=dropped)
+        return dropped
+
+    async def _let_go(
+        self, session: SessionState, stored: SessionState | None, removed: bool, *, answers: bool, readable: bool,
+        beyond_limit: bool,
+    ) -> bool:
+        """Take one unused session out of memory, if nothing is lost with it; whether it went.
+
+        It goes when the store has all of it. When another worker has ended or deleted it, its record first gets the risk
+        that only this copy may know. Any other copy with a risk stays, however old: it may be the only one. A calm one
+        goes when the store would have dropped it by now; until then an end can still make its record. After that time a
+        copy that stays loses its words. ``beyond_limit`` a calm one goes at once, but it is stored first
+        (:meth:`_store_unused`): what is lost is only what the store cannot take, or has lost for so long that it may have
+        been removed (:meth:`_is_unconfirmed`). One whose stored copy is not
+        ``readable`` stays, because nobody could bring it back. Without ``answers`` of the store nobody knows any of that,
+        and only the limit counts."""
+        from ..infrastructure.redis_session_repository import has_all_of
+        session_id = session.session_id
+        if removed or session_id in self._removed_sessions:
+            try:
+                await self._record_late_risk(session, CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+            except Exception as e:  # the copy still has the risk, and a later sweep tries again
+                logger.error("session_record_not_corrected", session_id=str(session_id), error_type=type(e).__name__)
+                return False
+            return True
+
+        def calm() -> bool:
+            return known_risk(session.current_risk) == RiskLevel.NONE and not session.safety_flags
+
+        def drop() -> bool:
+            self._unanswered_ends.pop(session_id, None)  # it holds the whole session as well
+            self._session_manager.drop_session(session_id)
+            return True
+
+        expired = answers and _now() - session.updated_at > timedelta(seconds=MAX_UNSTORED_COPY_SECONDS)
+        if stored is not None or expired:  # its removal was not carried out, or nobody will ever confirm it
+            self._unanswered_ends.pop(session_id, None)
+        if (stored is not None and has_all_of(stored, session)) or (calm() and expired):
+            return drop()
+        if calm() and beyond_limit and readable:
+            # A stored session was not removed, however old this copy is. Without one nobody could tell.
+            if answers and (stored is not None or not self._is_unconfirmed(session)):
+                session = session if stored is None else self._reconcile(session, stored)
+                if not await self._store_unused(session):
+                    return self._session_manager.last_used(session_id) is None  # removed meanwhile, or in use again
+            if calm():
+                return drop()
+        if expired:
+            session.messages.clear()
+        return False
+
+    async def _store_unused(self, session: SessionState) -> bool:
+        """Store a session that is to leave the memory, if the store can take it. False when it may not be dropped any
+        more: a request has used it meanwhile, or another worker has removed it."""
+        used = self._session_manager.last_used(session.session_id)
+        await self._persist_session(session, timeout=CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+        return self._session_manager.last_used(session.session_id) == used is not None
+
+    async def _read_unused(self, session: SessionState) -> tuple[Any, bool]:
+        """What is stored of a session, and whether a worker has removed it. Forgets a user whom another worker has erased.
+        Unlike :meth:`_read_stored` always the blob: a copy that is current can still have more than was stored."""
+        if await self._is_erased(session.user_id, session.started_at):
+            return None, False
+        stored = await _stored(self._session_store.get_session, session.session_id)
+        return stored, stored is None and await self._session_store.is_removed(session.session_id)
 
     async def _newest_copy(self, session: Any, *, timeout: float) -> Any:
         """The session as another request, on any worker, has left it while this turn waited; ``session`` when nobody
@@ -732,13 +871,33 @@ class TherapyOrchestrator(ServiceBase):
         await self._event_bus.publish(event)
         if not await self._is_known_erased(event.user_id):
             return True
+        await self._erase_event_rows(event.user_id)
+        return False
+
+    async def _erase_event_rows(self, user_id: UUID) -> None:
         if self._erase_events is not None:
             try:
-                with acting_as_user(event.user_id):
-                    await self._erase_events(event.user_id)
+                with acting_as_user(user_id):
+                    await self._erase_events(user_id)
             except Exception as e:  # a repeated erasure deletes them
                 logger.error("therapy_event_rows_not_erased", error_type=type(e).__name__)
-        return False
+
+    async def _tell_intervention(self, event: Any) -> None:
+        """Publish the event of a delivered intervention, which analytics counts (WS-11.F7). Nobody waits for it, and one
+        that takes too long is lost."""
+        async def in_turn() -> None:
+            async with self._intervention_events:
+                if not self._erased_since(event.user_id, event.timestamp):
+                    await self._publish(event)
+
+        try:
+            await _within(in_turn(), INTERVENTION_EVENT_SECONDS)
+        except Exception as e:
+            logger.warning("therapy_intervention_event_lost", error_type=type(e).__name__)
+            if await self._is_known_erased(event.user_id):  # by any worker, and it may be stored all the same
+                await self._erase_event_rows(event.user_id)
+        finally:
+            self._forget_refused(event.user_id)  # the request is over: the bus must not remember an erased user
 
     def _refuse_user(self, user_id: UUID, until: datetime) -> None:
         """Take note of an erasure, and forget the user if it is news: later on they may have a new session."""
@@ -1062,6 +1221,7 @@ class TherapyOrchestrator(ServiceBase):
             return await self._start_session(user_id, treatment_plan_id, context)
         finally:
             self._forget_refused(user_id)
+            self._make_room()
 
     async def _start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
         from ..infrastructure.redis_session_repository import take_risk
@@ -1231,6 +1391,7 @@ class TherapyOrchestrator(ServiceBase):
             for sharing in turn.sharing:
                 await asyncio.shield(sharing)
             self._forget_refused(user_id)
+            self._make_room()
 
     async def take_risk_report(
         self, user_id: UUID, chat_session_id: UUID, level: RiskLevel, flags: Iterable[str], message_at: datetime,
@@ -1328,14 +1489,16 @@ class TherapyOrchestrator(ServiceBase):
             logger.error("session_store_unavailable", session_id=str(session_id), error_type=type(e).__name__)
             session = self._session_manager.get_session(session_id)
             unknown = session is None and session_id not in self._removed_sessions
-            undecipherable = isinstance(e, PHIDecryptError)
+            unreadable = isinstance(e, UNREADABLE_SESSION)
             degraded.append(SESSION_STORE_UNAVAILABLE)
-            if unknown and not is_crisis and not undecipherable:
+            if unknown and not is_crisis and not unreadable:
                 raise
             if unknown and not is_crisis:
                 turn.unknown = True  # nobody can read what it holds
-                # The next message would fail in the same way for as long as the key lives. So the caller is told to
-                # start another session; what is stored stays as it is.
+                # Its key is lost, or it has a value that this release does not know (WS-15.F7). The next message would
+                # fail in the same way for as long as the key in Redis lives. So the caller is told to start another
+                # session; what is stored stays as it is, and the next one gets the risk of the person as after any end.
+                await self._hand_on_risk_of_person(user_id, timeout=min(IDLE_END_SECONDS, time_left()))
                 return failure(f"Session {session_id} cannot be read", "SESSION_NOT_FOUND")
             if unknown:
                 # The session may well exist. The crisis reply needs nothing from it.
@@ -1411,7 +1574,7 @@ class TherapyOrchestrator(ServiceBase):
                     ),
                     timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
                 )
-                pinned_context = self._context_assembler.pinned_context(memory_context)
+                pinned_context = self._context_assembler.pinned_context(memory_context, conversation_history)
                 memory_available = not memory_context.unavailable
             except Exception as e:
                 logger.warning("context_assembly_failed", error_type=type(e).__name__, session_id=str(session_id))
@@ -1521,6 +1684,12 @@ class TherapyOrchestrator(ServiceBase):
         stored = await self._persist_session(session, timeout=deadline - time.perf_counter())
         if not stored and SESSION_PERSIST_FAILED not in degraded:
             degraded.append(SESSION_PERSIST_FAILED)
+        if technique and self._event_bus:
+            from ..events import WITHHELD, InterventionCompletedEvent
+            event = InterventionCompletedEvent.create(
+                uuid4(), session_id, user_id, WITHHELD, engagement, modality=technique.modality.value,
+                correlation_id=turn_id)
+            _keep_running(self._tell_intervention(event))
 
         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
 
@@ -1637,6 +1806,26 @@ class TherapyOrchestrator(ServiceBase):
         left = None if timeout is None else timeout - (time.perf_counter() - began)
         if not await self._persist_session(waiting, timeout=left):
             raise RuntimeError("the risk of an idle session could not be handed on")
+
+    async def _hand_on_risk_of_person(self, user_id: UUID, *, timeout: float) -> None:
+        """:meth:`_hand_on_risk` for a session that nobody can read (WS-15.F7): whether it had a risk only the person's own
+        one can tell, also when its window is over. Never raises: the caller starts the next session all the same, and that
+        takes a risk whose window runs from there."""
+        from ..infrastructure.redis_session_repository import take_risk
+        person, began = SessionState(user_id=user_id), time.perf_counter()
+        try:
+            if hasattr(self._session_store, "share_risk"):
+                try:
+                    shared = await _within(self._session_store.share_risk(person), timeout / 2)
+                except Exception as e:
+                    logger.error("therapy_user_risk_not_shared", error_type=type(e).__name__)
+                    shared = None
+                for known in (shared, self._user_risks.get(user_id)):
+                    if known is not None:
+                        take_risk(person, known)
+            await self._hand_on_risk(person, timeout=timeout - (time.perf_counter() - began))
+        except Exception as e:
+            logger.error("therapy_risk_not_handed_on", error_type=type(e).__name__)
 
     async def _handed_on_sessions(self, user_id: UUID) -> list[SessionState]:
         """The user's sessions that have a risk and no message: only :meth:`_hand_on_risk` makes one. Most wait for
@@ -2091,12 +2280,18 @@ class TherapyOrchestrator(ServiceBase):
     def _take_risk_of_person(session: SessionState, person: SessionState) -> None:
         """Bring the risk of ``person`` into their ``session`` while its window runs. When the orchestrator saw it in the
         chat of a session that was already there, it stays until that session ends, however late the next message comes:
-        as the watch of the chat does it (:meth:`_take_told_risk`)."""
-        from ..infrastructure.redis_session_repository import take_risk
+        as the watch of the chat does it (:meth:`_take_told_risk`).
+
+        A window that is over comes as well (WS-15.F7): its turns can have been used up in another chat, and with the old
+        count this session, or the one after it, would start it again. Only where the session has a window: a risk of
+        which nobody knows the time stays strict."""
+        from ..infrastructure.redis_session_repository import merge_windows, take_risk
         seen_at = person.risk_chats.get(session.chat_session_id) if session.chat_session_id else None
         seen_here = seen_at is not None and seen_at >= session.started_at
         if seen_here or risk_runs(person):
             take_risk(session, person)
+        else:
+            merge_windows(session, person, [name for name in CRISIS_WINDOWS if getattr(session, f"{name}_until")])
         session.risk_seen_here = session.risk_seen_here or seen_here
 
     async def _share_turn_risk(self, user_id: UUID, turn: _Turn) -> None:
@@ -2369,6 +2564,7 @@ class TherapyOrchestrator(ServiceBase):
                         "modality": treatment_plan.primary_modality.value,
                         "session_number": session.session_number,
                     },
+                    repeat_if_cut=True,
                 ),
                 timeout=time_left(),
             )
@@ -2379,11 +2575,14 @@ class TherapyOrchestrator(ServiceBase):
             reason = "empty"
         except LLMUnavailableError as e:
             error_type = type(e).__name__
-            reason = {"timeout": "timeout", "empty_response": "empty"}.get(e.reason, "unavailable")
+            # A reply that was cut or filtered is no answer, so nothing of it is shown or stored (WS-09.F7).
+            # ``unavailable`` is only an LLM that is switched off: the alert LlmAnswersLost leaves it out.
+            reason = {"empty_response": "empty", "not_configured": "unavailable", "disabled": "unavailable"}.get(
+                e.reason, e.reason)
         except TimeoutError as e:
             error_type, reason = type(e).__name__, "timeout"
         except Exception as e:
-            error_type, reason = type(e).__name__, "unavailable"
+            error_type, reason = type(e).__name__, "error"
 
         # The type only: an error can quote the message.
         logger.warning("llm_generation_failed_using_fallback", reason=reason, error_type=error_type)
@@ -2768,7 +2967,7 @@ class TherapyOrchestrator(ServiceBase):
 
         if self._session_manager:
             # Get user's active session history
-            user_sessions = self._session_manager.get_user_sessions(user_id)
+            user_sessions = await self._running_sessions(user_id)
             completed_sessions += len(user_sessions)
 
             for session in user_sessions:
@@ -2821,6 +3020,21 @@ class TherapyOrchestrator(ServiceBase):
             "mood_trend": mood_trend,
             "engagement_score": round(avg_engagement, 2),
         }
+
+    async def _running_sessions(self, user_id: UUID) -> list[SessionState]:
+        """The user's sessions that have not ended: those in memory, and those that only the store has any more. Never
+        raises: without an answer of the store the ones in memory count."""
+        running = self._session_manager.get_user_sessions(user_id)
+        if not hasattr(self._session_store, "get_active_sessions"):
+            return running
+        try:
+            stored = await _within(
+                self._session_store.get_active_sessions(user_id), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
+        except Exception as e:
+            logger.warning("therapy_running_sessions_not_read", error_type=type(e).__name__)
+            return running
+        known = {session.session_id for session in running}
+        return running + [s for s in stored if s.session_id not in known and not self._is_removed(s)]
 
     def _calculate_streak_days(self, session_dates: list[datetime]) -> int:
         """Calculate consecutive days with sessions ending at today or yesterday."""

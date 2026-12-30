@@ -166,6 +166,7 @@ services:
       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:?CADDY_ADMIN_EMAIL must be set}
       CADDY_API_SITE: api.${DOMAIN:?DOMAIN must be set}
       CADDY_AUTH_SITE: auth.${DOMAIN:?DOMAIN must be set}
+      GOMEMLIMIT: 800MiB   # Go frees memory sooner near this, below the limit of the container
     networks:
       - frontend
       - backend
@@ -176,13 +177,13 @@ services:
       resources:
         limits:
           cpus: "0.5"
-          memory: 256M
+          memory: 1G   # MAX_HELD_ANSWERS of solace_security.rate_limit wait here in a flood, and 256M was too little (WS-13.F11)
 
   # ---- App services: close host ports, add restart + log rotation ----
   orchestrator-service:
     ports: !reset []  # Only reachable via Caddy
     # the empty-secret check, then the CMD of the image
-    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--ws-max-size", "16384"]
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--timeout-keep-alive", "75", "--timeout-graceful-shutdown", "25", "--ws-max-size", "16384"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
@@ -218,6 +219,8 @@ services:
       <<: *app-strict-env
       USER_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
       USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:?USER_SERVICE_FRONTEND_URL must be set}
+      # Only an address that an operator admitted gets an account (scripts.admissions, WS-14.F7); strict refuses open.
+      REGISTRATION_ADMISSION: list
       # The localhost OAuth defaults are development only. Strict: empty while Google sign-in is off
       # (no client id), required once it is on.
       GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_CLIENT_ID:+${GOOGLE_OAUTH_REDIRECT_URI:?GOOGLE_OAUTH_REDIRECT_URI must be set when GOOGLE_OAUTH_CLIENT_ID is set}}
@@ -359,6 +362,9 @@ services:
       NOTIFICATION_FALLBACK_ONCALL_EMAIL: ${NOTIFICATION_FALLBACK_ONCALL_EMAIL:?NOTIFICATION_FALLBACK_ONCALL_EMAIL must be set}
       # always the API site (the link holds a one-time token); no env file can change it
       NOTIFICATION_ACK_BASE_URL: https://api.${DOMAIN:?DOMAIN must be set}
+      # its crisis-alert routes are behind Caddy's one hop; explicit origins are required in strict (WS-13.F11)
+      TRUSTED_PROXY_HOPS: "1"
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
     # x-strict-app's configs plus the paging check (see the header); compose replaces a merged
     # list, so all are written out here.
     configs:

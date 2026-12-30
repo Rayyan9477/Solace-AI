@@ -6,7 +6,7 @@
 #
 # Each alert has two parts, as the counter rules of Prometheus have (infrastructure/prometheus/rules/solace.yml): the
 # first holds for an hour after the last line, which also covers a line that was shipped late and a restart of Loki; the
-# second, failing="now", ends 5 minutes after the last line and mails again for a new one.
+# second, failing="now", ends 5 minutes after the last line (15 for the two about erasures) and mails again for a new one.
 #
 # They see JSON lines only, which staging and production always write. A dev service with DEBUG on writes plain text.
 groups:
@@ -276,6 +276,23 @@ groups:
           summary: "{{ $labels.service }} erased an account and did not end its sessions, seen in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#erasedaccountsessionsnotrevoked
 
+      - alert: KafkaRetentionNotShortened
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "kafka_topic_retention_not_shortened" | json | event="kafka_topic_retention_not_shortened" [1h])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} cannot shorten the retention of a Kafka topic: events outlive an erasure"
+          runbook_url: docs/runbooks/alerting.md#kafkaretentionnotshortened
+
+      - alert: KafkaRetentionNotShortened
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "kafka_topic_retention_not_shortened" | json | event="kafka_topic_retention_not_shortened" [5m])) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot shorten the retention of a Kafka topic: events outlive an erasure, seen in the last 5 minutes"
+          runbook_url: docs/runbooks/alerting.md#kafkaretentionnotshortened
+
       # more than 5 in 10 minutes; one is a passing fault. The second part needs as many, and ends 5 minutes after the last
       - alert: ConsentClaimUnavailable
         expr: sum by (service) (count_over_time({service=~".+"} |~ "consent_claim_unavailable" | json | event="consent_claim_unavailable" [10m])) > 5
@@ -293,3 +310,40 @@ groups:
         annotations:
           summary: "{{ $labels.service }} cannot read consent: chat is closed for everybody who signs in or refreshes, seen in the last 5 minutes"
           runbook_url: docs/runbooks/alerting.md#consentclaimunavailable
+
+      # WS-04.F6, D-24. user-service writes the line at every pass, every 5 minutes, while a request is open. So the second
+      # part looks back 15 minutes: with 5 it would come and go, and mail each time.
+      - alert: ErasureNotConfirmed
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_not_confirmed" | json | event="erasure_not_confirmed" [1h])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} waits for more than 24 hours for a service that has not erased a deleted user"
+          runbook_url: docs/runbooks/alerting.md#erasurenotconfirmed
+
+      - alert: ErasureNotConfirmed
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_not_confirmed" | json | event="erasure_not_confirmed" [15m])) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} waits for more than 24 hours for a service that has not erased a deleted user, seen in the last 15 minutes"
+          runbook_url: docs/runbooks/alerting.md#erasurenotconfirmed
+
+      # a pass every 5 minutes tries again, so one or two lines are a passing fault
+      - alert: ErasureRepeatFailing
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_repeat_(failed|pass_failed)" | json | event=~"erasure_repeat_(failed|pass_failed)" [1h])) > 2
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.service }} cannot repeat the erasure of deleted users: what was stored about them since stays"
+          runbook_url: docs/runbooks/alerting.md#erasurerepeatfailing
+
+      - alert: ErasureRepeatFailing
+        expr: sum by (service) (count_over_time({service=~".+"} |~ "erasure_repeat_(failed|pass_failed)" | json | event=~"erasure_repeat_(failed|pass_failed)" [1h])) > 2 and sum by (service) (count_over_time({service=~".+"} |~ "erasure_repeat_(failed|pass_failed)" | json | event=~"erasure_repeat_(failed|pass_failed)" [15m])) > 0
+        labels:
+          severity: page
+          failing: now
+        annotations:
+          summary: "{{ $labels.service }} cannot repeat the erasure of deleted users: what was stored about them since stays, seen in the last 15 minutes"
+          runbook_url: docs/runbooks/alerting.md#erasurerepeatfailing

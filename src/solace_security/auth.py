@@ -827,6 +827,14 @@ class JWTManager:
     def validate_access_token(self, token: str) -> AuthenticationResult:
         return self.decode_token(token, TokenType.ACCESS)
 
+    def read_access_token_claims(self, token: str) -> AuthenticationResult:
+        """Verify an access token WITHOUT asking the revocation store. Never for authentication.
+
+        For a caller that only sorts requests, such as the rate limiter: the route that serves the request
+        authenticates it with ``validate_access_token_async``, which asks the store.
+        """
+        return self._decode_claims(token, TokenType.ACCESS)
+
     async def validate_access_token_async(self, token: str) -> AuthenticationResult:
         """Async access-token validation WITH revocation check. Works with async
         blacklists (Redis) where the sync best-effort check cannot — the request

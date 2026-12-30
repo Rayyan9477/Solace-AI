@@ -61,8 +61,8 @@ def _body(path: str, user_id: str) -> dict | None:
 # (method, route template below the prefix): kind of caller, event type, orchestrator method, success status.
 AUDITED = {
     ("POST", "/detect"): ("service", AuditEventType.PHI_WRITE, "detect_personality", 200),
-    ("POST", "/style"): ("service", AuditEventType.PHI_WRITE, "get_style", 200),
-    ("POST", "/adapt"): ("service", AuditEventType.PHI_WRITE, "adapt_response", 200),
+    ("POST", "/style"): ("service", AuditEventType.PHI_READ, "get_style", 200),
+    ("POST", "/adapt"): ("service", AuditEventType.PHI_READ, "adapt_response", 200),
     ("GET", "/profile/{user_id}"): ("user", AuditEventType.PHI_READ, "get_profile", 200),
     ("POST", "/profile/update"): ("service", AuditEventType.PHI_WRITE, "get_profile", 200),
     ("DELETE", "/user/{user_id}"): ("user", AuditEventType.PHI_DELETE, "delete_user_data", 204),

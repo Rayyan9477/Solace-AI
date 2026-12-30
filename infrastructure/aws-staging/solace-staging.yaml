@@ -35,15 +35,17 @@ Parameters:
     Type: String
     Default: staging
     AllowedValues: [staging, production]
-    Description: The strict environment this host runs (tags and the login banner only; resource names do not change).
+    Description: >
+      The strict environment this host runs. UserData writes it once into the nightly audit check, so a
+      change never reaches a running host. Another environment needs a new stack (DEPLOY.md section 2.1).
 
   InstanceType:
     Type: String
     Default: m5.xlarge
     AllowedValues: [m5.large, m5.xlarge, m5.2xlarge, t3.xlarge, t3.2xlarge]
     Description: >
-      EC2 size. The full stack (postgres, redis, kafka, weaviate, 10 services) wants
-      ~8 GB free RAM; m5.xlarge (16 GB) is comfortable. m5.large (8 GB) is tight.
+      EC2 size. The limits of the strict stack add up to about 15 GB of RAM, so it needs m5.xlarge
+      (16 GB) or more. m5.large (8 GB) is too small for it.
 
   VolumeSizeGb:
     Type: Number
@@ -55,11 +57,11 @@ Parameters:
   DataVolumeSizeGb:
     Type: Number
     Default: 100
-    MinValue: 50
+    MinValue: 100
     MaxValue: 1000
     Description: >
       Size in GB of the data volume, mounted at /var/lib/docker (database, images, build cache).
-      It can grow later, never shrink.
+      It can grow later, never shrink. The caps of all stores need 100 (tests/deploy/test_ws03_f11_full_disk.py).
 
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
@@ -82,7 +84,7 @@ Parameters:
     AllowedPattern: "^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
     Description: >
       The DOMAIN of the settings file. With HostedZoneId, A records for it and for its names api,
-      auth and grafana point at the host. Empty: no DNS record is made.
+      auth, grafana and jaeger point at the host. Empty: no DNS record is made.
 
   HostedZoneId:
     Type: String
@@ -415,6 +417,7 @@ Resources:
     Properties:
       GroupDescription: solace-staging edge (HTTP and HTTPS to Caddy, no SSH, operators use SSM)
       VpcId: !Ref VpcId
+      # no UDP: Caddy serves HTTP/1.1 and HTTP/2 only (Caddyfile, protocols h1 h2)
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
@@ -426,11 +429,6 @@ Resources:
           ToPort: 443
           CidrIp: !Ref AllowedHttpCidr
           Description: HTTPS
-        - IpProtocol: udp
-          FromPort: 443
-          ToPort: 443
-          CidrIp: !Ref AllowedHttpCidr
-          Description: HTTP/3
       SecurityGroupEgress:
         - IpProtocol: "-1"
           CidrIp: 0.0.0.0/0
@@ -499,7 +497,7 @@ Resources:
             mountpoint -q /var/lib/docker
 
             dnf update -y
-            dnf install -y docker git python3 python3-pip python3.12 awscli-2 tar gzip unzip amazon-cloudwatch-agent
+            dnf install -y docker git python3 python3-pip python3.12 awscli-2 tar gzip unzip findutils util-linux procps-ng amazon-cloudwatch-agent
 
             # Decrypted secrets live only here: root-only, in memory, empty after every boot.
             grep -q ' /run/secrets tmpfs ' /etc/fstab || echo \
@@ -522,6 +520,15 @@ Resources:
             install -m 0755 "$DL/uv-x86_64-unknown-linux-gnu/uv" /usr/local/bin/uv
             rm -rf "$DL"
 
+            # The build cache and the container logs are on the disk of the database: without a cap they fill it.
+            mkdir -p /etc/docker
+            cat >/etc/docker/daemon.json <<'JSON'
+            {
+              "builder": {"gc": {"enabled": true, "policy": [{"keepStorage": "8GB", "all": true}]}},
+              "log-driver": "json-file",
+              "log-opts": {"max-size": "10m", "max-file": "3"}
+            }
+            JSON
             systemctl enable --now docker
             usermod -aG docker ec2-user || true
             docker --version
@@ -681,6 +688,16 @@ Resources:
       TTL: "300"
       ResourceRecords: [!Ref ElasticIp]
 
+  DnsJaeger:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "jaeger.${DomainName}"
+      Type: A
+      TTL: "300"
+      ResourceRecords: [!Ref ElasticIp]
+
   # Everything of docker: the database, the volumes, the images. It outlives the instance, and leaves a
   # snapshot when the stack goes.
   DataVolume:
@@ -807,7 +824,7 @@ Resources:
     Properties:
       AlarmDescription: >
         Data volume of the host (database, images) above 80 percent, or no measurement at all. A full
-        volume stops the database.
+        volume stops the database. Steps in docs/runbooks/alerting.md, HostDiskUsage.
       Namespace: SolaceStaging
       MetricName: disk_used_percent
       Dimensions:
@@ -817,6 +834,46 @@ Resources:
       Period: 300
       EvaluationPeriods: 2
       Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  # An alarm mails only when it changes its state, so the one above mails once on the way to a full disk. These mail again.
+  # They need nothing of the stack: Prometheus is on that disk, and is blind when it is full.
+  DataDiskHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        Data volume of the host above 90 percent, or no measurement at all. Free space now, before the
+        database stops. Steps in docs/runbooks/alerting.md, HostDiskUsage.
+      Namespace: SolaceStaging
+      MetricName: disk_used_percent
+      Dimensions:
+        - { Name: InstanceId, Value: !Ref Instance }
+        - { Name: path, Value: /var/lib/docker }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  DataDiskFullAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        Data volume of the host above 95 percent, or no measurement at all. When it is full, no crisis is
+        stored, and the alerts of the stack are blind. Steps in docs/runbooks/alerting.md, After a full disk.
+      Namespace: SolaceStaging
+      MetricName: disk_used_percent
+      Dimensions:
+        - { Name: InstanceId, Value: !Ref Instance }
+        - { Name: path, Value: /var/lib/docker }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 95
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: breaching
       AlarmActions: [!Ref AlarmTopic]

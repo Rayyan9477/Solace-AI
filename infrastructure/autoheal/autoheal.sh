@@ -18,8 +18,10 @@
 set -u
 set -o pipefail
 
-# how long a signal counts as "is being stopped": the grace, then the kill, and some time for Docker
-HOLD=$((AUTOHEAL_DEFAULT_STOP_TIMEOUT + 30))
+# how long a signal counts as "is being stopped": the grace of the container, then the kill, and some time for Docker.
+# So long a signal is kept: for the container with the longest grace.
+STOPPED_BY=30
+HOLD=$((AUTOHEAL_LONGEST_STOP_TIMEOUT + STOPPED_BY))
 OURS="\"label\":[\"${AUTOHEAL_CONTAINER_LABEL}=true\",\"com.docker.compose.project=${AUTOHEAL_PROJECT}\"]"
 signals=""      # lines "<time> <container id>"
 FOLLOWED=/run/autoheal/signals      # the same lines, from `follow`, which is a process of its own
@@ -75,15 +77,19 @@ heal() {
   if asked=$(cat "$ASKED/$id" 2>/dev/null) && [ $(($(date +%s) - ${asked:-0})) -lt "$ASKED_HOLD" ]; then
     say "$who: we asked for its restart already - leaving it alone"; return
   fi
-  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') && remember "$fresh" ||
-    { say "$who: Docker did not answer - leaving it alone"; return; }
-  case "$signals" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
+  fresh=$(recent_signals) && found=$(ask "/containers/$id/json" | jq -r '"\(.Config.StopTimeout // "") \(.State.Status) and \(.State.Health.Status)"') &&
+    remember "$fresh" || { say "$who: Docker did not answer - leaving it alone"; return; }
+  # its stop_grace_period, which the timeout of the restart would replace: a longer one holds up a service that hangs
+  grace="${found%% *}"; grace="${grace:-$AUTOHEAL_DEFAULT_STOP_TIMEOUT}"; state="${found#* }"
+  if printf '%s\n' "$signals" | awk -v id="$id" -v from="$(($(date +%s) - grace - STOPPED_BY))" '$2 == id && $1 >= from { f = 1 } END { exit !f }'; then
+    say "$who is being stopped or restarted already - leaving it alone"; return
+  fi
   [ "$state" = "running and unhealthy" ] || { say "$who is $state now - leaving it alone"; return; }
   [ -z "$stopping" ] || return
-  say "$who found to be unhealthy - Restarting container now with ${AUTOHEAL_DEFAULT_STOP_TIMEOUT}s timeout"
+  say "$who found to be unhealthy - Restarting container now with ${grace}s timeout"
   date +%s >"$ASKED/$id" || { say "$who: cannot write to $ASKED - leaving it alone"; return; }
   curl -fsS -X POST --max-time "$CURL_TIMEOUT" --unix-socket "$DOCKER_SOCK" \
-      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || { say "$who: the restart failed"; rm -f "$ASKED/$id"; } &
+      "http://localhost/containers/$id/restart?t=$grace" || { say "$who: the restart failed"; rm -f "$ASKED/$id"; } &
   restarts="$restarts $!"
 }
 

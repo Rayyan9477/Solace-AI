@@ -241,9 +241,7 @@ STAYS_IN_USERS = {"id", "role", "state", "timezone", "locale", "created_at", "la
 CHANGES_IN_USERS = {"status", "updated_at", "deleted_at", "email_verified", "no_password"}
 # user-service writes no value to these. If it does one day, the value must go too.
 EMPTY_BEFORE = {"created_by", "updated_by", "email_verification_token"}
-# Both run in user-service, which has the key. The second says which columns are not what user-service writes over them.
-_SEAL_PHONE = ("import sys; from solace_security.phi_codec import get_phi_codec; "
-               "print(get_phi_codec().encrypt(sys.argv[2], field='users.phone_number', owner_id=sys.argv[1]))")
+# Runs in user-service, which has the key: which columns are not what user-service writes over them.
 _NOT_SCRUBBED = """
 import json, sys
 from solace_security.phi_codec import get_phi_codec
@@ -263,12 +261,11 @@ def _in_user_service(stack: Stack, script: str, *argv: str) -> str:
 
 
 async def _fill_account(stack: Stack, user: TestUser) -> None:
-    """Give the account every detail that a deletion must remove. No route takes a patient's phone number."""
+    """Give the account every detail that a deletion must remove."""
     saved = await stack.edge("PUT", "/api/v1/users/me", site="auth", token=user.access_token,
-                             json={"avatar_url": "https://pictures.test.invalid/me.png", "bio": "I like long walks"})
+                             json={"avatar_url": "https://pictures.test.invalid/me.png", "bio": "I like long walks",
+                                   "phone_e164": PHONE})
     _check(saved.status_code == 200, f"users/me: HTTP {saved.status_code}")
-    stack.sql("UPDATE users SET phone_number = :'p2' WHERE id = :'p1'::uuid RETURNING id", str(user.id),
-              _in_user_service(stack, _SEAL_PHONE, str(user.id), PHONE))
 
 
 async def _ask_for_a_reset_link(stack: Stack, user: TestUser) -> None:

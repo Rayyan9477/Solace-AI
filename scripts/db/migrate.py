@@ -15,7 +15,8 @@ Every step fails closed:
    TLS therefore comes only from POSTGRES_SSL_MODE and POSTGRES_SSL_ROOT_CERT: every connection, here and
    Alembic's in migrations/env.py, uses ``solace_infrastructure.postgres.build_ssl_context`` with them (MVP-010,
    MVP-271). In staging and production that is verify-full against the CA file POSTGRES_SSL_ROOT_CERT, and an
-   unset or unreadable root certificate is a usage error before any login attempt.
+   unset or unreadable root certificate is a usage error before any login attempt, and so are a host that names this
+   machine and an empty password, which the services refuse too.
 2. Wait at most ``--wait-timeout`` seconds for the server to accept a login. A refused login, a missing database
    or a TLS failure (a certificate that does not verify, a server without TLS) ends the wait at once, because
    waiting cannot fix it.
@@ -61,7 +62,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlsplit
 
 import asyncpg
 from alembic import command as alembic_command
@@ -192,6 +193,23 @@ class _Database:
         return _scrub(f"{type(exc).__name__}: {text}" if text else type(exc).__name__, self.secrets)
 
 
+def _refuse_what_the_services_refuse(parts: SplitResult) -> None:
+    """In staging and production: no URL without a password or with a host that is this machine (PostgresSettings)."""
+    if str(SRC_DIR) not in sys.path:  # as in _client_ssl_context
+        sys.path.append(str(SRC_DIR))
+    from pydantic import SecretStr
+
+    from solace_infrastructure.postgres import DatabaseConfigError, PostgresSettings
+
+    host = parts.netloc.rpartition("@")[2]  # as it stands: with its brackets, and percent-encoding, which is refused
+    host = host.partition("]")[0] + "]" if host.startswith("[") else host.partition(":")[0]
+    try:
+        # model_construct: the two values as they are, and no other POSTGRES_* variable, which this URL does not use
+        PostgresSettings.model_construct(host=host, password=SecretStr(unquote(parts.password or ""))).validate_for_environment()
+    except DatabaseConfigError as exc:
+        raise MigrateUsageError(f"the database URL (DATABASE_URL, or POSTGRES_*) is refused: {exc}") from None
+
+
 def _database(url: str) -> _Database:
     scheme, sep, rest = url.partition("://")
     if not sep or scheme.lower() not in _SCHEMES:
@@ -216,6 +234,7 @@ def _database(url: str) -> _Database:
                                 "WS-02.5's ssl context; percent-encode '?' and '#' in a password)")
     if not parts.hostname:
         raise MigrateUsageError("the database URL (DATABASE_URL) names no host")
+    _refuse_what_the_services_refuse(parts)
     return _Database(dsn=dsn, shown=redact(dsn),
                      secrets=frozenset(_password_forms(url) | _password_forms(dsn) | {url, dsn}))
 
@@ -225,9 +244,8 @@ def resolve_database_url(environ: Mapping[str, str]) -> str | None:
 
     DATABASE_URL when it is set and not empty; else, when POSTGRES_PASSWORD is set, a URL built from
     ``PostgresSettings`` (POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE and POSTGRES_USER, or their defaults) with
-    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``, which does not encode
-    yet: MVP-273); else None. Raises :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_*
-    values do not validate.
+    user, password and database percent-encoded (the shape of ``PostgresSettings.get_dsn()``); else None. Raises
+    :class:`MigrateUsageError`, naming the variables only, when the POSTGRES_* values do not validate.
     """
     url = (environ.get("DATABASE_URL") or "").strip()
     if url:

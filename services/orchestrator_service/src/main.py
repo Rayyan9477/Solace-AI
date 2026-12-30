@@ -62,15 +62,17 @@ from .api import (
     _sent_messages,
     _trail,
     _trail_of,
+    _usage_events,
     finish_audit_rows,
     finish_memory_writes,
+    finish_usage_events,
     note_messages_left_at_stop,
     router,
 )
 from .config import ServiceEndpoints
 from .events import get_event_bus
 from .infrastructure.clients import ServiceClientFactory, assert_peer_endpoints
-from .infrastructure.event_bridge import initialize_event_bridge
+from .infrastructure.event_bridge import KafkaEventBridge, initialize_event_bridge
 from .infrastructure.thread_registry import (
     CloseSockets,
     build_orchestrator_erasure,
@@ -197,7 +199,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             event_bus=get_event_bus(), postgres_pool=runtime.pg_pool
         )
         app.state.event_bridge = event_bridge
-        runtime.register_shutdown("event_bridge", event_bridge.stop)
+        runtime.register_shutdown("event_bridge", partial(_stop_event_bridge, event_bridge))
 
         peer_http = httpx.AsyncClient(timeout=PEER_CHECK_TIMEOUT_SECONDS, limits=peer_limits())
         runtime.register_shutdown("peer_http", peer_http.aclose)
@@ -216,6 +218,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ws_replay=app.state.replay_buffer is not None,
         )
         yield
+
+
+async def _stop_event_bridge(bridge: KafkaEventBridge) -> None:
+    """Stop the bridge, once the events that analytics still gets have had their moment.
+
+    One closer and not two: the grace of a stop has room for each of them (docker-compose.yml, ``stop_grace_period``).
+    """
+    try:
+        await finish_usage_events()
+    finally:
+        await bridge.stop()
 
 
 def _register_erasure(
@@ -237,7 +250,8 @@ def _register_erasure(
         runtime.event_plane,
         service_name=SERVICE_NAME,
         erasure=build_orchestrator_erasure(
-            registry=app.state.thread_registry, graph_builder=graph_built, close_sockets=close_sockets
+            registry=app.state.thread_registry, graph_builder=graph_built, close_sockets=close_sockets,
+            forget_usage=_usage_events.purge_user,
         ),
         purge_caches=partial(_purge_user, app, close_sockets),
     )
@@ -245,16 +259,20 @@ def _register_erasure(
 
 
 async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id: UUID) -> None:
-    """The last step of an erasure: close the sockets that were opened during it, then forget their replies.
+    """The last step of an erasure: close the sockets that were opened during it, then forget their replies and the
+    events of the user. What analytics was still to count was dropped in the first step (``build_orchestrator_erasure``)
+    and is dropped once more.
 
     A crisis page of the user that still waits for the event plane stays: it must reach a clinician.
     """
+    _usage_events.purge_user(user_id)
     try:
         await close_user_sockets(close_sockets, str(user_id))
     finally:
         replay_buffer = getattr(app.state, "replay_buffer", None)
         if replay_buffer is not None:
             replay_buffer.drop_user(str(user_id))
+        get_event_bus().purge_user(user_id)
 
 
 def register_orchestrator_readiness(

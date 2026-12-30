@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import io
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -193,6 +197,292 @@ def test_the_host_stops_at_the_first_failure_and_checks_before_it_unpacks():
     assert f"{SHA}  /tmp/{REV}.zip" in lines[at("sha256sum -c")]
     assert f"s3://{BUCKET}/artifacts/{REV}.zip" in lines[at("aws s3 cp")]
     assert "|| true" not in "\n".join(lines)
+
+
+def test_the_gate_tests_the_images_that_it_builds_and_moves_no_other_tag():
+    """Without the variable the end-to-end suites build and run solace/*:dev, which is also the tag of the stack of the host."""
+    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
+    tag, = (line for line in lines if "SOLACE_IMAGE_TAG" in line)
+    build, = (line for line in lines if "build_images.py" in line)
+    assert tag == "export SOLACE_IMAGE_TAG=gate-0123456" and "--tag gate-0123456 " in build
+    assert lines.index(tag) < lines.index(build) < len(lines) - 1
+
+
+@pytest.mark.parametrize("docker,code,said", [
+    ("echo 0123456789ab", 3, "STOP: the stack runs"), (":", 0, ""), ("exit 1", 1, "")], ids=["runs", "nothing-runs", "nobody-knows"])
+def test_the_gate_does_not_start_beside_the_stack(tmp_path, docker, code, said):
+    """Two strict stacks do not fit into the memory of the host, and the one with the users would lose."""
+    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
+    first = next(i for i, line in enumerate(lines) if "aws s3 cp" in line)
+    stop, = (line for line in lines if line.startswith("stop() "))
+    check = [line for line in lines[:first] if "STACK" in line]
+    assert check and "--filter label=com.docker.compose.project=solace" in check[0]
+    fake = tmp_path / "docker"
+    fake.write_text(f"#!/bin/sh\n{docker}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    shutil.copy(fake, tmp_path / "aws")
+    run = subprocess.run(["sh", "-c", "\n".join(["set -eu", stop, *check])], capture_output=True, text=True, timeout=30, check=False,
+                         env={"PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert run.returncode == code and said in run.stderr
+
+
+GATE_FAKES = {
+    # what docker has: one line per thing of an earlier gate, until it is removed
+    "docker": """#!/bin/sh
+echo "docker $*" >> "$BOX/calls"
+case "$*" in
+  "ps -q --filter label=com.docker.compose.project=solace") cat "$BOX/live" ;;
+  "ps -aq --filter name=solace-e2e-") cat "$BOX/left" ;;
+  "ps -a --format "*) cat "$BOX/listed" ;;
+  "volume ls --filter label="*) cat "$BOX/volumes" ;;
+  "network ls --filter label="*) cat "$BOX/networks" ;;
+  "ps --format {{.Names}}") cat "$BOX/running" ;;
+  "images "*) cat "$BOX/images" ;;
+  *"rm -f -v"*) [ ! -s "$BOX/stuck" ] || { cat "$BOX/stuck" >&2; exit 1; }; : > "$BOX/left"; : > "$BOX/listed" ;;
+  "volume rm "* | "network rm "* | "rmi "*) [ ! -s "$BOX/refused" ] || { cat "$BOX/refused" >&2; exit 1; } ;;
+esac
+""",
+    "aws": """#!/bin/sh
+echo "aws $*" >> "$BOX/calls"
+case "$*" in *" cp - "*) [ ! -e "$BOX/no-bucket" ] && cat >> "$BOX/reason" ;; *artifacts/*) cp "$BOX/zip" "$4" ;; *--recursive*) ls "$6" | sed 's/^/uploaded /' >> "$BOX/calls" ;; esac
+""",
+    "unzip": """#!/bin/sh
+echo "unzip" >> "$BOX/calls"
+""",
+    "uv": """#!/bin/sh
+[ "$1" = venv ] || exit 0
+mkdir -p .venv/bin && cp "$BOX/bin/python" .venv/bin/python
+""",
+    "python": """#!/bin/sh
+echo "python $1 TMPDIR=$TMPDIR" >> "$BOX/calls"
+case "$1" in *release_gate.py) mkdir -p results && echo partial > results/run1.xml && . "$BOX/gate" ;; esac
+""",
+}
+
+
+class _GateHost:
+    """The commands of the gate as the host runs them: the real shell, flock and timeout, with recorders for the rest."""
+
+    def __init__(self, box, *, hours=24):
+        self.box = box
+        for name in ("bin", "opt/solace-release/older/results", "tmp", "run", "proc", "root"):
+            (box / name).mkdir(parents=True)
+        for name, text in GATE_FAKES.items():
+            (box / "bin" / name).write_text(text, encoding="utf-8")
+            (box / "bin" / name).chmod(0o755)
+        for name, text in {"opt/solace-staging-ready": "", "zip": ZIP.decode("latin-1"), "live": "", "left": "", "calls": "",
+                           "gate": "echo '{}' > results/summary.json; exit 0", "listed": "", "volumes": "", "networks": "", "running": "", "images": "",
+                           "stuck": "", "refused": "", "reason": "",
+                           "proc/meminfo": "MemTotal: 16000000 kB\nMemAvailable: 15000000 kB\n"}.items():
+            (box / name).write_text(text, encoding="latin-1")
+        lines = release_gate.host_commands(REV, BUCKET, sha256=hashlib.sha256(ZIP).hexdigest(), attempt=ATTEMPT, timeout_hours=hours)
+        self.script = re.sub(r"(?<![\w.}])/(opt|tmp|run|proc|root|usr/local/bin)(?=[/\s;]|$)",
+                             lambda m: f"{box}/{'bin' if m[1].startswith('usr') else m[1]}", "\n".join(lines))
+
+    def start(self):
+        return subprocess.Popen(["sh", "-c", self.script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                env={"PATH": f"{self.box / 'bin'}:{os.environ['PATH']}", "BOX": str(self.box)})
+
+    def run(self):
+        started = self.start()
+        out, err = started.communicate(timeout=60)
+        return started.returncode, out + err
+
+    @property
+    def calls(self):
+        return (self.box / "calls").read_text(encoding="utf-8")
+
+    @property
+    def reason(self):
+        """What reached the bucket about a stop."""
+        return (self.box / "reason").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def gate_host(tmp_path):
+    return _GateHost(tmp_path / "host")
+
+
+def test_a_gate_removes_what_it_and_an_earlier_one_made(gate_host):
+    (gate_host.box / "left").write_text("0123456789ab\n", encoding="utf-8")        # an earlier gate that was cut off
+    code, said = gate_host.run()
+    assert code == 0, said
+    calls = gate_host.calls.splitlines()
+    first = calls.index("docker rm -f -v 0123456789ab")
+    assert first < next(i for i, call in enumerate(calls) if "artifacts/" in call)   # its memory and its disk are free before this one begins
+    # the project of the product is stopped, not gone: nothing here may reach it
+    assert not [call for call in calls if re.search(r"prune|name=solace(?!-e2e-)|project=solace\S", call)]
+    looked = {" ".join(call.split()[1:3]) for call in calls[first:] if call.startswith("docker") and "--filter" in call}
+    assert looked >= {"ps -aq", "volume ls", "network ls"} and [call for call in calls if "gate-*" in call]
+    assert not (gate_host.box / "opt/solace-release").exists() and list((gate_host.box / "tmp").iterdir()) == []
+    assert "uploaded" not in gate_host.calls                                          # `run` has uploaded its own
+
+
+def test_the_temporary_files_of_a_gate_are_on_the_disk(gate_host):
+    """The one of Amazon Linux, /tmp, is memory, and a run keeps its backup target there."""
+    assert gate_host.run()[0] == 0
+    assert set(re.findall(r"TMPDIR=(\S*)", gate_host.calls)) == {f"{gate_host.box}/opt/solace-release/tmp"}
+
+
+@pytest.mark.parametrize("available,code", [(12582911, 3), (12582912, 0)])
+def test_a_gate_does_not_begin_without_memory_for_its_stack(gate_host, available, code):
+    (gate_host.box / "proc/meminfo").write_text(f"MemTotal: 16000000 kB\nMemAvailable: {available} kB\n", encoding="utf-8")
+    ended, said = gate_host.run()
+    assert ended == code and ("STOP: less than 12 GB of memory is free" in said) == (code == 3) and ("artifacts/" in gate_host.calls) == (code == 0)
+
+
+#: id, project, image and name, as `docker ps -a --format` gives them
+OF_THE_PRODUCT = ["111111111111|solace|solace/user-service:r7|solace-user-service-1", "222222222222|solace|solace/user-service:gate-0123456|solace-x-1",
+                  "333333333333|solace-drill|postgres:16-alpine|solace-drill-postgres-1", "444444444444||solace/sops-tools|unlock"]
+OF_A_GATE = ["555555555555|solace-deploytest-0a1b2c3d|postgres:16-alpine|solace-deploytest-0a1b2c3d-postgres-1",
+             "666666666666|solace-ws0412-0a1b2c3d|solace/pg-backup:gate-0123456|solace-ws0412-0a1b2c3d-pg-backup-1",
+             "777777777777||solace/caddy:gate-0123456|ws035-caddy-0a1b2c3d", "888888888888|solace-e2e-ap|caddy:2.8-alpine|solace-e2e-ap-caddy-1"]
+
+
+def test_a_gate_removes_the_stacks_of_all_its_suites_and_nothing_of_the_product(gate_host):
+    """tests/deploy and tests/bootstrap start stacks of their own, with the images of the gate and `restart: unless-stopped`."""
+    (gate_host.box / "listed").write_text("\n".join([*OF_THE_PRODUCT, *OF_A_GATE]) + "\n", encoding="utf-8")
+    for kind in ("volumes", "networks"):
+        (gate_host.box / kind).write_text("solace_data|solace\nsolace-drill_data|solace-drill\nsolace-deploytest-0a1b2c3d_data|solace-deploytest-0a1b2c3d\n",
+                                          encoding="utf-8")
+    code, said = gate_host.run()
+    assert code == 0, said
+    calls = gate_host.calls.splitlines()
+    removed = {word for call in calls if " rm -f -v " in call for word in call.split()[4:]}
+    assert removed == {row.split("|")[0] for row in OF_A_GATE}
+    for kind in ("volume", "network"):
+        assert {call for call in calls if call.startswith(f"docker {kind} rm")} == {f"docker {kind} rm solace-deploytest-0a1b2c3d_data"}
+    # an image goes only when its containers are gone
+    assert max(i for i, call in enumerate(calls) if " rm -f -v 5555" in call) < min(i for i, call in enumerate(calls) if call.startswith("docker images"))
+
+
+def test_something_that_cannot_be_removed_does_not_end_the_next_gate(gate_host):
+    """`set -eu`: one image that is still in use ended every repeat at once, without a reason."""
+    (gate_host.box / "images").write_text("solace/pg-backup:gate-0123456\n", encoding="utf-8")
+    for kind in ("volumes", "networks"):
+        (gate_host.box / kind).write_text("solace-e2e-a_data|solace-e2e-a\n", encoding="utf-8")
+    (gate_host.box / "refused").write_text("Error response from daemon: conflict: unable to remove\n", encoding="utf-8")
+    code, said = gate_host.run()
+    assert "docker rmi solace/pg-backup:gate-0123456" in gate_host.calls and code == 0 and "STOP" not in said, said
+
+
+def test_a_container_that_cannot_be_removed_is_named(gate_host):
+    (gate_host.box / "listed").write_text(f"{OF_THE_PRODUCT[0]}\n{OF_A_GATE[0]}\n", encoding="utf-8")
+    (gate_host.box / "stuck").write_text("Error response from daemon: cannot kill\n", encoding="utf-8")
+    code, said = gate_host.run()
+    stop, = re.findall(r"^STOP: .*", said, re.M)
+    assert code == 3 and "solace-deploytest-0a1b2c3d-postgres-1" in stop and "solace-user-service-1" not in stop and "artifacts/" not in gate_host.calls
+
+
+def test_a_stop_for_memory_names_what_still_runs(gate_host):
+    (gate_host.box / "proc/meminfo").write_text("MemAvailable: 1000 kB\n", encoding="utf-8")
+    (gate_host.box / "running").write_text("".join(f"ws06f9-kafka-{n:08d}\n" for n in range(40)), encoding="utf-8")
+    code, said = gate_host.run()
+    stop, = re.findall(r"^STOP: .*", said, re.M)
+    assert code == 3 and "ws06f9-kafka-00000000 ws06f9-kafka-00000001" in stop and re.fullmatch(r"STOP: [ -~]{1,300}", stop)
+
+
+@pytest.mark.parametrize("trouble,said", [
+    ("live", "the stack runs"), ("memory", "less than 12 GB"), ("time", "-TimeoutHours 48"), ("no-time", "-TimeoutHours 48"),
+    ("build", "it built the images"), ("lock-file", "it installed the Python packages"), ("checksum", "it fetched the archive"),
+    ("suites", "it ran the suites")])
+def test_every_stop_of_the_host_leaves_its_reason_in_the_bucket(gate_host, trouble, said):
+    """AWS shows the first 8,000 characters of the error output only, and a build alone writes more than that."""
+    box, script = gate_host.box, gate_host.script
+    if trouble == "live":
+        (box / "live").write_text("0123456789ab\n", encoding="utf-8")
+    elif trouble == "memory":
+        (box / "proc/meminfo").write_text("MemAvailable: 1000 kB\n", encoding="utf-8")
+    elif trouble == "time":
+        (box / "gate").write_text("exec sleep 60", encoding="utf-8")
+        gate_host.script = script.replace(f"+ {24 * 3600 - 1800}))", "+ 2))").replace("-gt 60", "-gt 0")
+    elif trouble == "no-time":
+        gate_host.script = script.replace(f"+ {24 * 3600 - 1800}))", "+ 0))")
+    elif trouble == "build":
+        gate_host.script = script.replace("scripts/ci/build_images.py --all", "-c 'x' && false #")
+    elif trouble == "lock-file":
+        (box / "bin/uv").write_text('#!/bin/sh\n[ "$1" = venv ]\n', encoding="utf-8")
+    elif trouble == "checksum":
+        (box / "zip").write_text("another file", encoding="utf-8")
+    else:
+        (box / "gate").write_text("exit 1", encoding="utf-8")            # `run` refuses the folder before it writes a summary
+    code, shown = gate_host.run()
+    assert code not in (0, None), shown
+    line, = gate_host.reason.splitlines()
+    assert re.fullmatch(r"STOP: [ -~]{1,300}", line) and said in line and f"{line}\n" in shown
+    assert f"s3://{BUCKET}/gate/{REV}/results/{ATTEMPT}/stop.txt" in gate_host.calls
+
+
+def test_a_red_gate_with_a_summary_needs_no_other_reason(gate_host):
+    (gate_host.box / "gate").write_text("echo '{}' > results/summary.json; exit 1", encoding="utf-8")
+    assert gate_host.run()[0] == 1 and gate_host.reason == ""
+
+
+def test_a_reason_that_cannot_be_sent_changes_nothing_else(gate_host):
+    (gate_host.box / "no-bucket").touch()
+    (gate_host.box / "proc/meminfo").write_text("MemAvailable: 1000 kB\n", encoding="utf-8")
+    code, said = gate_host.run()
+    assert code == 3 and "STOP: less than 12 GB" in said
+
+
+def test_a_gate_with_the_longest_time_is_not_told_to_take_more():
+    last = "\n".join(release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT, timeout_hours=48))
+    assert "STOP: the time of the gate is over" not in last and "the time of the gate is over" in last and "TimeoutHours" not in last
+
+
+def _until(true, seconds=20):
+    end = time.monotonic() + seconds
+    while not true():
+        assert time.monotonic() < end
+        time.sleep(0.05)
+
+
+def test_a_second_gate_leaves_the_first_one_alone(gate_host):
+    """The workstation can lose its network and the operator repeat the command: the first gate still runs then."""
+    (gate_host.box / "gate").write_text('while [ ! -e "$BOX/go" ]; do sleep 0.1; done; exit 0', encoding="utf-8")
+    first = gate_host.start()
+    try:
+        _until(lambda: "python scripts/test/release_gate.py" in gate_host.calls)
+        before = gate_host.calls
+        code, said = gate_host.run()
+        assert code == 3 and "STOP: another release gate runs on this host" in said
+        assert (gate_host.box / "opt/solace-release" / REV / "results/run1.xml").is_file()
+        assert not re.search(r"rm|artifacts/", gate_host.calls.removeprefix(before))
+    finally:
+        (gate_host.box / "go").touch()
+        first.communicate(timeout=60)
+    assert first.returncode == 0
+
+
+def test_a_gate_that_is_broken_off_uploads_what_it_has_and_cleans_up(gate_host):
+    """`pkill` of the run, as the runbook has it."""
+    (gate_host.box / "gate").write_text('echo $$ > "$BOX/pid"; exec sleep 60', encoding="utf-8")
+    started = gate_host.start()
+    _until(lambda: (gate_host.box / "pid").exists() and (gate_host.box / "pid").read_text())
+    os.kill(int((gate_host.box / "pid").read_text()), signal.SIGTERM)
+    started.communicate(timeout=60)
+    assert started.returncode not in (0, None) and "uploaded run1.xml" in gate_host.calls
+    assert f"s3://{BUCKET}/gate/{REV}/results/{ATTEMPT}/" in gate_host.calls
+    assert not (gate_host.box / "opt/solace-release").exists() and gate_host.calls.count("docker ps -aq --filter name=solace-e2e-") == 2
+
+
+def test_a_gate_ends_itself_before_aws_does(gate_host):
+    """What AWS ends has no time to clean up, and leaves a whole second stack on the host."""
+    lines = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT, timeout_hours=8)
+    until, = re.findall(r"^UNTIL=\$\(\(\$\(date \+%s\) \+ (\d+)\)\)$", "\n".join(lines), re.M)
+    assert int(until) == 8 * 3600 - 1800
+    assert _request(timeout_hours=8)["Parameters"]["commands"][lines.index(f"UNTIL=$(($(date +%s) + {until}))")].endswith(f"+ {until}))")
+    (gate_host.box / "gate").write_text("exec sleep 60", encoding="utf-8")
+    gate_host.script = gate_host.script.replace(f"+ {24 * 3600 - 1800}))", "+ 2))").replace("-gt 60", "-gt 0")
+    code, said = gate_host.run()
+    assert code == 124 and "STOP: the time of the gate is over" in said and "uploaded run1.xml" in gate_host.calls
+    assert not (gate_host.box / "opt/solace-release").exists()
+
+
+def test_no_time_left_is_no_time_without_a_limit(gate_host):
+    gate_host.script = gate_host.script.replace(f"+ {24 * 3600 - 1800}))", "+ 0))")   # `timeout 0` would never end
+    code, said = gate_host.run()
+    assert code == 3 and "STOP: the time of the gate is over" in said and "python scripts/test/release_gate.py" not in gate_host.calls
 
 
 @pytest.mark.parametrize("change", [
@@ -445,6 +735,70 @@ def test_remote_fails_when_the_command_fails_even_with_a_green_summary(tmp_path,
     with _Stubs() as stubs:
         assert _remote(stubs, tmp_path, statuses=(status,))[0] == 1
     assert status in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status,cut", [("Failed", False), ("Success", False), ("TimedOut", True), ("Cancelled", True)])
+def test_a_gate_that_was_cut_off_says_what_can_be_left_on_the_host(tmp_path, git, status, cut, capsys):
+    with _Stubs() as stubs:
+        _remote(stubs, tmp_path, statuses=(status,))
+    said = capsys.readouterr().out
+    assert ('"When a gate was cut off"' in said) == cut and all((line in said) == cut for line in release_gate.CLEAN_UP) and COMMAND_ID in said
+
+
+def test_the_reason_of_a_stop_on_the_host_reaches_the_operator(tmp_path, git, capsys):
+    """`status Failed` alone sends somebody to look for a red test when only the stack was still running."""
+    with _Stubs() as stubs:
+        stubs.ready()
+        stubs.s3.add_response("put_object", {})
+        stubs.ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
+        stubs.ssm.add_response("get_command_invocation", {"Status": "Failed", "StandardErrorContent":
+                                                          "+ x\nSTOP: the stack runs on this host. Stop it\nassert 'STOP: a value of a test'\n"})
+        stubs.s3.add_response("list_objects_v2", {"IsTruncated": False})
+        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path, sleep=lambda _: None) == 1
+    said = capsys.readouterr().out
+    assert "the host says: STOP: the stack runs on this host. Stop it\n" in said and "a value of a test" not in said
+
+
+@pytest.mark.parametrize("answer,stop,said", [
+    ({}, b"STOP: the time of the gate is over. Repeat it with -TimeoutHours 48\n", "-TimeoutHours 48"),
+    ({"ResponseCode": 124}, None, "-TimeoutHours 48"),                          # the host could not send it
+    ({}, b"STOP: a \x1b[31mred\nnothing of ours\n", None)], ids=["from-the-bucket", "from-the-exit-code", "not-ours"])
+def test_the_reason_arrives_behind_more_output_than_aws_shows(tmp_path, git, capsys, answer, stop, said):
+    noise = "".join(f"#{n} building with a line that is long enough\n" for n in range(2000))
+    late = "STOP: the time of the gate is over. Repeat it with -TimeoutHours 48\n"
+    key = f"gate/{REV}/results/{ATTEMPT}/stop.txt"
+    with _Stubs() as stubs:
+        stubs.ready()
+        stubs.clients.s3 = _Bucket({key: stop} if stop else {})
+        stubs.ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
+        stubs.ssm.add_response("get_command_invocation", {"Status": "Failed", "StandardErrorContent": (noise + late)[:8000], **answer})
+        assert release_gate.remote(stubs.clients, rev=REV, out=tmp_path, sleep=lambda _: None) == 1
+    out = capsys.readouterr().out
+    assert out.count("the host says: ") == (1 if said else 0) and (said or "GATE FAILED") in out and "nothing of ours" not in out
+
+
+def test_a_reason_that_arrives_twice_is_shown_once(tmp_path, git, capsys):
+    line = "STOP: the stack runs on this host. Stop it"
+    with _Stubs() as stubs:
+        stubs.ready()
+        stubs.clients.s3 = _Bucket({f"gate/{REV}/results/{ATTEMPT}/stop.txt": f"{line}\n".encode()})
+        stubs.ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
+        stubs.ssm.add_response("get_command_invocation", {"Status": "Failed", "StandardErrorContent": f"{line}\n"})
+        release_gate.remote(stubs.clients, rev=REV, out=tmp_path, sleep=lambda _: None)
+    assert capsys.readouterr().out.count(line) == 1
+
+
+def test_the_runbook_has_the_clean_up_of_the_gate():
+    text = (REPO / "docs/runbooks/deploy.md").read_text(encoding="utf-8")
+    part = text.split("\n### When a gate was cut off\n", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"^```bash\n(.*?)^```$", part, re.M | re.S)
+    assert "\n".join(release_gate.CLEAN_UP) + "\n" in blocks
+    (end,) = (b for b in blocks if "solace-release-gate.lock" in b and "pkill" in b)
+    pattern = re.search(r"pkill -f '([^']+)'", end)[1]
+    commands = release_gate.host_commands(REV, BUCKET, sha256=SHA, attempt=ATTEMPT)
+    assert len([line for line in commands if re.search(pattern, line)]) == 2                # the build and the run: whatever takes long
+    gate = " ".join(text.split("\n## Release gate (D-25)\n", 1)[1].split("\n### ", 1)[0].split())
+    assert "never beside a stack with users" in gate and "12 GB" in gate and "Stop the services in order" in gate
 
 
 def test_remote_prints_the_skipped_tests_too(tmp_path, git, capsys):
@@ -979,6 +1333,21 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
         (at,) = [i for i, line in enumerate(lines) if command in line.replace("\\", "/") and line.startswith("&")]
         assert lines[at + 1] == stop
     assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
+
+
+def test_two_full_runs_fit_into_the_time_of_the_command(tmp_path, monkeypatch):
+    """A run that AWS ends early counts as failed, after a day's work. The wrapper can ask for more, up to 48 hours."""
+    for function in (release_gate.remote, release_gate.send_command_request):
+        assert inspect.signature(function).parameters["timeout_hours"].default == 24
+    asked = {}
+    monkeypatch.setattr(release_gate.GateClients, "from_profile", classmethod(lambda cls, *_: None))
+    monkeypatch.setattr(release_gate, "remote", lambda _, **kwargs: asked.update(kwargs) or 0)
+    assert release_gate.main(["remote", "--rev", REV]) == 0 and asked["timeout_hours"] == 24
+    assert release_gate.main(["remote", "--rev", REV, "--timeout-hours", "48"]) == 0 and asked["timeout_hours"] == 48
+    script = (REPO / "scripts" / "test" / "release_gate.ps1").read_text(encoding="utf-8")
+    assert re.search(r"\[ValidateRange\(1, 48\)\]\s+\[int\]\$TimeoutHours = 24,", script)
+    remote, = (line for line in script.splitlines() if "release_gate.py remote" in line)
+    assert "--timeout-hours $TimeoutHours" in remote
 
 
 # --------------------------------------------------------------------------- unconditional skips (WS-18.F2)

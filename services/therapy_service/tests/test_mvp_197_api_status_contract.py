@@ -330,15 +330,26 @@ async def _assert_server_fault(orch, route: str, sid=None) -> None:
 @pytest.mark.parametrize("change", [
     None, {"current_phase": SECRET}, {"techniques_used": [{"name": SECRET}]}, {"started_at": SECRET},
 ], ids=["not-json", "unknown-phase", "invalid-technique", "no-date"])
-async def test_mvp_197_a_stored_session_that_cannot_be_read_is_500(route, change) -> None:
+async def test_mvp_197_a_stored_session_that_cannot_be_read_is_a_fault_of_the_server(route, change) -> None:
+    """An end is a 500. A message gets the 404 that makes the caller start another session (WS-15.F7): with a 500 every
+    later message of the chat would fail as well. The fault is logged in both cases, and what is stored stays."""
     server = fakeredis.FakeServer()
     start = await (await _worker(server=server)).start_session(UID, uuid4(), {})
     worker = await _worker(server=server)
     store = worker._session_store
     key = store._session_key(start.session_id)
     stored = json.loads(await store._client.get(key))
-    await store._client.set(key, SECRET if change is None else json.dumps({**stored, **change}))
-    await _assert_server_fault(worker, route, start.session_id)
+    spoiled = SECRET if change is None else json.dumps({**stored, **change})
+    await store._client.set(key, spoiled)
+    if route == "end":
+        await _assert_server_fault(worker, route, start.session_id)
+    else:
+        with capture_logs() as logs:
+            response = await _post(worker, f"/{start.session_id}/message", _message(start.session_id))
+        assert response.status_code == 404 and response.json()["detail"]["code"] == "SESSION_NOT_FOUND"
+        assert SECRET not in str(logs) + response.text
+        assert ("error", "StoreValueError") in {(entry["log_level"], entry.get("error_type")) for entry in logs}
+    assert await store._client.get(key) == spoiled
 
 
 def _fail(repository, method: str) -> None:

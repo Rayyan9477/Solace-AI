@@ -29,6 +29,8 @@ _WORKING_FIELD = "redis_working_memory.items"
 _SESSION_FIELD = "redis_session_state.detail"
 _CONTEXT_FIELD = "redis_context.text"
 _ENVELOPE_PREFIX = "enc:v1:"
+# How many session entries an erasure reads in one step
+_ERASE_BATCH = 100
 
 
 class RedisSettings(BaseSettings):
@@ -451,6 +453,9 @@ class RedisCache:
         (shared across users), not by user, so it is intentionally left untouched
         — deleting it would over-reach into other users' cached embeddings.
 
+        Keys are deleted as they are found, and the session blobs are read in batches: a run that is cut off
+        by the caller's time limit keeps what it did, so a retry has less to do.
+
         Raises ``RuntimeError`` without a client, and whatever Redis raises: this deleter is
         registered with the GDPR erasure orchestrator, which takes a returned count for a
         success. An entry that cannot be read fails the erasure too, as it may be the user's.
@@ -459,36 +464,41 @@ class RedisCache:
             raise RuntimeError("no Redis client is attached; cannot erase the user's cache")
         self._stats["deletes"] += 1
         uid = str(user_id)
-        to_delete: set[str] = set()
+        deleted = 0
         try:
+            # Read first: the trailing-uid pass below deletes the pointer.
+            pointer = await self._client.get(self._key("user_session", uid))
+
             # 1. uid-scoped keys: middle-uid (working/context) + trailing-uid
             #    (user_session/session_count).
             for pattern in (self._key("*", uid, "*"), self._key("*", uid)):
-                to_delete.update(await self._scan_all(pattern))
+                if keys := await self._scan_all(pattern):
+                    deleted += await self._client.delete(*keys)
 
-            # 2. session:{sid} blobs (no uid in the key). Resolve the current
-            #    session from the user_session pointer, then confirm ownership of
-            #    every session blob via its embedded user_id (catches orphans).
-            pointer = await self._client.get(self._key("user_session", uid))
+            # 2. session:{sid} blobs (no uid in the key). Delete the one of the
+            #    user_session pointer, then confirm ownership of every session
+            #    blob via its embedded user_id (catches orphans).
             if pointer:
-                to_delete.add(self._key("session", str(pointer)))
-            for skey in await self._scan_all(self._key("session", "*")):
-                raw = await self._client.get(skey)
-                if not raw:
-                    continue
-                try:
-                    parsed = json.loads(raw)
-                except (ValueError, TypeError):
-                    continue
-                # A non-dict JSON blob (number/string) has no .get — guard with
-                # isinstance so it can't raise AttributeError and abort the whole
-                # purge (which would silently under-delete on the erasure path).
-                if isinstance(parsed, dict) and parsed.get("user_id") == uid:
-                    to_delete.add(skey)
+                deleted += await self._client.delete(self._key("session", str(pointer)))
+            sessions = await self._scan_all(self._key("session", "*"))
+            for start in range(0, len(sessions), _ERASE_BATCH):
+                keys = sessions[start:start + _ERASE_BATCH]
+                mine: list[str] = []
+                for skey, raw in zip(keys, await self._client.mget(keys), strict=True):
+                    if not raw:
+                        continue
+                    try:
+                        parsed = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    # A non-dict JSON blob (number/string) has no .get — guard with
+                    # isinstance so it can't raise AttributeError and abort the whole
+                    # purge (which would silently under-delete on the erasure path).
+                    if isinstance(parsed, dict) and parsed.get("user_id") == uid:
+                        mine.append(skey)
+                if mine:
+                    deleted += await self._client.delete(*mine)
 
-            deleted = 0
-            if to_delete:
-                deleted = await self._client.delete(*to_delete)
             logger.info("user_cache_deleted", user_id=uid, deleted=deleted)
             return deleted
         except Exception as e:

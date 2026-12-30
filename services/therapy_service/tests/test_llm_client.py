@@ -240,6 +240,7 @@ class TestUnifiedLLMClient:
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "Generated response"
+        mock_response.choices[0].finish_reason = "stop"
 
         mock_portkey = MagicMock()
         mock_portkey.chat.completions.create = AsyncMock(return_value=mock_response)
@@ -301,6 +302,7 @@ class TestUnifiedLLMClient:
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = ""
+        mock_response.choices[0].finish_reason = "stop"
         client._client.chat.completions.create = AsyncMock(return_value=mock_response)
 
         response = await client.generate_with_fallback(

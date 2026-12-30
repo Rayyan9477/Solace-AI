@@ -619,7 +619,8 @@ class PHIMasker:
             return mask_char * len(email)
         at = at_signs[-1].start()
         local, at_and_domain = email[:at], email[at:]
-        masked_local = local[0] + mask_char * (len(local) - 1) if local else mask_char
+        # A local part of one character has no first letter to keep: it would be the whole of it.
+        masked_local = local[0] + mask_char * (len(local) - 1) if len(local) > 1 else mask_char
         return f"{masked_local}{at_and_domain}"
 
     def _mask_phone(self, phone: str, mask_char: str, visible: int) -> str:
@@ -1321,7 +1322,7 @@ class LogEventSanitizer:
                 rest.append(text[end : match.start_pos])
                 end = match.end_pos
             covered = not re.search(r"\w", "".join((*rest, text[end:])))
-            # A one-letter address ("x@example.com") has nothing that the pattern's mask hides.
+            # A mask that hides nothing does not count.
             if covered and found.masked_text != text:
                 return found.masked_text
         return self.source._mask_sensitive_value(text)

@@ -1,0 +1,74 @@
+# The settings of the AWS tool, python -m deploy.aws. No password and no key belongs in this file.
+#
+# The command `init` copies it to solace-release/owner-settings.yaml in your home folder. Fill in that copy, not this file.
+# Write each value behind the colon, on the same line. A line that begins with # is only an explanation.
+# You need not fill in everything at once: a command that misses a value names the line.
+
+# The AWS sign-in of the person who may do everything in the account. Only the steps that need it use it, and they say so.
+# It is the name of a profile that you made with: aws configure --profile NAME. Choose a name without an @.
+admin_profile:
+
+# The AWS sign-in of the user MedCodex-Local. It may do only what the grant allows. All other steps use it.
+deployer_profile: medcodex-local
+
+# staging for the test host, production for the host of the pilot. It cannot change on a host that exists.
+environment: staging
+
+# The internet address of the product, without https://. For example: example.com or app.example.com
+domain:
+
+# The Route 53 zone of that address: AWS console, Route 53, Hosted zones, column "Hosted zone ID". It begins with Z.
+# Leave it empty when the DNS is at another company. Then you make the DNS records there by hand.
+hosted_zone_id:
+
+# The network in which the host stands: AWS console, VPC, Subnets. Take one of the default VPC that has "Auto-assign public
+# IPv4 address: Yes". It begins with subnet-.
+subnet_id:
+
+# The size of the host. m5.xlarge has 16 GB of memory, the least that the product needs.
+instance_type: m5.xlarge
+
+# The mailbox that gets the alarms about the host. AWS sends one mail there that you must confirm. Example: ops@example.com
+on_call_email:
+
+# The mailbox for notices about the web certificates.
+certificate_email:
+
+# The sender of the crisis mails to the clinicians. It must be in the domain above. Example: care@example.com
+crisis_mail_from:
+
+# The mailbox that a clinician watches when nobody else is on call.
+fallback_oncall_email:
+
+# The mailbox that gets the technical alerts of the product, and the sender of those mails.
+alert_mail_to:
+alert_mail_from:
+
+# The mail server for the technical alerts, with its port 587 or 465. It must be of another company than Amazon, so that you
+# still hear of it when the mail service of Amazon is down. Example: smtp.example.com:587
+alert_relay:
+
+# The login name at that mail server. Its password goes into the encrypted file, never in here.
+alert_relay_user:
+
+# The language model. The command `models` lists what the account offers, and prints both values for the one you choose.
+# The second one is a list: one line for each value, beginning with two spaces and a dash.
+bedrock_model_id:
+bedrock_model_arns:
+
+# How much the model thinks before it answers: low, medium, high, xhigh or max. Leave it empty first. Write low when the command
+# `models --try` says that the model is too slow, and leave it empty when it says that the model does not take it.
+bedrock_effort:
+
+# false: no text of a user goes to the language model. true only after the legal decision (docs/release/PRR.md).
+llm_for_real_users: false
+
+# The name of the present master key in the encrypted file. It changes only when that key is rotated (docs/runbooks/secrets.md).
+encryption_key_id: k1
+
+# The web pages that may use the product, one line for each, beginning with two spaces and a dash. The first one is the start
+# page of the users. Example of such a line:   - https://app.example.com
+web_origins:
+
+# You get a mail when the costs of a month reach 80 and 100 percent of this number of US dollars.
+monthly_budget_usd: 200

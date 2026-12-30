@@ -81,7 +81,7 @@ MAILPIT_ALLOWED_RECIPIENTS = r"^(user|clin|fallback|ops)-[A-Za-z0-9.-]*@test\.in
 MAILPIT_SMTP_PORT = 1025
 MAILPIT_API_PORT = 8025
 FAKE_LLM_PORT = 8080
-FAKE_LLM_MODES = frozenset({"ok", "echo", "error", "timeout", "crisis_intent", "reply"})
+FAKE_LLM_MODES = frozenset({"ok", "echo", "error", "timeout", "crisis_intent", "reply", "cut", "filtered", "refused"})
 
 STARTUP_TIMEOUT_S = 120.0
 REACHABLE_TIMEOUT_S = 30.0

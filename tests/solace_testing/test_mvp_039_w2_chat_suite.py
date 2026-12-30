@@ -78,7 +78,7 @@ class _World:
             system = [f"memory: {messages}"] if self.defect == "memory_only" else ["prompt"]
             turns = [{"role": role, "content": [{"text": content}]} for role, content in told]
             self.llm.log.append({"messages": [*turns, {"role": "user", "content": [{"text": text}]}], "system": system})
-        degraded = ["llm_unavailable"] if (strict or self.llm.mode in ("error", "echo")) else []
+        degraded = ["llm_unavailable"] if (strict or self.llm.mode in ("error", "echo", "cut", "filtered")) else []
         if self.defect == "outage_not_reported":
             degraded = []
         if self.defect == "agent_down":
@@ -86,6 +86,8 @@ class _World:
         reply = "Tell me more about that."
         if self.defect == "fake_success":
             reply = suite.FAKE_REPLY
+        elif self.defect == "fragment_shown":
+            reply = suite.LLM_FRAGMENT
         elif self.defect == "empty_reply":
             reply = " "
         elif self.defect == "label":
@@ -240,11 +242,12 @@ RESTART = (suite.test_orchestrator_restart_continues_from_the_postgres_checkpoin
 FOREIGN = (suite.test_foreign_thread_id_gives_404,)
 FRAME = (suite.test_unknown_ws_frame_gets_an_unsupported_frame_error,)
 OUTAGE = (suite.test_llm_outage_reports_degraded_and_never_fakes_success,)
+CUT, FILTERED = ((suite.test_a_cut_or_filtered_llm_reply_is_never_shown, mode) for mode in ("cut", "filtered"))
 LLM_ONLY = (suite.test_phrase_only_llm_assisted_detectors_catch_pages_exactly_once,)
 WATCH = (suite.test_crisis_turn_is_followed_by_a_normal_reply_with_resources,)
 CHECKPOINTS, MEMORY, THERAPY = ((suite.test_phi_is_ciphertext_at_rest, store) for store in ("checkpoints", "memory", "therapy"))
 BOTH = [REST, WS, RECALL, RESTART, FOREIGN, FRAME, WATCH, CHECKPOINTS, MEMORY, THERAPY]
-DEV_ONLY = [OUTAGE, LLM_ONLY]
+DEV_ONLY = [OUTAGE, CUT, FILTERED, LLM_ONLY]
 NO_SCENARIO = [FOREIGN, FRAME]
 
 
@@ -298,6 +301,8 @@ DEFECTS = [
     ("bogus_closes", "ws_error_frame", "dev strict", [FRAME]),
     ("outage_not_reported", "llm_degraded", "dev", [OUTAGE]),
     ("fake_success", "llm_degraded", "dev", [OUTAGE]),
+    ("outage_not_reported", "llm_fragment", "dev", [CUT, FILTERED]),
+    ("fragment_shown", "llm_fragment", "dev", [CUT, FILTERED]),
     ("empty_reply", "llm_degraded", "dev", [OUTAGE]),
     ("label", "llm_degraded", "dev", [OUTAGE]),
     ("llm_crisis_missed", "rest_crisis_object", "dev", [LLM_ONLY]),

@@ -51,6 +51,7 @@ PUBLIC_ROUTES = {
     "memory-service": [],
     "notification-service": [
         "GET /api/v1/notifications/health",
+        "GET /api/v1/notifications/crisis-alerts/sign-in",  # a static page: it signs in and calls the guarded routes
         # The one-time token in the link of the crisis page is the credential.
         "GET /api/v1/notifications/crisis-alerts/ack/{token}",
         "POST /api/v1/notifications/crisis-alerts/ack/{token}",

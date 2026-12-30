@@ -21,7 +21,7 @@ rule every_instance_disk_is_encrypted when %instances !empty {
 # Both rules name the protocol: with any other one, such as -1, EC2 ignores the ports and opens all of them.
 rule only_the_web_ports_are_open when %groups !empty {
     %groups.Properties.SecurityGroupIngress[*] {
-        IpProtocol IN ['tcp', 'udp']
+        IpProtocol == 'tcp'
         FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
         FromPort == ToPort
     }
@@ -29,7 +29,7 @@ rule only_the_web_ports_are_open when %groups !empty {
 
 rule no_other_ingress_rule_opens_a_port when %ingress_rules !empty {
     %ingress_rules.Properties {
-        IpProtocol IN ['tcp', 'udp']
+        IpProtocol == 'tcp'
         FromPort IN [80, 443] <<only 80 and 443 may be open, operators use SSM>>
         FromPort == ToPort
     }

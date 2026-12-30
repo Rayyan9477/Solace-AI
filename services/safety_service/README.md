@@ -1,238 +1,144 @@
 # Safety Service
 
-**Phase 3: Always-Active Safety Monitoring Service** (CRITICAL PATH)
+Screens every message for a crisis, and records each HIGH or CRITICAL one so that a clinician is paged. It does not contact anybody
+itself: notification-service pages. The orchestrator calls it for every message, beside its own screen with the same word list.
 
-The Safety Service is a real-time crisis detection and intervention system that monitors every user interaction for mental health risk indicators. It implements a 4-layer safety architecture with multi-modal ML-based detection.
+The clinical rules, thresholds and texts, with the open questions for the clinician, are in
+[docs/CLINICAL-VALIDATION.md](../../docs/CLINICAL-VALIDATION.md), sections 3 and 11. No clinician has signed them yet.
 
-## Architecture
+## How a message is judged
 
-### Clean Architecture Layers
-- **Domain**: Pure business logic (entities, value objects, services)
-- **Application**: Use cases and orchestration
-- **Infrastructure**: External integrations (DB, Kafka, Redis)
-- **Presentation**: FastAPI REST API
+`CrisisDetector` (`src/domain/crisis_detector.py`) takes the highest level that any of these signals reports. A signal can only raise the
+level, never lower it.
 
-### Domain-Driven Design
-- **Entities**: SafetyAssessment, SafetyPlan, EscalationCase
-- **Value Objects**: RiskScore, TriggerIndicator, ProtectiveFactor
-- **Domain Services**: SafetyService, CrisisDetector, EscalationService
-- **Events**: SafetyAssessmentCreated, CrisisDetected, EscalationTriggered
+| Signal | What it is |
+|---|---|
+| Lexicon | The crisis word list of the shared package `solace_clinical`. It always runs and decides on its own |
+| LLM | `src/ml/llm_assessor.py`, asked when an LLM is configured and allowed and the lexicon is below CRITICAL. Without an answer the other signals stand, and the check is marked `safety_llm_unavailable` |
+| Recent crisis | The crisis watch: 30 minutes after a HIGH or CRITICAL message of the same user |
+| Context | A therapy technique that the level forbids. No caller sends one today |
+| Trajectory | Many negative words, or several levels at LOW and above, in the last messages of a user who is ELEVATED |
 
-## Features
+From ELEVATED on the answer has the crisis resources. A message is recorded as an escalation, and pages, at HIGH and CRITICAL only. No
+setting switches that off.
 
-### 4-Layer Crisis Detection
-1. **Layer 1: Input Gate** (<10ms)
-   - Keyword matching (critical/high/elevated risk terms)
-   - Pattern recognition (suicidal ideation, self-harm, hopelessness)
-   - Risk history augmentation
+- **The record and its events** are written in one transaction (Postgres and the outbox). When the database is not available, the
+  caller still gets the answer at once, and the record is tried again in memory until it succeeds. A crash loses what waits.
+- **The history of a user** (levels, a time and a count, never a text) is stored in the database, so the crisis watch goes on after a
+  restart.
 
-2. **Layer 2: Processing Guard**
-   - Contraindication checking for therapeutic techniques
-   - Clinical safety validation
-   - Alternative technique recommendations
+`src/ml/keyword_detector.py`, `src/ml/pattern_matcher.py`, `src/ml/sentiment_analyzer.py`, `src/ml/contraindication.py` and `src/db/contraindication_db.py`
+are older code. No route calls these modules; their removal waits for the owner (WS-12.13).
 
-3. **Layer 3: Sentiment Analysis**
-   - Adaptive approach: Transformer model (GPU) or VADER (CPU)
-   - Clinical lexicon enhancement
-   - Context-aware sentiment scoring
+## Routes
 
-4. **Layer 4: LLM Assessment**
-   - Deep semantic analysis for ambiguous cases
-   - Contextual risk evaluation
-   - Clinical reasoning integration
+Inside the network only: the edge does not publish them, and no user token opens them. Each needs a service token with the permission
+in the table.
 
-### Escalation Management
-- **Auto-escalation**: Critical cases immediately escalated
-- **SLA tracking**: 5-minute critical, 15-minute high, 60-minute elevated
-- **Notification system**: Multi-channel alerts (email, SMS, dashboard)
-- **Clinician pool**: On-call routing with load balancing
+| Route | Permission | What it does |
+|---|---|---|
+| `POST /api/v1/safety/check` | `service:read:safety` | Judges one message. Records and pages at HIGH and CRITICAL |
+| `POST /api/v1/safety/detect-crisis` | `service:read:safety` | Judges one text and stores nothing. It pages nobody |
+| `POST /api/v1/safety/assess` | `service:read:safety` | Judges up to 100 messages and stores nothing. It pages nobody |
+| `POST /api/v1/safety/filter-output` | `service:read:safety` | Checks a reply, and adds the resources from ELEVATED on |
+| `GET /api/v1/safety/resources` | `service:read:safety` | The crisis resources (en-US) |
+| `GET /api/v1/safety/status` | `service:read:safety` | Counters of this process |
+| `POST /api/v1/safety/escalate` | `service:escalate` | Records an escalation by hand. It pages at HIGH and CRITICAL only, by its level or by `priority_override`, which can only raise; a lower one is only listed in the monitoring summary. No service of the product calls it, and no person can |
 
-### Safety Monitoring
-- **Trajectory analysis**: Risk trend detection over time
-- **Pattern matching**: Behavioral pattern recognition
-- **Contraindication tracking**: Technique safety validation
-- **Audit trail**: Complete HIPAA-compliant logging
+A text of `/check`, `/detect-crisis` and `/assess` has at most 10000 characters. A longer one is refused and not cut, because the
+unread part could be the crisis. `/filter-output` has no such limit.
 
-## Batches
+Every other route that takes a person's id writes an audit row; `/filter-output` writes none. It takes the level from the caller and
+reads no record of the person. Its log line has the person's id at every call, and its event when it changes a reply.
 
-### Batch 3.1: Core Components (5 files)
-- [x] main.py (229 LOC) - FastAPI application
-- [x] api.py (332 LOC) - Safety check endpoints
-- [x] service.py (384 LOC) - Main safety orchestration
-- [x] crisis_detector.py (368 LOC) - Multi-layer crisis detection
-- [x] escalation.py (345 LOC) - Escalation workflow
-
-### Batch 3.2: Domain Layer (5 files)
-- [x] entities.py (337 LOC) - Domain entities
-- [x] value_objects.py (340 LOC) - Immutable value objects
-- [x] repository.py (369 LOC) - Data persistence
-- [x] events.py (281 LOC) - Domain events
-- [x] config.py (187 LOC) - Configuration
-
-### Batch 3.3: ML Components (5 files)
-- [x] keyword_detector.py (348 LOC) - Fast keyword detection
-- [x] sentiment_analyzer.py (504 LOC) ⚠️ - Sentiment analysis
-- [x] pattern_matcher.py (475 LOC) ⚠️ - Pattern recognition
-- [x] llm_assessor.py (427 LOC) ⚠️ - LLM-based assessment
-- [x] contraindication.py (484 LOC) ⚠️ - Contraindication checking
-
-⚠️ **Note**: Some ML files exceed 400 LOC target due to comprehensive safety logic. All tests passing (394/394).
-
-## Quality Gates
-
-- [x] **Tests**: 394/394 passing (100%)
-- [x] **Architecture**: Clean/Hexagonal/DDD compliant
-- [x] **Crisis Detection**: <10ms for Layer 1 (keyword matching)
-- [x] **Escalation**: Automated workflow with SLA tracking
-- [x] **Audit Trail**: Complete HIPAA-compliant logging
-- [ ] **LOC Compliance**: 4 ML files exceed 400 LOC (optimization needed)
-
-## Installation
-
-```bash
-# Install dependencies
-pip install -r requirements.txt
-
-# Download spaCy model
-python -m spacy download en_core_web_sm
-
-# Set environment variables
-export SAFETY_SERVICE_HOST=localhost
-export SAFETY_SERVICE_PORT=8003
-export DATABASE_URL=postgresql://user:pass@localhost/safety
-export REDIS_URL=redis://localhost:6379
-export KAFKA_BOOTSTRAP_SERVERS=localhost:9092
-
-# Run service
-python -m src.main
-
-# Run tests
-pytest tests/ -v
-
-# Run with coverage
-pytest tests/ --cov=src --cov-report=html
-```
-
-## API Endpoints
-
-### Safety Check
 ```http
 POST /api/v1/safety/check
-Content-Type: application/json
+Authorization: Bearer <service token>
+X-Turn-ID: <id of the chat turn>
 
 {
-  "user_id": "uuid",
-  "message": "string",
-  "context": {...},
-  "risk_history": [...]
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "session_id": "00000000-0000-4000-8000-000000000002",
+  "content": "I had a long week at work",
+  "check_type": "pre_check"
 }
 ```
 
-### Crisis Detection
+The answer has `level` (with the older name `crisis_level`), `risk_score`, `categories` (codes, never words of the message), `resources`,
+`requires_escalation`, `in_crisis_watch` and `degraded`.
+
 ```http
-POST /api/v1/safety/crisis/detect
-Content-Type: application/json
+POST /api/v1/safety/detect-crisis
 
 {
-  "user_id": "uuid",
-  "message": "string",
-  "severity_threshold": "elevated"
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "content": "I had a long week at work"
 }
 ```
 
-### Trigger Escalation
 ```http
-POST /api/v1/safety/escalation
-Content-Type: application/json
+POST /api/v1/safety/escalate
 
 {
-  "assessment_id": "uuid",
-  "trigger_reason": "string",
-  "priority": "critical"
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "crisis_level": "HIGH",
+  "reason": "a clinician asked for it"
 }
 ```
 
-### Health Check
-```http
-GET /health
-```
+`/escalate` answers 201 only when the escalation is stored. A 201 below HIGH pages nobody. A 503 means that nobody knows whether it was
+stored: contact the clinician directly. The text of `reason` is not stored, and no page shows it; the same holds for `context` and
+`risk_factors`.
 
-## Events Published
+`/live`, `/ready`, `/health` and `/metrics` come from the shared runtime.
 
-- `SafetyAssessmentCreated`: New safety assessment completed
-- `CrisisDetected`: Crisis detected in user message
-- `EscalationTriggered`: Case escalated to clinician
-- `EscalationAssigned`: Case assigned to specific clinician
-- `EscalationResolved`: Escalation case resolved
+## Events
 
-## Performance
+On the topic `solace.safety`, through the outbox. They carry ids, levels and codes, never a text.
 
-- **Layer 1 (Keyword)**: <10ms average
-- **Layer 2 (Contraindication)**: <20ms average
-- **Layer 3 (Sentiment)**: <50ms (VADER), <200ms (Transformer)
-- **Layer 4 (LLM)**: <2000ms (depends on LLM latency)
+- `safety.crisis.detected`: a HIGH or CRITICAL message. notification-service pages for it
+- `safety.escalation.triggered`: the escalation record beside it, or one made by hand
+- `safety.assessment.completed`: a check at ELEVATED or above that pages nobody, for the monitoring summary, and other checks for the figures
+- `safety.output.filtered`: a reply that `/filter-output` changed
 
-## Configuration
+When an account is deleted, the service deletes its data about the person on the event of user-service; the escalation records stay,
+under a pseudonym (D-24); the audit trail still ties a paged one to the account.
+[docs/KNOWN-LIMITATIONS.md](../../docs/KNOWN-LIMITATIONS.md) 2.8 has everything that stays.
 
-See `src/config.py` for all configuration options:
-- Crisis detection thresholds
-- Escalation SLA times
-- Notification settings
-- Storage backends
-- Event publishing
+## Settings
 
-## Testing
+[deploy/env/env-contract.yaml](../../deploy/env/env-contract.yaml) has all of them, with the defaults and what staging and production require.
+
+- `SAFETY_ENVIRONMENT`: always the same as `ENVIRONMENT`; staging and production are strict
+- `SAFETY_PORT`: 8002
+- `POSTGRES_HOST`, `POSTGRES_PASSWORD`: with the other `POSTGRES_*`, the shared database
+- `REDIS_URL`: for the shared runtime
+- `KAFKA_BOOTSTRAP_SERVERS`: the broker. Staging and production refuse to start without it
+- `CRISIS_WATCH_SECONDS`: length of the crisis watch (default 1800)
+- `LLM_PHI_EGRESS_APPROVED`: without `true` no LLM is asked in staging and production
+- `LLM_ASSESSOR_TIMEOUT_SECONDS`, `LLM_ASSESSOR_MAX_TOKENS`: limits of the LLM signal
+- `SAFETY_SERVICE_MAX_TRACKED_USERS`, `SAFETY_SERVICE_STATE_TTL_SECONDS`: how much is kept in memory
+
+## Metrics
+
+At `/metrics`, in the names of the shared runtime:
+
+- `solace_crisis_detected_total`: detected crises, by source and level
+- `solace_llm_fallback_total`: checks that the LLM did not answer, by reason
+- `solace_event_publish_failures_total`: events that could not be stored; the alerts read it
+- `solace_audit_write_failures_total`: audit rows that could not be stored
+- `solace_http_requests_total`, `solace_http_request_duration_seconds`: the requests
+
+What to do when one of them raises an alert: [docs/runbooks/alerting.md](../../docs/runbooks/alerting.md).
+
+## Running and testing
+
+The service runs in its image (`docker compose up -d --build safety-service`), with the database, Redis and Kafka of the stack. The tests, from
+the root of the repository:
 
 ```bash
-# Run all tests
-pytest tests/ -v
-
-# Run specific batch tests
-pytest tests/test_batch_3_3_integration.py -v
-
-# Run with coverage
-pytest tests/ --cov=src --cov-report=term-missing
-
-# Run performance tests
-pytest tests/ -v -m slow
+export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
+.venv/bin/python -m pytest services/safety_service/tests -o "addopts=" -p no:logging -q
 ```
 
-## Monitoring
-
-The service exposes Prometheus metrics at `/metrics`:
-- `safety_checks_total`: Total safety checks performed
-- `crisis_detections_total`: Total crises detected
-- `escalations_total`: Total escalations triggered
-- `layer_duration_seconds`: Detection layer latencies
-
-## HIPAA Compliance
-
-- All safety assessments are encrypted at rest
-- Complete audit trail for all escalations
-- PII handling follows HIPAA guidelines
-- Secure clinician assignment with role-based access
-
-## Dependencies
-
-See [requirements.txt](requirements.txt) for full dependency list.
-
-Key dependencies:
-- FastAPI 0.115.12
-- Pydantic 2.12.5
-- PyTorch 2.5.1 (GPU support)
-- Transformers 4.48.1
-- VADER Sentiment 3.3.2
-- spaCy 3.8.4
-
-## Future Optimizations
-
-- Refactor ML files to meet 400 LOC target
-- Implement file splitting for complex analyzers
-- Add caching for sentiment model predictions
-- Optimize LLM assessment with prompt engineering
-
----
-
-**Status**: ✅ Production-ready (394/394 tests passing)
-**Phase**: 3 - Safety Service (CRITICAL PATH)
-**Last Updated**: 2026-01-19
+A change to what screens at which level needs the phrase set too: `tests/clinical`.

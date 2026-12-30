@@ -120,7 +120,7 @@ licensed clinician (D-05). In the chat this has no effect yet:
 This does not touch the crisis path: every message is screened, whatever
 the level of the plan is.
 
-### 2.5 The pilot chat does not close sessions or count messages
+### 2.5 The pilot chat closes no session by itself, and counts replies but no messages
 
 - The pilot chat never ends a therapy or memory session by itself. What
   happens at the end of a session (summary, count on the plan) happens late
@@ -128,6 +128,18 @@ the level of the plan is.
 - A therapy session stays 14 days in the encrypted session store (Redis), so
   that the first message after a pause can still end it. Users are not told
   this yet ([release/PRR.md](release/PRR.md)).
+- The memory of the service holds the sessions that are in use, not encrypted.
+  A session leaves it about 95 minutes after its last use (the pause that ends
+  a session, 30 minutes more, and up to 5 minutes until the next look), once
+  Redis has all of it, and at most 1024 stay. A session whose risk could not be
+  stored stays until the process stops, without its messages after 14 days; a
+  calm one that could not be stored stays for up to 14 days. Above 1024 sessions
+  the service stores such a calm one before it goes. Only what Redis cannot take
+  at that moment is lost then, up to the whole session, and a session that Redis
+  itself has lost and that was last stored more than 110 minutes ago: the person
+  may have deleted it. The diagnosis
+  service does the same after the same time, but there every session that could
+  not be stored stays as it is until the process stops.
 - Beside the session, the risk of a person stays in the same store, encrypted,
   up to 14 days after its last change: its level, category codes and times, and
   the ids of the chats in which it was seen, but nothing of what the person
@@ -140,7 +152,22 @@ the level of the plan is.
   until the clinical sign-off. Setting it to `true` has no effect by itself:
   whoever turns it on has to add something that triggers decay too.
 - No service publishes `session.message.received`, so the analytics reports
-  count no messages.
+  count no messages. They count the replies (`session.response.generated`) and
+  how long each took. The model and the number of tokens of a reply are not
+  known there.
+- For analytics a session begins with its first reply. It ends when the person
+  gets the first reply in another chat, by the rule of the memory service: that
+  is one end for each session, and the last session of a person stays open until
+  they begin another one. Its length is from the first message to the last
+  reply, pauses included. A chat that the person goes on with after that is not
+  counted again. At the first deployment of this version the last older chat of
+  each person ends without a beginning.
+- These figures are for usage only. An event that the database does not take
+  within 10 seconds is lost, and so is one for which a restart comes first: no
+  reply and no crisis page waits for them.
+- The compliance report does not assess whether the escalation protocol was
+  followed. It shows the counts of crises and escalations, which nobody matches
+  with each other.
 
 ### 2.6 What the diagnosis and the review flag do not do
 
@@ -156,6 +183,9 @@ the level of the plan is.
 - The crisis word list is provisional, in English, for the United States. No
   clinician has signed it
   ([CLINICAL-VALIDATION.md §11](CLINICAL-VALIDATION.md#11-crisis-lexicon-v1-risk-fusion-and-the-crisis-path--provisional-pending-d-05-clinician-sign-off)).
+- The diagnosis service pages for a general self-harm statement, also about a
+  plain accident, when a message about symptoms goes to it
+  ([CLINICAL-VALIDATION.md](CLINICAL-VALIDATION.md) 11.10).
 - A REST chat or batch body that is not JSON, or cannot be decoded, is refused
   and recorded in the audit trail, but its text is not screened and pages
   nobody. The WebSocket does screen a frame that is no JSON, as raw text.
@@ -163,6 +193,30 @@ the level of the plan is.
   lookups of the on-call list and care team pass the request limit of
   user-service. Those pages then go to the fallback mailbox, not to the
   on-call clinicians.
+- The public crisis-alert routes allow 60 requests a minute for one address
+  (links) or one user (by id). A flood from very many addresses can still make
+  the links answer "try again" and the pages come later. So can one address
+  that keeps more than about 3,000 requests open, or that sends some hundred
+  Mbit/s of bodies over 128 KB without stating their length: each step of a page
+  then takes some seconds, or fails and is tried again. A clinician who signs in
+  can still acknowledge by id.
+- The edge (Caddy) has 1 GB in the strict setup. It carries what the limits above
+  hold back, also from callers who leave without waiting. It has no limit of its
+  own for the number of requests. A flood of about a thousand plain requests a
+  second over some twenty HTTP/2 connections, or of several hundred a second with
+  a thousand headers each, can still fill it on every public route. Only a limit
+  in front of the host (the firewall of the provider or a load balancer) stops it.
+  It then restarts, and chat, sign-in and the links are away for some seconds.
+- While Redis is down, nobody can sign in or renew a session. The links in the
+  pages work without one, but each address gets 60 of them a minute at first
+  and 300 after five seconds. Behind an address that asks for more, only a
+  clinician whose session is still valid can acknowledge, by id.
+- Clinicians acknowledge and resolve an alert on a small page of the notification service
+  (`/api/v1/notifications/crisis-alerts/sign-in`), which the mails lead to. It is all the staff
+  screen that this backend has: it shows the id of the patient and no name, contact or
+  transcript, and it opens no record. It cannot set up a second factor, reset a password or
+  sign in with Google. It signs out after 5 minutes without a touch and after a quarter of an
+  hour at the latest. Like every sign-in it does not work while Redis is down.
 - Pages are mails. SMS is built but stays off (`SMS_ENABLED` stays `false`)
   until a provider is under a BAA. Push notifications are not built.
 - A service that hangs within 15 seconds of its first start is restarted
@@ -180,10 +234,49 @@ the level of the plan is.
   questionnaire scores, the ratings of mood and alliance, the rating of a session,
   the number of sessions and how often they are, the dates, and whether a plan is
   active.
+- **The events of an erased account stay in Kafka** for up to 7 days (up to 6 hours more,
+  because Kafka deletes whole segments). A topic that kept them for longer gets the 7 days from
+  the next service that starts; while the broker refuses that, the services try again and log
+  `kafka_topic_retention_not_shortened`. An erasure removes the rows of the outbox
+  (`event_outbox`) and the dead letters (`event_dead_letter`), and nothing in the topics. Two
+  kinds stay in these tables: a crisis page that no clinician got yet, with the user id, and the
+  events of the erasure itself. Each stays until it is sent or a person closes it, and then for up
+  to 7 days more (outbox), or 30 days more when it was a dead letter. The events hold ids, levels, codes and scores in clear, no text that the person wrote
+  and no name of a diagnosis or a technique. This erasure lag is part of the legal review of D-24, with that of the backups
+  ([3.8](#38-backups-cover-postgres-only-and-are-as-far-away-as-their-target-d-09)).
+- **An erased account leaves some rows in the live database**, on purpose (D-24):
+  - the crisis records (`escalations`) and the crisis episodes (`crisis_alerts`), for the
+    duty of care: level, categories and times, under a salted pseudonym in place of the
+    user id. An episode that is still open goes on being paged, to the clinicians on call.
+    The messages about it that are sent after the erasure leave their delivery records
+    (`notifications`, `delivery_attempts`) under the same pseudonym: the number of the episode,
+    a hash of the recipient, the results and the times. A page that goes out only after the last
+    repeat of the erasure, 23 hours after the request, opens an episode with the user id itself,
+    and nothing replaces it there or in the delivery records;
+  - every consent record (`consent_records`), with the user id and, where they were noted,
+    the network address and the browser;
+  - the audit trail (`audit_events`), with the user id: ids and codes, no text. It also names
+    each crisis page of the account, with the user id, the number of the episode and its level.
+    Whoever can read both tables can therefore tell whose episode it is, and through the
+    pseudonym, which is the same one, whose crisis records. The pseudonym hides the person only
+    from somebody who reads the crisis tables alone;
+  - the row in `users`, without email, name, phone number, picture, text about the person
+    and password, the request itself (`erasure_requests`), and the mark of the personality
+    service that the account was erased (`personality_erasure_tombstones`): the user id and the
+    time.
+
+  Nothing deletes these rows later: how long they may stay is part of the legal review of
+  D-24 (X-06). Until then tell nobody that everything about them is gone. The logs hold the
+  user id for up to 31 days ([4.2](#42-logs-loki-on-the-same-host)).
 - A clinician or admin who loses the phone of the second factor needs an
   operator: a recovery code logs them in but does not move the second factor
   to a new phone
   ([clinician onboarding](runbooks/clinician-onboarding.md#a-lost-second-factor)).
+- A clinician or admin cannot change their phone number in the app, on purpose: a
+  stolen session must not move the SMS of a page. An operator changes it, after a
+  proof of who is asking; until then the pages, which are emails, still arrive,
+  and the extra SMS goes to the old number
+  ([clinician onboarding](runbooks/clinician-onboarding.md#a-clinician-with-a-new-phone-number)).
 - Linking a Google account asks for the password only, and the link stays when the
   second factor is not given; a sign-in with it still asks for that factor. A person
   cannot see or remove a single link yet, only all of them with a new password.
@@ -192,6 +285,26 @@ the level of the plan is.
   account instead; the person gets back in with the address of the account and the new
   password ([API](api/auth.md#a-google-account-with-another-address)). The same holds
   after an operator reset.
+- The first reset by email takes the second factor off, for a user, not for a clinician
+  or an admin: until then nobody knows whether the owner of the mailbox set it up. The
+  person is told and can set it up again. Whoever can read the mailbox of a user gets
+  in that way once, without a code. A factor that was set up after a reset, or after a
+  Google account was linked, stays, also when a new password has removed that link since.
+- Somebody who knows an address can lock its account for 30 minutes with wrong
+  passwords, again and again, and have up to 12 mails an hour with reset links sent to
+  it. They cannot use up the way back with these mails. After 10 mails in an hour, or 3
+  that one network asked for, the next goes out only when the last link has died. So a
+  new request may bring no mail: the newest mail in the inbox works for 30 minutes,
+  after that the next request brings another. A mail that the mail service did not take
+  does not count. If the service reports a failed delivery, or gives no answer, the mail
+  may still arrive and its link counts, also when the mail server refused it. If it
+  never comes, the next one can take 30 minutes.
+- A reset lifts the lock, but does not stop the guessing. Whoever goes on sending wrong
+  passwords can lock it again within seconds, also before the owner has logged in: the
+  login then refuses the right password as if it was wrong. So log in at once after the
+  reset; who is logged in stays logged in. If the lock was faster, ask for a new link
+  and reset again. A lock ends by itself after 30 minutes; no operator command lifts a
+  lock.
 
 ---
 
@@ -261,14 +374,33 @@ production still ask for a value, but sign and accept nothing with it.
 ### 3.5 Row-level security has named exceptions
 
 The services connect as `solace_app`, which cannot bypass row level security,
-and it is forced on the tables that have a user id, with these exceptions
-(`RLS_DEFERRED` in `tests/migrations/test_chain_real_pg.py`, which fails when
-a table is added without row rules): `escalations`, `erasure_requests`,
-`notifications`, `oauth_accounts`, `crisis_alerts`, `risk_alert_windows`,
-`account_tokens`, `password_reset_tokens` and `event_dead_letter`. Their
-writers have no user context (consumers, sweeps, sign-in by token). There, the
-application code alone decides who sees what. The checkpoint tables of the
-orchestrator graph have no `user_id` column and no row rules either.
+and it is forced on the tables that have a user id, with the exceptions below
+(the list RLS_DEFERRED in tests/migrations/test_chain_real_pg.py). That test
+fails when a table is added that names a person and has no row rules. It knows
+such a table by a foreign key to the users, or by the name of a column (user,
+patient, clinician, subject, actor and the like, ending in _id). A table that names
+somebody in another way it does not see, so a review of a migration still has to ask.
+
+- Written without a user context (consumers, sweeps, sign-in by token):
+  `escalations`, `erasure_requests`, `notifications`, `oauth_accounts`,
+  `crisis_alerts`, `risk_alert_windows`, `account_tokens`,
+  `password_reset_tokens`, `event_dead_letter` and `event_outbox`, whose
+  payload is encrypted.
+- `audit_events`: written for everybody. The services can add rows and read
+  them, but not change or delete one. `audit_logs` is its unused forerunner: no
+  service writes to it.
+- `clinician_patient_assignments`, which patient is in the care of which
+  clinician: the access check reads it before it knows whose record is asked for.
+
+There, the application code alone decides who sees what. The checkpoint tables
+of the orchestrator graph name no person in a column, and have no row rules either.
+
+**The times of a chat are not encrypted.** `orchestrator_threads` keeps the user id with `created_at` and `last_turn_at`,
+and each checkpoint its time (`ts`) and the names of the steps that ran, so also that the crisis handler ran. What was
+written is encrypted, and a checkpoint is stored under a keyed hash instead of the person. But whoever can read both tables
+past the row rules, for example in a decrypted backup, can match their rows by time and so tell who had a crisis, and when.
+This is accepted for the pilot, because it adds almost nothing: `crisis_alerts` in the same database names the person, the
+level and the time of each crisis in clear.
 
 ### 3.6 In-memory token blacklist fallback
 
@@ -323,10 +455,11 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
   on-call list.** The runbook ends the old credentials, with the links to Google accounts,
   and corrects the list before Caddy starts. The people concerned find that the password is
   refused, and "Forgot password" helps.
-- **Four things are left to a person after a restore.** No command can do them yet: suspend an account
-  again that had been suspended; take a surplus assignment to a care team away again; record a
-  withdrawn consent again; tell a person by mail that their password was ended. The runbook
-  names the accounts for the first three, and says who tells whom.
+- **Three things are left to a person after a restore.** No command can do them yet: suspend an account
+  again that had been suspended; record a withdrawn consent again; tell a person by mail that their
+  password was ended. The runbook names the accounts for the first two, and says who tells whom. It
+  also says how to end a surplus assignment to a care team, once a person has decided that it is one,
+  and how to put back who may register, which is of the restored time as well.
 - **A consent that was withdrawn after the restored time is granted again.** The runbook
   names the people, and no command records the withdrawal for them: they have to repeat
   it in the app. Until then a crisis page can show the contact details of somebody who had
@@ -336,6 +469,15 @@ Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
   names the two custodians (X-07). Until then the SOPS file and its history are the only
   copies, and nothing can be shipped to the AWS host.
 - **Nobody is alerted when the monthly drill is skipped.**
+
+### 3.9 One orchestrator, never two
+
+Run exactly one orchestrator process: no `docker compose up --scale orchestrator-service=2`, no worker count in its command.
+The lock that answers the messages of a chat one after another is in the memory of the process, and so are the open
+WebSockets and what is known to be calm. With a second process two messages of one chat are answered at the same time, and a
+session that is still under its crisis watch can be ended early. The Dockerfile and the compose files start one process, and
+a test holds them to it, but nothing stops a person who starts a second one by hand. What has to come first is in
+[POST-MVP-BACKLOG.md](POST-MVP-BACKLOG.md).
 
 ---
 
@@ -350,17 +492,66 @@ the logs.
 ### 4.2 Logs: Loki on the same host
 
 With `docker-compose.observability.yml`, Alloy sends the logs of the services
-to Loki, which keeps them 31 days and alerts on some log lines
+to Loki, which keeps them 31 days, fewer when they need more than 6 GB, and alerts on some log lines
 ([alerting](runbooks/alerting.md#finding-logs)). Loki runs on the same host as
 the services: when the host is lost, the logs are lost with it. Whoever
 reaches Loki reads every line, user ids included.
 
 ### 4.3 No synthetic monitoring
 
-No external uptime monitoring. Prometheus and Alertmanager run on the host
-that they watch, so nothing reports that they or the mail relay stopped. An
-outside monitor can ask `/live`; setting one up is an open item of
-[release/PRR.md](release/PRR.md).
+No synthetic user monitoring. Prometheus and Alertmanager run on the host
+that they watch. The stack `solace-staging-watch` mails when the heartbeat of
+the host stays away or says that the alert path, a mail relay or the edge is
+broken; until it is deployed and its mail is confirmed, nobody is told
+([release/PRR.md](release/PRR.md)).
+
+### 4.4 No dashboards
+
+Dashboards are not provisioned: Grafana has the data sources and nothing else, and
+at each start it may write an error line about the missing folder `dashboards` (and
+those for alerting, notifiers and plugins), which means nothing.
+
+### 4.5 Nothing warns before Redis is full
+
+Redis has 512 MB in staging and production. There is no alert on its memory, because
+no exporter is in the stack, and no limit on how many therapy sessions of one person it
+keeps (14 days each). It also holds the kept risk of a person and the revoked tokens.
+When it is full it is killed, and perhaps again each time that it reads its file. Those errors
+are mailed (`RateLimitBackendErrors`, `TokenRevocationCheckErrors`), the way there is not.
+For a small pilot there is room enough. **To do before the service grows beyond the
+pilot:** an exporter with an alert on the memory, and a limit for each person. Until
+then look once a month: `docker stats --no-stream`, the line of redis.
+
+### 4.6 The log filter is a second net and knows fixed forms only
+
+The services write codes and ids to the log, not what a person wrote. Behind that, a filter masks what looks like contact or
+health data in every line. It works by form, so these stay readable, and Loki then keeps them for 31 days:
+
+- a date as MM-DD-YYYY with hyphens (with slashes, or as YYYY-MM-DD, it is masked);
+- a medical record number after an equals sign, as in `MRN=` or `?mrn=` (after a colon or a blank it is masked). No service
+  has such a number, and the access lines of the services show no query;
+- a US number with blanks around its dashes, as in `555 - 867 - 5309`;
+- an international number glued to a word, as in `tel0044...`, and one after a plus sign and a blank in two forms: a plus
+  sign, a space and eight digits, and a plus sign, a country code, a full stop and the number;
+- an address whose domain has letters outside ASCII;
+- a card number joined by plus signs, which reads like a sum.
+
+No call that logs such a value is known. Whoever adds a log line keeps to codes and ids, and does not rely on the filter.
+
+### 4.7 Everything of the host is on one disk
+
+Postgres, Kafka, Loki, Prometheus, the images and the logs of the containers
+share the data volume. Most have a cap, and the caps fit the volume. Postgres
+and its WAL have none, and neither have the Kafka topics of the crises, the
+erasures and the audit (`solace.safety`, `solace.users`, `solace.audit`): a cap
+deletes events that nobody has read. The first two keep 7 days, whatever the
+size. `solace.audit` has no limit of age either, and nothing is written to it.
+Another topic from before this release has no cap, only its 7 days. When the
+disk is full, no crisis is stored, Prometheus is blind although it runs, and
+Docker does not start again by itself what ended. CloudWatch mails at 80, 90 and 95 percent,
+and [After a full disk](runbooks/alerting.md#after-a-full-disk) has the way
+back. More than 6 GB of log lines within one day pass the cap of Loki, which
+keeps 24 hours at least.
 
 ---
 
