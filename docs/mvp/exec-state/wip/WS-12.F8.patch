@@ -417,10 +417,10 @@ index 0000000..47f4646
 +As above. The speed and the comparisons with the older versions were not run again, because no code changed.
 diff --git a/docs/mvp/exec-state/reports/WS-12.F8-report.md b/docs/mvp/exec-state/reports/WS-12.F8-report.md
 new file mode 100644
-index 0000000..eb73307
+index 0000000..33700a8
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F8-report.md
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,285 @@
 +# WS-12.F8: an age in another spelling names the person
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `4d2ea74106503e6f2b7816a6d5bda39f97692d1a`; head tree: see the hand-back.
@@ -676,9 +676,20 @@ index 0000000..eb73307
 +
 +| Suite | Result |
 +| --- | --- |
-+@@REG@@
++| tests/clinical without `test_screen_text_properties.py` | 5,747 passed |
++| `test_screen_text_properties.py`, all of it, last | 6,491 passed |
++| services/safety_service/tests | 2,369 passed, 1 skipped |
++| diagnosis, `-k screen` | 2,071 passed |
++| orchestrator, `-k "screen or crisis"` | 1,210 passed |
++| therapy, `-k "lexicon or screen"` | 53 passed |
++| tests/build, `-k "lexicon or lint"` | 63 passed, 12 skipped |
++| notification-service, `-k "clinical or crisis or lexicon"` | 439 passed |
++| memory, `test_mvp_144_crisis_retention.py` | 1,305 passed |
++| tests/solace_testing, `-k phrase` | 53 passed |
 +
-+**Witnesses:** 104 texts more, none lost but three made ones of round 1 that named two ages in a row; they are replaced by the same with one age. Every alternative of the lists that changed is proved.
++The checksums of the sources, the tests and the clinical record were the same before the first line and after the last.
++
++**Witnesses:** 107 texts are new, none lost but three made ones of round 1 that named two ages in a row; they are replaced by the same with one age. Every alternative of the lists that changed is proved.
 +
 +### Rulings (proposed)
 +
