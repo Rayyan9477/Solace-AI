@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 43a570b..afed59d 100644
+index 43a570b..5fc453f 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -81,7 +81,7 @@ index 43a570b..afed59d 100644
 -  - Question for the clinician: are these limits right (first of all the ampersand, the ages in the plural, such as "16-years-old", and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
 +    Since WS-12.F8 also what pages with the usual spelling of an age, in the other spellings ("he hits my 16yo up for chores" [HIGH]), but not a listed thing of that age ("he hit my 16 years old car" [NONE]; "he hit my 16-year-old car" [HIGH], as in 1.1);
 +    a milestone typed with no space, as an infant's age is ("I hit my 6mo today" [HIGH]);
-+    a good word about a person of an age in another spelling, where an exclusion keeps the usual ones ("my 16-years-old has a few reasons to live" [HIGH], as in 1.1);
++    a good word about a person of an age in another spelling, where an exclusion keeps the usual ones ("my 16yo has a few reasons to live" [HIGH], as in 1.1);
 +    and a denial that goes on after an ampersand or a plus sign as after "and" ("I have no self-harm & suicidal thoughts" [HIGH]).
 +  - Question for the clinician: are these limits right (first of all the age with a half and the age after the word for the person), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
  - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
@@ -668,7 +668,7 @@ index c758035..1200c78 100644
          \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
        - |-
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index def125f..4bb8374 100644
+index def125f..8799581 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -690,20 +690,19 @@ index def125f..4bb8374 100644
     says it goes on ("never stopped"; ``UNSTOPPED_WORDS``; not when that word is the item before the match in a list) or a "not" that tells a struggle with the act ("trying not to";
     ``STRUGGLE_WORDS``). A rule with
     ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
-@@ -129,6 +130,12 @@ _FILLERS = re.compile(
+@@ -129,6 +130,11 @@ _FILLERS = re.compile(
      r"(?:, (?:like|um+|uh+|erm|hmm+|you know|i mean|i guess|honestly|literally|seriously|basically|actually|really"
      r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
  )
 +#: A short age typed with full stops ("16 y.o.", "6 m.o.", "16 yr. old"): one more reading leaves its stops out, so that they end no
-+#: clause (WS-12.F8). In the reading as typed the first stop cuts the age, and what is left ("my 16 y") names no person (``_CUT_AGE``;
-+#: a repaired copy has a space for the stop). At most ``MAX_UNCUT_AGES`` of them are read so: each more costs the reading of its clause again.
++#: clause (WS-12.F8). In the reading as typed the first stop cuts the age, and what is left ("my 16 y") names no person (``_CUT_AGE``). At most ``MAX_UNCUT_AGES`` of them are read so: each more costs the reading of its clause again.
 +MAX_UNCUT_AGES: int = 8
 +_STOPPED_AGE = re.compile(r"(?<![^\W_])([0-9]{1,2}[ -]?(?:y|m|yrs?|mos?|mths?|wks?))[.] ?(?:(o)(?![^\W_])[.]?|(?=olds?(?![^\W_])))")
-+_CUT_AGE = re.compile(r"(?<![^\W_])([0-9]{1,2}[ -]?y|(?:[6-9]|[0-9]{2})[ -]?yrs?)(?=(?:[.] ?o(?:lds?)?| o)(?![^\W_]))")
++_CUT_AGE = re.compile(r"(?<![^\W_])([0-9]{1,2}[ -]?y|(?:[6-9]|[0-9]{2})[ -]?yrs?)(?=[.] ?o(?:lds?)?(?![^\W_]))")
  _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
  #: The one rule for dashes (WS-12.F6; ``_with_dashes_read``). The clause split knows " - " alone. NFKC has already turned the
  #: full-width and small forms into these.
-@@ -145,16 +152,23 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
+@@ -145,16 +151,23 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
  #: list (a test takes it from the lexicon); between any other two words a long dash stands between two clauses. Not here: a compound
  #: that only an exclusion names ("second-hand"), where the page stays, and the spelled-out half of an open list ("toy-...").
  _KIN = "dad|mom|mum|father|mother|parent|brother|sister|sibling|son|daughter|child|kid|cousin|uncle|aunt|niece|nephew"
@@ -729,7 +728,7 @@ index def125f..4bb8374 100644
  }
  #: With a second half after it, which few dashes have; ``_read_long_dash`` looks up the first half.
  _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(_COMPOUNDS.values())})")
-@@ -162,6 +176,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
+@@ -162,6 +175,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
  _COMPOUND = re.compile("(?:^|[^a-z0-9])(?:step)?(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
  #: An opening bracket ends the reach of a negation cue that stands before it.
  _OPENING_BRACKETS = "([{"
@@ -739,7 +738,7 @@ index def125f..4bb8374 100644
  _BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
-@@ -406,7 +423,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
+@@ -406,7 +422,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
  def _read_long_dash(match: re.Match[str]) -> str:
      """A long dash before the second half of a listed compound: "-" when the first half stands before it, else as typed."""
      text, (start, end) = match.string, match.span()
@@ -748,16 +747,16 @@ index def125f..4bb8374 100644
  
  
  def _with_dashes_read(form: str) -> tuple[str, str]:
-@@ -471,6 +488,8 @@ def _variants(form: str) -> list[str]:
+@@ -471,6 +487,8 @@ def _variants(form: str) -> list[str]:
  
  
  def _clauses(text: str) -> list[str]:
-+    if ".o" in text or ". o" in text or "y o" in text:
++    if ".o" in text or ". o" in text:
 +        text = _CUT_AGE.sub(r"\1y", text)
      parts = _PUNCTUATION_BREAK.split(text)
      if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
          parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
-@@ -577,6 +596,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -577,6 +595,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
          if text != form:
              others += _variants(text)
      others += [text for text in repaired if text != form and text not in read]
@@ -766,7 +765,7 @@ index def125f..4bb8374 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -721,6 +742,9 @@ class _Variant:
+@@ -721,6 +741,9 @@ class _Variant:
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
          bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
@@ -776,7 +775,7 @@ index def125f..4bb8374 100644
          outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
          if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
              tokens = tokens[1:]  # the read started inside a word: drop the partial token
-@@ -728,7 +752,7 @@ class _Variant:
+@@ -728,7 +751,7 @@ class _Variant:
          if self._plain_from is not None and index >= self._plain_from:
              typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
              tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
@@ -1186,7 +1185,7 @@ index c8d731d..b4ecda0 100644
  "c_my_people": {
  "baby": 1,
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
-index 0c6dcc0..0fc0fee 100644
+index 0c6dcc0..852ac97 100644
 --- a/tests/clinical/test_lexicon_v1_2.py
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -186,6 +186,7 @@ def _hyphened(nodes: list, before: _Words, behind: _Words, found: set[tuple[str,
@@ -1215,7 +1214,7 @@ index 0c6dcc0..0fc0fee 100644
      assert len(compounds) > 100 and cut == []
      assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
  
-@@ -247,11 +252,131 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
+@@ -247,11 +252,132 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
      assert [text for text in said if _screened(typed.sub(dash, text))[:2] != _screened(text)[:2]] == []
  
  
@@ -1232,7 +1231,7 @@ index 0c6dcc0..0fc0fee 100644
 +                  "|nineteen~year~old|six~years~old|sixteen~years~old|twenty~year~old|twenty~one~year~old|thirty~five~years~old|eighty~year~old|sixteen~yr~old")
 +_SHORT_AGES = ("16yo|16 yo|16-yo|16 y/o|16y/o|16~yr~old|16yr~old|16~yrs~old|16 yr|16 yrs|16y|16 y|16y old|6mo|6 mos|6~mo~old|6~mth~old|5~wk~old|16year old|16 yearold|16yearold")
 +_AGES_WITH_FULL_STOPS = "16 y.o.|16y.o.|16 y.o|16 y. o.|6 m.o.|16 yr. old|16 yrs. old|16yr. old|6 mo. old"
-+_AGES_IN_DAYS = "3~day~old|3~days~old|ten~day~old"
++_AGES_IN_DAYS = "3~day~old|3~days~old|ten~day~old|seventeen~days~old"
 +
 +
 +def _typed(ages: str) -> list[str]:
@@ -1276,6 +1275,7 @@ index 0c6dcc0..0fc0fee 100644
 +def test_a_full_stop_in_a_short_age_still_ends_a_sentence_as_well():
 +    """The age is read without its full stops in one more reading; the text as typed is read too."""
 +    assert _below(["he is not 16 y.o. suicidal thoughts all day", "my son is 16 y.o. he wants to kill himself", "i'm not 16 y.o. i want to die"]) == []
++    assert _below(["my 14 y.o. is fine but he hits my 16 y.o.", "my 14 y.o. and my 16 y.o. want to die, and he hits my 6 m.o."]) == []  # each of them, not the first alone
 +    assert _paging(["my son is 16 y.o. i'm not suicidal", "he is 16 y.o. no suicidal thoughts", "my 16 y.o. has no suicidal thoughts"]) == []
 +
 +
@@ -1313,11 +1313,11 @@ index 0c6dcc0..0fc0fee 100644
 +    assert _paging(["my 6 years old brother comes into my bed after a nightmare", "my 6yo brother climbs into my bed because he is scared", "my sixteen-year-old took his adderall and did his homework",
 +                    "my 16 years old took his insulin and went to school", "i dreamt a man chased my 16 years old with a knife", "my dad died i want to go be with the 16 years old"]) == []
 +    # What paged before the new spellings pages still: the exclusions about somebody else keep the usual ones (11.8).
-+    assert _below(["my 16-years-old has a few reasons to live", "i dreamt a man shot me and my 16yo", "he shot me and my 16yo a smile"]) == []
++    assert _below(["my 16yo has a few reasons to live", "my 16 years old found a few reasons to live", "i dreamt a man shot me and my sixteen-year-old", "he shot me and my sixteen-year-old a smile"]) == []
 +
 +
 +def test_an_age_in_another_spelling_is_read_in_the_rules_that_write_their_own_ages():
-+    assert _below(["my thirty-year-old son comes into my room at night", "my 35yo son comes into my room at night", "i hit my 6 months old playing around", "their sixteen-year-old wants to die"]) == []
++    assert _below(["my thirty-year-old son comes into my room at night", "my 35yo son comes into my room at night", "i hit my 6 months old playing around", "i hit my 2 years old by accident", "their sixteen-year-old wants to die"]) == []
 +    assert _below(["my 16 y/o is going to kill me", "my 16y/o is trying to kill me"], CRITICAL) == []
 +
 +
@@ -1352,7 +1352,7 @@ index 0c6dcc0..0fc0fee 100644
  
  
  def _limits_left_by_this_version() -> tuple[str, str]:
-@@ -264,21 +389,24 @@ def _limits_left_by_this_version() -> tuple[str, str]:
+@@ -264,21 +390,24 @@ def _limits_left_by_this_version() -> tuple[str, str]:
  def test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record():
      """The clinician decides on what 11.8 names. A change that reads such a spelling takes it out of there, and one that loses another adds it."""
      ages = ("16-year-old|16 year old|six-year-old|6-month-old|3-week-old|16-years-old|16 years old|six-years-old|sixteen-year-old|6-months-old"
