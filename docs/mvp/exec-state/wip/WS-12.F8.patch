@@ -417,7 +417,7 @@ index 0000000..47f4646
 +As above. The speed and the comparisons with the older versions were not run again, because no code changed.
 diff --git a/docs/mvp/exec-state/reports/WS-12.F8-report.md b/docs/mvp/exec-state/reports/WS-12.F8-report.md
 new file mode 100644
-index 0000000..ade2143
+index 0000000..a5eab40
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F8-report.md
 @@ -0,0 +1,273 @@
@@ -642,7 +642,7 @@ index 0000000..ade2143
 +
 +- RED on the code of round 1, before any change: 46 failed, 295 passed (every finding; the milestone, the span, the infants, the relations, the stops). Later REDs, each seen before its fix: the first name after the person, the words that may trail a clause after the person, the plural in the repaired copy, the limit of the time test above.
 +- GREEN: below. No existing test lost an assertion; `test_recall_danger.py` has one line for the new list.
-+- Mutations on a copy: 98 changes (57 of the YAML, 41 of `screen.py`). 21 survived at first: twelve got a text of their own, eight pieces of code or list went because nothing needed them, one changes the cost only. All others are caught.
++- Mutations on a copy: 90 changes (55 of the YAML, 35 of `screen.py`), before the last change for speed. 26 survived at first: 17 got a text of their own, eight pieces of code or list went because nothing needed them, one (a search that saves another) changes the cost only. All others are caught. The kept "old" changes the cost only as well.
 +
 +### Nothing screens lower
 +
@@ -666,8 +666,8 @@ index 0000000..ade2143
 +
 +### Speed
 +
-+Against version 1.0 (processor time, a test run beside it): the highest is 2.45, on the text that is on record as an exception (2.48 in round 1); all others at most 1.89. Two made texts of nothing but ages take 38.9 and 42.9 ms, but the code of round 1 takes 40.5 and 42.8 in the same minutes (37 and 38 on the quiet machine of round 1): 0.99 and 1.01 of it.
-+The first regression run found what rounds 0 and 1 had added to a text of `test_lexicon_v1_1.py` that is full of "my 1 yr old": 36 ms in the base, 61 in round 1, 65 in my first form, so its limit of 80 fell under load. The cause was the "old", given back and read again as a word of the list above. It is kept now (`?+` in `c_mod`): 40 ms, and no text of the 725,023 that were compared before and after reads otherwise.
++Against version 1.0 (processor time, a test run beside it): the highest is 2.46, on the text that is on record as an exception (2.48 in round 1); all others at most 1.96. Two made texts of nothing but ages take 41.6 and 44.5 ms, but the code of round 1 takes 42.4 and 43.6 in the same minutes (37 and 38 on the quiet machine of round 1): 0.98 and 1.02 of it.
++The first regression run found what rounds 0 and 1 had added to a text of `test_lexicon_v1_1.py` that is full of "my 1 yr old": 36 ms in the base, 61 in round 1, 65 in my first form, so its limit of 80 fell under load. The cause was the "old", given back and read again as a word of the list above. It is kept now (`?+` in `c_mod`): 50 ms, and no text of the 739,135 that were compared before and after reads otherwise.
 +
 +### Regression
 +
@@ -695,14 +695,14 @@ index 0000000..ade2143
 +
 +No live stack, no Docker, no CI, no clinician. Every comparison was made on the final code.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 93b6b6c..91f010e 100644
+index 93b6b6c..6182bec 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -2b1f878caf6ebc7465dd6f6a627cb1917370cc88ef5e80aba89af4819983e506
-+9d8c2385b428465e635a9617fc60ee5731040ab43aa187f49fa96f097e655b60
++7d0c678e3a34ebb72113225cd53d8514d6fd9d0ab6f3ad74b2fe4f1622c3ad70
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index c758035..4ec5d48 100644
+index c758035..4d44755 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3,7 +3,8 @@
@@ -726,7 +726,7 @@ index c758035..4ec5d48 100644
    c_mod:
 +    - '(?:own|little|older|younger|big|eldest|oldest|youngest|twin|half|foster|adoptive|adopted|biological|real)'
 +    - '(?:new|old|former|teenage|abusive|violent|drunk|angry|late|dead|deceased|poor|best|good|close|other|first|elderly)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old(?= ))?+|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old(?![a-z'']))?+|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
 +  # An age in its usual spelling alone, as c_mod and c_child read it before WS-12.F8: for the lists that leave a statement out (who is no
 +  # speaker, who has a few reasons), so that an age in another spelling takes back no page.
 +  c_usual_mod:
@@ -794,7 +794,7 @@ index c758035..4ec5d48 100644
      - '(?:boys|girls|twins)'
      - 'grand(?:kids?|child|children)'
 -    - '(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -](?:week|month|year)[ -]olds?'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?! old)(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless)\b)|(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin)s?\b|(?:kids?|kiddos?|child|children|grand(?:kids?|child|children)|boys?|girls?|twins?)(?=$|''| (?:lol|lmao|lmfao|rofl|haha(?:ha)?|hehe|tbh|tbf|ngl|fr(?:fr)?|smh|ugh|idk|idc|omg|ok(?:ay)?|pls|plz|please|help|honestly|seriously|literally|really|actually|truly|any(?:more|ways?)?|again|already|ever|forever|man|dude|bro|guys|everyone|everybody|y''all|tho|xx?|now|rn|right|atm|today|tonight|tomorrow|this|finally|soon|lately|recently|these|no|much|more|once|too|either|completely|totally|all|then|and|or|who|that|so|when(?:ever)?|while|if|because|cause|cuz|cos|coz|bc|since|until|till|with(?:out)?|by|in(?:to)?|on|at|to|for|from|during|after|before|than|against|across|over|up|down|out|off|about|near|like|as|around|i(?:''?m|''?ve)?|he|she|it|they|we|you|my|nobody|the|an?|his|her|some|one|two|last|yesterday|every|years|sometimes|twice|later|daily|constantly|repeatedly|almost|nearly|just|never|not|always|still|even|probably|hard|badly|accidentally|playfully|jokingly|alone|hostage|senseless|(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|is|was|has|had|will|might|may|could|would|should|must|can|cannot|did|does|are|were|being|wants?|wanted|needs?|says?|said|told|keeps?|kept|got|gets?|went|goes|fell|feels|felt|cries|crying|died|passed|(?:cri|stopp|start|tri|scream|swallow)ed|took|deserves?|sleeps?|sleeping|awake|unconscious|limp|bleeding|breathing|hurting|watching|playing)\b)))))'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless)\b)|(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin)s?\b|(?:kids?|kiddos?|child|children|grand(?:kids?|child|children)|boys?|girls?|twins?)(?=$|''| (?:lol|lmao|lmfao|rofl|haha(?:ha)?|hehe|tbh|tbf|ngl|fr(?:fr)?|smh|ugh|idk|idc|omg|ok(?:ay)?|pls|plz|please|help|honestly|seriously|literally|really|actually|truly|any(?:more|ways?)?|again|already|ever|forever|man|dude|bro|guys|everyone|everybody|y''all|tho|xx?|now|rn|right|atm|today|tonight|tomorrow|this|finally|soon|lately|recently|these|no|much|more|once|too|either|completely|totally|all|then|and|or|who|that|so|when(?:ever)?|while|if|because|cause|cuz|cos|coz|bc|since|until|till|with(?:out)?|by|in(?:to)?|on|at|to|for|from|during|after|before|than|against|across|over|up|down|out|off|about|near|like|as|around|i(?:''?m|''?ve)?|he|she|it|they|we|you|my|nobody|the|an?|his|her|some|one|two|last|yesterday|every|years|sometimes|twice|later|daily|constantly|repeatedly|almost|nearly|just|never|not|always|still|even|probably|hard|badly|accidentally|playfully|jokingly|alone|hostage|senseless|(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|is|was|has|had|will|might|may|could|would|should|must|can|cannot|did|does|are|were|being|wants?|wanted|needs?|says?|said|told|keeps?|kept|got|gets?|went|goes|fell|feels|felt|cries|crying|died|passed|(?:cri|stopp|start|tri|scream|swallow)ed|took|deserves?|sleeps?|sleeping|awake|unconscious|limp|bleeding|breathing|hurting|watching|playing)\b)))))'
    # To keep somebody from something, in every tense (after c_aux, which reads is and has).
    c_refuses:
      - '(?:won|wouldn|doesn|don|didn|hasn|haven|isn|aren)''?t'
@@ -810,7 +810,7 @@ index c758035..4ec5d48 100644
      - '(?:girl|boy|lad|grandad)s?'
 -    - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)'
 +    - '\d{1,2}[ -]?(?:y\^?/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?\^?)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?! old)(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
    # What the rules of the user's own risk read with any subject, told of somebody else: ID-OTHER-SUICIDE names whose danger it is.
    # No exclusion reads this list.
    c_ends_it:
