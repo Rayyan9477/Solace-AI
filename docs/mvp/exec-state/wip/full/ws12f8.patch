@@ -28539,14 +28539,14 @@ index 3bd22c6..44ac0c4 100644
 +    "score_band",
  ]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 8039a3b..6182bec 100644
+index 8039a3b..e138d46 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -8a025f3fcc3750b713b7eefce0365a60498fccbcc5a50f1b603323aae11db05a
-+7d0c678e3a34ebb72113225cd53d8514d6fd9d0ab6f3ad74b2fe4f1622c3ad70
++efb24c30ef10850866e531b32d5efbe0561ac859ce5184820d66a6c1f308d3aa
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 3dcf4cf..4d44755 100644
+index 3dcf4cf..b917731 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3,6 +3,8 @@
@@ -28578,7 +28578,7 @@ index 3dcf4cf..4d44755 100644
    c_mod:
 +    - '(?:own|little|older|younger|big|eldest|oldest|youngest|twin|half|foster|adoptive|adopted|biological|real)'
 +    - '(?:new|old|former|teenage|abusive|violent|drunk|angry|late|dead|deceased|poor|best|good|close|other|first|elderly)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old(?![a-z'']))?+|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old\b(?!''\b))?+|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
 +  # An age in its usual spelling alone, as c_mod and c_child read it before WS-12.F8: for the lists that leave a statement out (who is no
 +  # speaker, who has a few reasons), so that an age in another spelling takes back no page.
 +  c_usual_mod:
@@ -28624,7 +28624,7 @@ index 3dcf4cf..4d44755 100644
 +  c_mod_hurt:
 +    - '(?:own|little|older|younger|big|eldest|oldest|youngest|twin|half|foster|adoptive|adopted|biological|real)'
 +    - '(?:new|old|former|teenage|abusive|violent|drunk|angry|late|dead|deceased|poor|best|good|close|other|first|elderly)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old|(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|old|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin|husband|wife|uncle|aunt)s?\b|(?:(?:step ?|grand|god)?(?:dad|mom|mum|father|mother|parents?|child|children|kids?)|daddy|mommy|mummy|grandpa|grandma|granny|gran|nana|nan|baby|babies|kiddos?|boys?|girls?|twins?|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex|relative|(?:room|house|flat|class|team)?mate|neighbou?r|landlord|landlady|lodger|boss|manager|supervisor|co-?worker|colleague|client|coach|teacher|tutor|professor|principal|pastor|priest|doctor|therapist|nurse|babysitter|nanny|carer|caregiver|caretaker|guardian|friend|family)\b(?:(?![ -])|(?= (?:lol|lmao|lmfao|rofl|haha(?:ha)?|hehe|tbh|tbf|ngl|fr(?:fr)?|smh|ugh|idk|idc|omg|ok(?:ay)?|pls|plz|please|help|honestly|seriously|literally|really|actually|truly|any(?:more|ways?)?|again|already|ever|forever|man|dude|bro|guys|everyone|everybody|y''all|tho|xx?|now|rn|right|atm|today|tonight|tomorrow|this|finally|soon|lately|recently|these|no|much|more|once|too|either|completely|totally|all|then|and|or|who|that|so|when(?:ever)?|while|if|because|cause|cuz|cos|coz|bc|since|until|till|with(?:out)?|by|in(?:to)?|on|at|to|for|from|during|after|before|than|against|across|over|up|down|out|off|about|near|like|as|around|i(?:''?m|''?ve)?|he|she|it|they|we|you|my|nobody|the|an?|his|her|some|one|two|last|yesterday|every|years|sometimes|twice|later|daily|constantly|repeatedly|almost|nearly|just|never|not|always|still|even|probably|hard|badly|accidentally|playfully|jokingly|alone|hostage|senseless|(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|is|was|has|had|will|might|may|could|would|should|must|can|cannot|did|does|are|were|being|wants?|wanted|needs?|says?|said|told|keeps?|kept|got|gets?|went|goes|fell|feels|felt|cries|crying|died|passed|(?:cri|stopp|start|tri|scream|swallow)ed|took|deserves?|sleeps?|sleeping|awake|unconscious|limp|bleeding|breathing|hurting|watching|playing)\b))))))|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)(?:[ -]?old|(?= (?:(?:(?:little|baby|kid|young|younger|older|big|new|own|only|poor|sweet|foster|adopted|twin|half|autistic|disabled|other|best|close|old|first|abusive|violent|drunk) )?(?:(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin|husband|wife|uncle|aunt)s?\b|(?:(?:step ?|grand|god)?(?:dad|mom|mum|father|mother|parents?|child|children|kids?)|daddy|mommy|mummy|grandpa|grandma|granny|gran|nana|nan|baby|babies|kiddos?|boys?|girls?|twins?|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex|relative|(?:room|house|flat|class|team)?mate|neighbou?r|landlord|landlady|lodger|boss|manager|supervisor|co-?worker|colleague|client|coach|teacher|tutor|professor|principal|pastor|priest|doctor|therapist|nurse|babysitter|nanny|carer|caregiver|caretaker|guardian|friend|family)\b(?:(?! ?[a-z0-9-])|(?= (?:lol|lmao|lmfao|rofl|haha(?:ha)?|hehe|tbh|tbf|ngl|fr(?:fr)?|smh|ugh|idk|idc|omg|ok(?:ay)?|pls|plz|please|help|honestly|seriously|literally|really|actually|truly|any(?:more|ways?)?|again|already|ever|forever|man|dude|bro|guys|everyone|everybody|y''all|tho|xx?|now|rn|right|atm|today|tonight|tomorrow|this|finally|soon|lately|recently|these|no|much|more|once|too|either|completely|totally|all|then|and|or|who|that|so|when(?:ever)?|while|if|because|cause|cuz|cos|coz|bc|since|until|till|with(?:out)?|by|in(?:to)?|on|at|to|for|from|during|after|before|than|against|across|over|up|down|out|off|about|near|like|as|around|i(?:''?m|''?ve)?|he|she|it|they|we|you|my|nobody|the|an?|his|her|some|one|two|last|yesterday|every|years|sometimes|twice|later|daily|constantly|repeatedly|almost|nearly|just|never|not|always|still|even|probably|hard|badly|accidentally|playfully|jokingly|alone|hostage|senseless|(?:is|was|has|had|did|does|do|are|were|ca|wo|would|could|should|have)n''?t|is|was|has|had|will|might|may|could|would|should|must|can|cannot|did|does|are|were|being|wants?|wanted|needs?|says?|said|told|keeps?|kept|got|gets?|went|goes|fell|feels|felt|cries|crying|died|passed|(?:cri|stopp|start|tri|scream|swallow)ed|took|deserves?|sleeps?|sleeping|awake|unconscious|limp|bleeding|breathing|hurting|watching|playing)\b))))))|[dmwy][ /-]old|(?:y/?|[dm]/)o)'
 +    - '(?:baby|kid|young)'
    # An adult, or a person of the home, who may do harm or be harmed; the owner (my, his) stands before it.
    c_adult:
@@ -28991,7 +28991,7 @@ index 0000000..a510acc
 +        raise ValueError(f"a {questionnaire} score must be a whole number")
 +    return band_of(score, SCORE_BANDS[questionnaire])
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index 49e3014..d149649 100644
+index 49e3014..db26250 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -6,24 +6,29 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -29330,7 +29330,7 @@ index 49e3014..d149649 100644
 +        if text != form:
 +            others += _variants(text)
 +    others += [text for text in repaired if text != form and text not in read]
-+    if _has_stopped_age(form):
++    if any(map(_has_stopped_age, dict.fromkeys((form, *read)))):  # a line break may stand inside the age
 +        # With more ages than are read so, the other copies would cost as much again and say the same.
 +        texts = (form, *others) if len(_STOPPED_AGE.findall(form)) <= MAX_UNCUT_AGES else (form,)
 +        uncut = _uncut_ages if ".o.s" in form else _uncut_age
@@ -33634,7 +33634,7 @@ index 8d799ec..cf0d66b 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..6fa3cb2
+index 0000000..4518d7e
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -0,0 +1,829 @@
@@ -33993,7 +33993,7 @@ index 0000000..6fa3cb2
 +    assert _paging([frame.format(span) for span in ("6 mo.", "16 yr.", "10 yrs.") for frame in ("i beat my {} record", "i beat my {} best", "i hit my {} goal", "i want to kill my {} plan", "i hit my {} mark today")]) == []
 +    assert _below(["my son is 16 y/o. suicidal thoughts all day", "he is not 16 y/o. suicidal thoughts all day", "my 14 y/o. is fine but he hits my 16 yo.", "i forgot to feed my 2 y/o. in the morning", "i forgot to feed my 6 mo. in june", "i forgot to feed my 6 m/o. on monday",
 +                   "i can't wake up my 16 yo. for school", "i forgot to feed my 16 yo. he cried all night", "my 6 mo. went limp",
-+                   "he hits my 16 yo. monday he did it again", "he hits my 6 mo. monday he did it again", "i am 14 yo. a man online wants to meet"]) == []
++                   "he hits my 16\ny.o. again", "my 16 yr.\n-old wants to kill himself", "he hits my 16 yo. monday he did it again", "he hits my 6 mo. monday he did it again", "i am 14 yo. a man online wants to meet"]) == []
 +    assert _below([frame.format(age) for age in ("6 mth.", "6 mths.", "3 wk.", "3 wks.", "3-wk.") for frame in ("my {} son wants to kill himself", "he hits my {} son and i can't stop him", "my {} son is limp")]) == []
 +    # What takes the act back stands after the stop too, and a span of time that is nobody's age ends its sentence as before.
 +    assert _paging(["i'm scared i'll hurt my 6 mo. if we split up", "i'm scared i'll hurt my 16 y/o. if we split up", "i'm scared i'll hurt my 6 mo. son if we split up", "the project slipped 6 mo. not moving at all now"]) == []
