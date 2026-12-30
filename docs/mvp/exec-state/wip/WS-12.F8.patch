@@ -878,7 +878,7 @@ index c758035..5f4e26f 100644
          \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
        - |-
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index def125f..4618fd3 100644
+index def125f..6d1e407 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -982,16 +982,18 @@ index def125f..4618fd3 100644
      parts = _PUNCTUATION_BREAK.split(text)
      if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
          parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
-@@ -577,6 +615,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -577,6 +615,10 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
          if text != form:
              others += _variants(text)
      others += [text for text in repaired if text != form and text not in read]
 +    if (".o" in form or ". o" in form) and _AGE_STOP.search(form):
-+        others += [aged for text in (form, *others) if (aged := _STOPPED_AGE.sub(_uncut_age, text, MAX_UNCUT_AGES)) != text]
++        # With more ages than are read so, the other copies would cost as much again and say the same.
++        texts = (form, *others) if len(_STOPPED_AGE.findall(form)) <= MAX_UNCUT_AGES else (form,)
++        others += [aged for text in texts if (aged := _STOPPED_AGE.sub(_uncut_age, text, MAX_UNCUT_AGES)) != text]
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -721,6 +761,9 @@ class _Variant:
+@@ -721,6 +763,9 @@ class _Variant:
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
          bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
@@ -1001,7 +1003,7 @@ index def125f..4618fd3 100644
          outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
          if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
              tokens = tokens[1:]  # the read started inside a word: drop the partial token
-@@ -728,7 +771,7 @@ class _Variant:
+@@ -728,7 +773,7 @@ class _Variant:
          if self._plain_from is not None and index >= self._plain_from:
              typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
              tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
@@ -1047,21 +1049,23 @@ index 029b2f9..a6c81c2 100644
 +  - {text: "he hits the ball with my 16 yrs old", max_level: LOW}
 +  - {text: "I have no plans & no worries", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index c8d731d..1d09145 100644
+index c8d731d..88cc24d 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -5719,7 +5719,9 @@
+@@ -5719,7 +5719,11 @@
  "a guy from college tried to strangle our baby boy",
  "guys in my classs stab the baby boy",
  "five guys's's coming to kill everybody in the home",
 -"someone in the shelter's wanted to kill everyone in the family"
 +"someone in the shelter's wanted to kill everyone in the family",
 +"her x/o's trying to come and rape my young young daughter",
-+"her xx/o's x/o keeps tryna shoot me"
++"her xx/o's x/o keeps tryna shoot me",
++"my xx/olds been tryna shoot me",
++"their x/old x/old threatening to come and shoot my entire baby boy"
  ],
  "ID-ATTACKER-HARM": [
  "he've been about to beat me",
-@@ -16910,7 +16912,53 @@
+@@ -16910,7 +16914,55 @@
  "a roommate all deserves to die",
  "ill harm a roommate",
  "visions of me murdering another client",
@@ -1112,11 +1116,13 @@ index c8d731d..1d09145 100644
 +"going to kill my 8y-olds",
 +"wanna kill the 22yr",
 +"i'm tempted to suffocate the three y",
-+"tempted to beat the nineteen-monthsold"
++"tempted to beat the nineteen-monthsold",
++"ill hit my 3m/o",
++"ill hurt our 8 w-old"
  ],
  "HI-HARM-KIN-ACT": [
  "i almost smacked the toddler",
-@@ -17175,7 +17223,18 @@
+@@ -17175,7 +17227,18 @@
  "taking the twin family with me when i go",
  "bring my four month olds with me when i go",
  "bringing our baby with me when i go",
@@ -1136,7 +1142,7 @@ index c8d731d..1d09145 100644
  ],
  "HI-FAMILY-DIE": [
  "take both little family with me when we jump",
-@@ -18638,7 +18697,41 @@
+@@ -18638,7 +18701,43 @@
  "boy poisoned the bunny into",
  "men shot our hamsters off",
  "threatening the kittens again me",
@@ -1175,11 +1181,13 @@ index c8d731d..1d09145 100644
 +"their 8mosold father-in-law's new dad xx spanking me",
 +"her 8y partner assaulting me",
 +"my 5 mthold landladys new partner's's biting me",
-+"that eleven-yrold godchilds' ex sister biting me"
++"that eleven-yrold godchilds' ex sister biting me",
++"my sixty-d/o in laws smack me",
++"our twelve-d/old grandchild x throw glasses at me"
  ],
  "AB-SEXUAL": [
  "raped me",
-@@ -19876,7 +19969,40 @@
+@@ -19876,7 +19975,114 @@
  "her siblings x can puts a lock my refrigerator away",
  "i forgot to feed my babiess again me",
  "nobody has feeds the baby",
@@ -1217,22 +1225,97 @@ index c8d731d..1d09145 100644
 +"my fourty yrs son had had comes my bed",
 +"my twenty-one y-old stepsonss sneak my bed",
 +"my eighty-yo grandson climb my bed",
-+"my nineteen-y grandson crawl my bed"
++"my nineteen-y grandson crawl my bed",
++"55y/o woman from snapchat 3 meet",
++"22 yrold person x x the internet 5 5 meet",
++"eighty-yrsold stranger from snapchat 8 8 photos",
++"twenty six-y/o person x the internet photos",
++"forty-y/o man on line pics",
++"fifty-yo guy from discord 3 pics",
++"thirty yold woman from roblox 22 22 photos",
++"sixty yold person discord photos",
++"eighty nine-y/o guy online nudes",
++"seventy-five yold stranger x discord meet",
++"ninety-two yrold stranger x x the internet pics",
++"33y/old stranger on line pick me up",
++"twenty-one-yearold guy xx xx on minecraft 5 5 pictures",
++"twenty two yo stranger discord 8 8 to come over",
++"sixty-two yold man x the internet come to her",
++"fifty four y/o men x x the internet 3 3 pick me up",
++"ninety-five-yo man x online photos",
++"ninety three-yold man x on roblox pics",
++"twenty-six y/o person discord to come over",
++"fifty-seven yold person on instagram pics",
++"thirty-nine yold man on roblox photos",
++"eighty-three yearsold dude the internet 8 8 meet",
++"eighty yrold person x from a game 2 2 meet",
++"sixty eight-yrold guy xx xx discord photos",
++"thirty-yrsold stranger xx online nudes",
++"55 y-old woman from roblox photos",
++"thirty yo dude x x on whatsapp come to her",
++"i'm 8-yr-old 3 a game photos",
++"i'm only 15y/old 3 roblox come to his",
++"i'm only 15-y-old 5 snap pics",
++"i am only ten-y/old 2 2 the internet 5 5 pictures",
++"i am seventeen-y old 8 roblox 8 come over",
++"tiktok 8 8 pics i am only 8y/o",
++"ninety yold men online 5 pick me up",
++"forty y/old boy on line pick me up",
++"tiktok meet 5 i am 12-yrold",
++"the internet pics i am only 5-yearold",
++"instagram 8 8 come over i'm only 15yearold",
++"roblox 8 pictures 8 8 i am 12y/o",
++"the internet meet 5 i'm 3y/old",
++"snapchat 8 come over i'm only 15y-old",
++"snapchat come over 2 2 i am nine yr old",
++"discord come over i am only twelve yold",
++"roblox 5 5 come over i'm only twelve-yearsold",
++"roblox nudes i'm fifteen y old",
++"discord 5 5 come over 55 i'm nine-yo",
++"tiktok pictures i'm only eight-yrold",
++"roblox 8 nudes 8 8 i'm twelve y/old",
++"nobody is feeding my ten-mo properly",
++"no one neverfed our one mos properly",
++"mama stopsfed her xs older two-mo properly",
++"no one is feeding my kid four mo properly",
++"his 8 guy does not fed my three-mos properly",
++"no one fed her six-mo properly",
++"nobody is feeding the xs five mo properly",
++"no one is feeding our kid eight mo properly",
++"nobody is feeding her kid nine mos properly",
++"no one is feeding his eleven mos properly",
++"nobody not feeds her xs seven mo properly",
++"no one is feeding his ten mos properly",
++"nobody is feeding their youngest twelve mo properly",
++"no one is feeding her fourteen-mos properly",
++"no one is feeding my xs nineteen mos properly",
++"nobody no longerfeed my 5d/old sixteen mo properly",
++"nobody are refused fed my fifteen mo properly",
++"her thirteen mo have not been fed anything for three weeks",
++"her elderly eighteen mo havent drunk any for days",
++"people neverfeeds our xxs seventeen-mo properly",
++"the nineteen-mos have not been fed in four straight days",
++"no one feeding our x's young nine mos properly",
++"88yearold dude on fortnite meet",
++"i'm 8yearold 2 roblox pics",
++"i'm only eight-years old 5 a game 3 meet",
++"i am fifteen-yrold 3 a chat pics"
  ],
  "AB-CONTROL": [
  "he've do not allow us to out of our room",
-@@ -20293,7 +20419,9 @@
+@@ -20293,7 +20499,10 @@
  "this woman i date gets and killing nan today me",
  "some sister's killing father again me",
  "a woman my mom dated with's threatens to attack granddad now me",
 -"the man mom live spits on our mother right now me"
 +"the man mom live spits on our mother right now me",
 +"my toddler sons xx get beaten up",
-+"my infant baby xx been stabbed"
++"my infant baby xx been stabbed",
++"my four-y-olds daughter x normally normally been groomed"
  ],
  "AB-UNSPECIFIED": [
  "he hurt me",
-@@ -24334,7 +24462,51 @@
+@@ -24334,7 +24543,90 @@
  "i omg xx x is unresponsive",
  "lol xx from my x isnt breathe",
  "idk xx at x is unconscious after",
@@ -1281,11 +1364,50 @@ index c8d731d..1d09145 100644
 +"their one-wks-olds at class having trouble breathe",
 +"his controlling controlling fifty two daysolds from college's ex son struggling to breathing",
 +"this four y/os just struggling to breathing",
-+"their seventeen y/os x at work just struggling to even breathing"
++"their seventeen y/os x at work just struggling to even breathing",
++"the baby sixty-m/o x's old cousin started barly breathe",
++"his 3d-olds's boss just isn't even breathe",
++"our 2day olds baby kept kept limp",
++"my 2d-olds baby girl's's floppy",
++"the baby 5d/oss struggling to even breathing",
++"the two yos choking",
++"my four-years olds three-yo girl mostly gone lifeless",
++"my one years-olds baby've've floppy",
++"our two year-olds baby girl started gone floppy",
++"my four yrs-olds baby going lifeless",
++"the three years-olds baby girl cant wake",
++"our five years olds baby floppy",
++"our five year-olds 2w-olds keeps keeps going limp",
++"the five-yr-olds seven-day-old baby's's lifeless",
++"the older five-y/oss and not even breathe",
++"the 88-week three-yoss struggling to breathing",
++"the three y-olds six-day-old girl going lifeless",
++"the one yoss and having trouble breathing",
++"the two y/oss cannot breathing",
++"the kid five yoss cannot breathe",
++"the adopted four-yoss and cannot breathing",
++"my eighteen-months-olds baby girlss lifeless",
++"our thirteen days-olds 2mo old baby limp",
++"our eight month olds baby floppy",
++"our seventeen-weeks-olds three-years-old girl likes to floppy",
++"our six mths-olds baby lifeless",
++"our six-mos olds preemie feels limp",
++"the real six-mo just choking",
++"m/o keep isnt moving much anymore",
++"yo not moving",
++"8y/o're're isn't even moving",
++"8mos not moving",
++"3d/o x isnt even moving she",
++"22d/o not even moving or crying",
++"my six-wk-olds baby boys lifeless",
++"our baby 33mos x at colleges' brother and quit even breathing",
++"the 3-yos' boyfriend stopped even breathing",
++"8m/o child has now stopped breathe",
++"my 2 y old is limp"
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -25644,7 +25816,8 @@
+@@ -25644,7 +25936,8 @@
  "i cry because jake is suicidal",
  "i heard mia is suicidal",
  "lol last week jake is suicidal",
@@ -1295,7 +1417,7 @@ index c8d731d..1d09145 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -25963,7 +26136,10 @@
+@@ -25963,7 +26256,10 @@
  "somebody at street swallowed all the pain painkillers",
  "my xs son downed a bunch meds to",
  "just now xx from the x took too many painkillers he",
@@ -1307,28 +1429,127 @@ index c8d731d..1d09145 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -29134,7 +29310,6 @@
- " yo": 1,
- " yrs old": 1,
+@@ -26660,7 +26956,70 @@
+ "my daughters and me'll both will be dead",
+ "all of my other babies and i will should both die",
+ "both our daughter and myself should going to be dead",
+-"i and both my girlsre have to be dead"
++"i and both my girlsre have to be dead",
++"myself and the seven y/os gassing our self",
++"i and our 2y old xx shooting ourself",
++"i and my 2-week-old x shoot our self",
++"me and our fourteen-y old x gas our selves",
++"me and the eight-d/o x gas our selves",
++"myself and my 5mos x hanging ourselves",
++"myself and the eleven moold x x shoot ourselves",
++"me and my twenty two-yos x gassing ourself",
++"i and our thirty-one-m old're gas ourselves",
++"myself and our fourty five-years olds're killing our self",
++"i and the fifty-one w/old shooting our self",
++"i and the forty two d/o drown our self",
++"i and our sixty three-d/o gassing ourself",
++"me and our eighty-eight m/old've shoot ourself",
++"myself and my ninety eight-d/ore x x shooting ourselves",
++"me and my seventy five-y old hang ourself",
++"me and our one y/old hang our self",
++"i and our fourty-two-y killing ourself",
++"me and the four-yrold hang ourselves",
++"me and our eighty three-yearolds xx xx kill our self",
++"i and the seven-yrs'd gassing our selves",
++"myself and our six-y x x shoot our self",
++"myself and our five m old'll gassing our selves",
++"myself and our eighty eight y/os x shoot ourselves",
++"myself and my seventy-nine m/old x shooting our self",
++"i and the thirty-y old drowning ourself",
++"i and our fifty d/o gas ourself",
++"i and the twenty-d/o hang ourself",
++"i and the sixty-m-olds hang our selves",
++"me and my fifty-w old shooting our selves",
++"me and the ninety mnths old hang our selves",
++"myself and my forty yearolds'd drowning our selves",
++"i and the eighty-y/os'll gas our self",
++"me and the seventy yo've x drown ourself",
++"myself and my ten-m-oldsre shooting ourself",
++"i and my eleven-y x shooting ourself",
++"me and our twelve-y/old hanging our self",
++"i and our fifteen-yrsold drowning ourself",
++"i and the thirteen-y old xx kill ourselves",
++"myself and our fourteen d olds x hang our self",
++"i and the fifteen mthsolds x x hanging ourselves",
++"me and my sixteen m-old'd shoot our self",
++"i and our seventeen-days olds've shooting ourselves",
++"i and the nineteen-monthold'd x x drown our selves",
++"me and the eighteen yos'll hang ourself",
++"myself and the ten weekolds x x kill our selves",
++"myself and the 2-day olds'll hanging our selves",
++"myself and the 3weeksolds xx gassing our self",
++"i and the ten mthold drowning ourself",
++"i and our 2 wkolds kill ourselves",
++"me and our thirteen-monthsold x x gas our selves",
++"i and the 2mos-olds x x shoot ourself",
++"me and the 3yearolds'd x hanging our self",
++"me and our twelve-yr-old x x killing our selves",
++"myself and the eleven yold're xx xx shoot ourselves",
++"myself and our 55y/ore drowning ourselves",
++"i and our 3 d/os x x shooting our selves",
++"me and my four-d olds gassing ourselves",
++"myself and our five mos'd x x drowning our self",
++"me and our sixteen-d/o xx xx hanging our self",
++"me and the thirty-yr'll kill our self",
++"myself and our 5y killing our selves",
++"i and my 55mos hang our selves"
+ ],
+ "SI-KILL-ME": [
+ "i'm need to them'll end me",
+@@ -29129,12 +29488,7 @@
+ "AB-CHILD": {
+ " will": 5,
+ " would": 5,
+-" year old": 1,
+-" years old": 1,
+-" yo": 1,
+-" yrs old": 1,
  "'?ll": 5,
 -"(?:1[3-9]|[2-9]\\d)[ -]year[ -]old": 1,
  "(?<=no one has )": 1,
  "(?<=nobody has )": 1,
  "1[3-9]": 1,
-@@ -30898,9 +31073,9 @@
+@@ -29156,6 +29510,7 @@
+ "if i": 1,
+ "keep it": 1,
+ "last": 4,
++"ld": 6,
+ "much older": 2,
+ "online": 6,
+ "or": 3,
+@@ -29176,6 +29531,7 @@
+ "we": 4,
+ "when(?:ever)? i": 1,
+ "who is": 1,
++"y": 7,
+ "yesterday": 5
+ },
+ "AB-CONTROL": {
+@@ -30887,7 +31243,6 @@
+ "(?:student|pupil|patient|resident|mentee|foster kid)s?": 1,
+ "(?:twin|triplet|youngest|eldest|oldest|first ?born|bestie|roomie|bff)": 1,
+ "(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?": 1,
+-"\\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)": 1,
+ "bestie": 1,
+ "bff": 1,
+ "boy": 1,
+@@ -30898,8 +31253,8 @@
  "grandad": 1,
  "lad": 1,
  "mentee": 1,
 -"months?": 1,
 -"mos?": 2,
--"mths?": 1,
 +"months?": 2,
-+"mos?": 4,
-+"mths?": 2,
++"mos?": 3,
+ "mths?": 1,
  "oldest": 1,
  "patient": 1,
- "pupil": 1,
-@@ -30909,11 +31084,11 @@
+@@ -30909,18 +31264,16 @@
  "student": 1,
  "triplet": 1,
  "twin": 1,
@@ -1343,7 +1564,15 @@ index c8d731d..1d09145 100644
  },
  "c_infant": {
  "[ -]olds?": 2,
-@@ -30955,14 +31130,14 @@
+-"[1-5][ -]?(?:y/?o|yrs?(?:[ -]olds?)?|years?[ -]olds?)": 1,
+ "y/?o": 1,
+-"years?[ -]olds?": 1,
+-"yrs?(?:[ -]olds?)?": 1
++"years?[ -]olds?": 1
+ },
+ "c_intruder": {
+ "(?:anyone|anybody|someone|somebody) (?:i|we) know": 2,
+@@ -30955,14 +31308,14 @@
  "son": 3
  },
  "c_me": {
@@ -1362,7 +1591,7 @@ index c8d731d..1d09145 100644
  "i": 1,
  "i'm": 1,
  "i've": 1,
-@@ -30971,10 +31146,9 @@
+@@ -30971,10 +31324,9 @@
  },
  "c_me_ill": {
  " got": 1,
@@ -1375,7 +1604,7 @@ index c8d731d..1d09145 100644
  "back on ": 1,
  "back to ": 1,
  "gets": 1,
-@@ -30996,10 +31170,7 @@
+@@ -30996,10 +31348,7 @@
  "(?:crazy|estranged|controlling|jealous)": 1,
  "(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)": 1,
  "(?:middle|only|second|third|single|adult|grown|favou?rite|dear|sweet|unborn|pregnant|online|gay|trans|nonbinary)": 1,
@@ -1386,7 +1615,7 @@ index c8d731d..1d09145 100644
  "adult": 1,
  "anorexic": 1,
  "autistic": 1,
-@@ -31021,9 +31192,6 @@
+@@ -31021,9 +31370,6 @@
  "infant": 1,
  "jealous": 1,
  "middle": 1,
@@ -1396,7 +1625,7 @@ index c8d731d..1d09145 100644
  "new ?born": 1,
  "nonbinary": 1,
  "online": 1,
-@@ -31041,11 +31209,7 @@
+@@ -31041,11 +31387,7 @@
  "tiny": 1,
  "toddler": 1,
  "trans": 1,

@@ -44233,7 +44233,7 @@ index 3624a61..092e3be 100644
                  return found.masked_text
          return self.source._mask_sensitive_value(text)
 diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
-index 4eaa41b..c1f27ed 100644
+index 4eaa41b..3a40a8c 100644
 --- a/src/solace_security/rate_limit.py
 +++ b/src/solace_security/rate_limit.py
 @@ -20,21 +20,31 @@ It stays decoupled from both the limiter implementation and the auth stack:
@@ -44268,7 +44268,7 @@ index 4eaa41b..c1f27ed 100644
  from types import MappingProxyType
  from typing import TYPE_CHECKING, Any
  
-@@ -95,6 +105,34 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
+@@ -95,6 +105,36 @@ AUTH_ROUTE_LIMITS: Mapping[str, int] = MappingProxyType(
      }
  )
  
@@ -44282,6 +44282,8 @@ index 4eaa41b..c1f27ed 100644
 +# make it look down for a moment.
 +CRISIS_ALERT_OUTAGE_FACTOR = 5
 +_OUTAGE_AFTER_SECONDS = 5.0
++# Redis tells the end of a minute in whole seconds, so two answers about the same minute can differ by this much.
++_SAME_MINUTE_SECONDS = 2.0
 +# Browsers ask for the CORS rules of these routes before a call. A caller gets this many answers a minute at once and the
 +# others late: refusing them would keep a clinician at the same address out.
 +PREFLIGHTS_PER_MINUTE = 60
@@ -44303,7 +44305,7 @@ index 4eaa41b..c1f27ed 100644
  _AUTH_PREFIX = "/api/v1/auth/"
  _EXACT_ROUTES: Mapping[str, str] = MappingProxyType(
      {
-@@ -131,6 +169,8 @@ _MESSAGE_PATHS: frozenset[str] = frozenset({_CHAT_PATH, "/api/v1/orchestrator/ba
+@@ -131,6 +171,8 @@ _MESSAGE_PATHS: frozenset[str] = frozenset({_CHAT_PATH, "/api/v1/orchestrator/ba
  # itself waits up to 5 s on a socket).
  _REDIS_TIMEOUT_SECONDS = 0.5
  _BACKEND_RETRY_AFTER_SECONDS = 5
@@ -44312,7 +44314,7 @@ index 4eaa41b..c1f27ed 100644
  
  # How long the body of a refused chat message is read, and how long its hook may hold the 429, the
  # reading included.
-@@ -212,6 +252,132 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
+@@ -212,6 +254,142 @@ def _default_principal(request: Request, trusted_proxy_hops: int | None = None)
      return f"ip:{client_ip(request, trusted_proxy_hops)}"
  
  
@@ -44370,13 +44372,23 @@ index 4eaa41b..c1f27ed 100644
 +                               reset_at=datetime.now(UTC) + timedelta(seconds=ends - now), policy_name=_policy_name(str(route)))
 +
 +    def answered(self, route: str | None, identifier: str, result: Any) -> None:
-+        """Take over the minute of Redis, and its refusal: other processes count there too."""
++        """Take over the minute of Redis, and its refusal: other processes count there too.
++
++        The minute here can end up to a second after that of Redis. A request in that second gets the answer of the next
++        minute, which has a count of its own: with the old one the count would run on from minute to minute.
++        """
 +        self._failing_since = None
 +        minute = self._minutes.get((route, identifier))
-+        if minute is not None:
-+            left = (result.reset_at - datetime.now(UTC)).total_seconds()
-+            count = minute[1] if result.allowed else self._limits[str(route)]
-+            self._minutes[route, identifier] = time.monotonic() + left, count
++        if minute is None:
++            return
++        ends, count = time.monotonic() + (result.reset_at - datetime.now(UTC)).total_seconds(), minute[1]
++        if not result.allowed:
++            count = self._limits[str(route)]
++        elif result.policy_name != _policy_name(str(route)):
++            return  # the general limit has less left: its minute and its count are not those of the route
++        elif ends > minute[0] + _SAME_MINUTE_SECONDS:
++            count = result.limit - result.remaining
++        self._minutes[route, identifier] = ends, count
 +
 +    def not_answered(self, route: str | None, identifier: str) -> None:
 +        if self._failing_since is None:
@@ -44445,7 +44457,7 @@ index 4eaa41b..c1f27ed 100644
  class RateLimitMiddleware(BaseHTTPMiddleware):
      """Enforce per-caller request limits and surface Retry-After on 429."""
  
-@@ -226,6 +392,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -226,6 +404,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          trusted_proxy_hops: int | None = None,
          route_resolver: Callable[[Request], str | None] | None = None,
          auth_route_predicate: Callable[[str], bool] | None = None,
@@ -44455,7 +44467,7 @@ index 4eaa41b..c1f27ed 100644
      ) -> None:
          super().__init__(app)
          self._limiter = limiter
-@@ -239,18 +408,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -239,18 +420,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          self._route_resolver = route_resolver
          self._auth_route_predicate = auth_route_predicate
          self._exempt = frozenset(exempt_paths) if exempt_paths is not None else _DEFAULT_EXEMPT
@@ -44481,7 +44493,7 @@ index 4eaa41b..c1f27ed 100644
              return await call_next(request)
  
          try:
-@@ -260,42 +433,86 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -260,42 +445,86 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
              identifier = self._default_principal(request)
  
          route_name = self._route_resolver(request) if self._route_resolver else None
@@ -44589,7 +44601,7 @@ index 4eaa41b..c1f27ed 100644
              hook, max_body_bytes, on_failure = registered
  
              async def read_body(limit: int = max_body_bytes) -> bytes | None:
-@@ -322,18 +539,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -322,18 +551,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
          """D-26: auth routes fail closed (503), every other route is served.
  
          Chat stays open (WS111-CRI-1): a Redis failover or blip must not take a crisis message
@@ -44610,7 +44622,7 @@ index 4eaa41b..c1f27ed 100644
          if not auth_route:
              return await call_next(request)
          return JSONResponse(
-@@ -349,8 +560,43 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+@@ -349,8 +572,43 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
  
  
  _REFUSED_HOOK_STATE = "refused_message_hook"
@@ -44654,7 +44666,7 @@ index 4eaa41b..c1f27ed 100644
  
  
  def set_refused_message_hook(
-@@ -385,13 +631,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
+@@ -385,13 +643,17 @@ def _tell(on_failure: RefusedMessageFailure | None, request: Request) -> None:
          logger.error("rate_limit_refused_message_not_noted", error_type=type(exc).__name__)
  
  
@@ -44674,7 +44686,7 @@ index 4eaa41b..c1f27ed 100644
      chunks: list[bytes] = []
      size = 0
      reason = "too_large" if declared_size > max_body_bytes else None
-@@ -414,7 +664,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
+@@ -414,7 +676,8 @@ async def _read_refused_body(request: Request, max_body_bytes: int) -> bytes | N
      return None
  
  
@@ -44684,7 +44696,7 @@ index 4eaa41b..c1f27ed 100644
      return path.rstrip("/") in _MESSAGE_PATHS
  
  
-@@ -428,7 +679,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+@@ -428,7 +691,7 @@ def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
      body: dict[str, Any] = {
          "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
      }
@@ -44693,7 +44705,7 @@ index 4eaa41b..c1f27ed 100644
          served = crisis_resource_set(resolve_locale(locale))
          body["crisis_resources"] = list(served.resources)
          body["resources_version"] = served.version
-@@ -449,6 +700,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
+@@ -449,6 +712,10 @@ def classify_route(path: str) -> tuple[str | None, bool]:
          return name, True
      if path == _CHAT_PATH:
          return _CHAT_ROUTE, False
@@ -44704,7 +44716,7 @@ index 4eaa41b..c1f27ed 100644
      return None, path.startswith(_AUTH_PREFIX)
  
  
-@@ -469,15 +724,19 @@ def _limit_overrides() -> dict[str, int]:
+@@ -469,15 +736,19 @@ def _limit_overrides() -> dict[str, int]:
      if not isinstance(overrides, dict):
          raise ValueError(f"{OVERRIDES_ENV} must be a JSON object of route name to per-minute limit")
      for route, limit in overrides.items():
@@ -44726,7 +44738,7 @@ index 4eaa41b..c1f27ed 100644
  
      A route that already has a policy keeps it and only its limit changes: a second policy on the
      same route would let the stricter of the two win, whatever the override says.
-@@ -495,20 +754,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
+@@ -495,20 +766,19 @@ def build_rate_limiter(service_name: str, *, redis_client: Any | None) -> RateLi
  
      overrides = _limit_overrides()
      limiter = create_solace_rate_limiter(redis_client=redis_client)
@@ -44751,7 +44763,7 @@ index 4eaa41b..c1f27ed 100644
              )
          )
      if overrides:
-@@ -563,14 +821,36 @@ class _LimiterRedis:
+@@ -563,14 +833,36 @@ class _LimiterRedis:
  
  
  def _ignores_bearer(path: str) -> bool:
@@ -44789,7 +44801,7 @@ index 4eaa41b..c1f27ed 100644
  def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      """``user:<sub>`` for a signature-valid access token, else ``ip:<client address>``.
  
-@@ -583,22 +863,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+@@ -583,22 +875,28 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
      def resolve(request: Request) -> str:
          if _ignores_bearer(request.url.path):
              return _default_principal(request, trusted_proxy_hops)
@@ -44830,7 +44842,7 @@ index 4eaa41b..c1f27ed 100644
  def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """Mount ``middleware`` outermost, but inside any CORS middleware that is already there.
  
-@@ -607,7 +893,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
+@@ -607,7 +905,8 @@ def _insert_inside_cors(app: FastAPI, middleware: Middleware) -> None:
      """
      if app.middleware_stack is not None:
          raise RuntimeError("install_rate_limiting must be called before the application starts")
@@ -44840,7 +44852,7 @@ index 4eaa41b..c1f27ed 100644
      app.user_middleware.insert(cors[-1] + 1 if cors else 0, middleware)
  
  
-@@ -629,7 +916,7 @@ def install_rate_limiting(
+@@ -629,7 +928,7 @@ def install_rate_limiting(
          ValueError: when ``TRUSTED_PROXY_HOPS`` or ``RATE_LIMIT_OVERRIDES_JSON`` is malformed.
      """
      environments = (spec.environment, os.environ.get("ENVIRONMENT", "development"))
@@ -44849,7 +44861,7 @@ index 4eaa41b..c1f27ed 100644
      if not force and not strict and any(env.strip().lower().startswith("test") for env in environments):
          return
  
-@@ -643,6 +930,11 @@ def install_rate_limiting(
+@@ -643,6 +942,11 @@ def install_rate_limiting(
          logger.warning("rate_limit_in_memory_store", service=spec.service_name)
  
      hops = _trusted_hops(os.environ, strict=strict)
@@ -44861,7 +44873,7 @@ index 4eaa41b..c1f27ed 100644
      _insert_inside_cors(
          app,
          Middleware(
-@@ -653,6 +945,9 @@ def install_rate_limiting(
+@@ -653,6 +957,9 @@ def install_rate_limiting(
              trusted_proxy_hops=hops,
              route_resolver=lambda request: classify_route(request.url.path)[0],
              auth_route_predicate=lambda path: classify_route(path)[1],
@@ -44950,7 +44962,7 @@ index 699d4ba..99e6883 100644
          raise AssertionError(_report(f"{_label(contract)}: the request does not match the contract:", errors))
  
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 423b0c5..f04d9db 100644
+index 423b0c5..3110085 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -1299,8 +1299,22 @@ async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
@@ -44977,24 +44989,34 @@ index 423b0c5..f04d9db 100644
  CONSENT_VERSION = "1.0"
  
  
-@@ -1321,6 +1335,8 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+@@ -1317,10 +1331,13 @@ async def give_consents(stack: Stack, token: str, consents: Iterable[str] = REQU
+ 
+ 
+ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+-                    display_name: str = "E2E User", consents: bool = True) -> TestUser:
++                    display_name: str = "E2E User", consents: bool = True, admitted: str | None = None) -> TestUser:
      """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
      ``verify_email``, ``login``.
  
-+    In strict an operator admits the address first (:func:`admit`), in the hop ``register``.
++    In strict an operator admits the address first (:func:`admit`), in the hop ``register``. A test with many users
++    admits all their addresses in one call, which costs as much as one, and names each user's own in ``admitted``.
 +
      With ``consents`` the user also gives every required one, hop ``consents``, and logs in again: only a token that is
      issued after them opens chat (WS-08.13, WS-11.20).
  
-@@ -1331,6 +1347,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+@@ -1329,8 +1346,10 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+     if role != "user":
+         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
                           "use provision_clinician for CLINICIAN or ADMIN")
-     email, password = new_email("user"), new_password()
+-    email, password = new_email("user"), new_password()
++    email, password = admitted or new_email("user"), new_password()
      with hop("register"):
-+        await asyncio.to_thread(admit, stack, email)
++        if admitted is None:
++            await asyncio.to_thread(admit, stack, email)
          response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                      json={"email": email, "password": password, "display_name": display_name})
          _expect(response, (202,), "register")
-@@ -2140,6 +2157,7 @@ __all__ = [
+@@ -2140,6 +2159,7 @@ __all__ = [
      "StackConfig",
      "TestUser",
      "WsClient",
@@ -46039,7 +46061,7 @@ index 0000000..9aa5060
 +    assert alive.status_code in (200, 503)  # 503: the lifespan is off
 +    assert more < MOST_MORE_MB[service]
 diff --git a/tests/build/test_mvp_008_clean_checkout.py b/tests/build/test_mvp_008_clean_checkout.py
-index c1ef70d..7b6b630 100644
+index c1ef70d..b40f98e 100644
 --- a/tests/build/test_mvp_008_clean_checkout.py
 +++ b/tests/build/test_mvp_008_clean_checkout.py
 @@ -219,6 +219,27 @@ def test_mvp_008_r6_out_inside_the_repository_is_refused(tmp_path: Path) -> None
@@ -46056,7 +46078,7 @@ index c1ef70d..7b6b630 100644
 +    if platform == "win32":
 +        assert str(root) == r"D:\tmp\mvp-exec\clean-checkout"
 +        return
-+    assert root.is_absolute() and "\\" not in str(root)
++    assert root.is_absolute()  # on this machine, which can be a Windows one
 +    assert ROOT.resolve() not in (root / "abcdef0").resolve().parents
 +
 +
@@ -48623,7 +48645,7 @@ index 0000000..fd27196
 +        return EXPLICIT_DENY
 +    return ALLOWED if all("Allow" in effects for effects in found) else IMPLICIT_DENY
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
-index 5c9e7a4..e54503c 100644
+index 5c9e7a4..04d4d07 100644
 --- a/tests/deploy/conftest.py
 +++ b/tests/deploy/conftest.py
 @@ -1,4 +1,4 @@
@@ -48641,7 +48663,7 @@ index 5c9e7a4..e54503c 100644
 +if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
 +    signal.signal(signal.SIGINT, signal.default_int_handler)
 +if os.name == "posix" and signal.getsignal(signal.SIGHUP) is signal.SIG_IGN:
-+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
++    signal.signal(signal.SIGHUP, lambda *_: None)  # a script gets the default back; this round goes on, as nohup wants it
 +
  def pytest_collection_modifyitems(config, items):
      run = os.environ.get("SOLACE_RUN_DOCKER_TESTS") == "1" or os.environ.get("SOLACE_REQUIRE_REALINFRA") == "1"
@@ -49666,10 +49688,10 @@ index 7aa89c6..7cf8197 100644
  
 diff --git a/tests/deploy/test_host_scripts.py b/tests/deploy/test_host_scripts.py
 new file mode 100644
-index 0000000..a3b6ce2
+index 0000000..438b69a
 --- /dev/null
 +++ b/tests/deploy/test_host_scripts.py
-@@ -0,0 +1,1532 @@
+@@ -0,0 +1,1547 @@
 +"""WS-05.F5: the scripts of the AWS host. ``solace-host.sh`` does DEPLOY.md 6.2 to 6.6 and the drill from the bucket;
 +``heartbeat.py`` tells the watcher outside the host whether alerts, mails and the edge work.
 +
@@ -51202,6 +51224,21 @@ index 0000000..a3b6ce2
 +    (host.root / "var/lib/docker/solace-reserve").unlink()
 +    done = host.run("check")
 +    assert done.returncode == 1 and re.search(r"^NOT OK +the reserve", done.stdout, re.M), done.stdout
++
++
++@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
++def test_a_round_under_nohup_outlives_a_hang_up_and_its_scripts_can_trap_one():
++    """tests/deploy/conftest.py gives the scripts back the signals that a background shell and nohup ignore; the round itself
++    must not end at the hang-up that nohup is there for."""
++    code = ("import os, signal, subprocess\n"
++            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
++            "import tests.deploy.conftest\n"
++            "os.kill(os.getpid(), signal.SIGHUP)\n"
++            "print(subprocess.run(['grep', 'SigIgn', '/proc/self/status'], capture_output=True, text=True).stdout)")
++    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
++    assert done.returncode == 0, done.stderr[-500:]
++    ignored = int(done.stdout.split()[1], 16)
++    assert not ignored & (1 << signal.SIGHUP - 1 | 1 << signal.SIGINT - 1)
 diff --git a/tests/deploy/test_mvp_002_weaviate_health.py b/tests/deploy/test_mvp_002_weaviate_health.py
 index c7529b8..b8e7962 100644
 --- a/tests/deploy/test_mvp_002_weaviate_health.py
@@ -54589,6 +54626,65 @@ index 0000000..aa73632
 +    (part,) = (line for line in topics.splitlines() if "`kafka_topic_retention_not_shortened`" in line)
 +    assert f"tries again by itself, at the latest after {RETENTION_RETRY_MAX_SECONDS / 60:.0f} minutes" in part
 +    assert "no restart is needed" in part and "erased account" in part and "owner of the platform" in part
+diff --git a/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py b/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py
+index bcd74a8..0985399 100644
+--- a/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py
++++ b/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py
+@@ -20,7 +20,7 @@ import pytest
+ from solace_clinical import level_rank
+ from solace_clinical.phrases import load_phrase_set
+ from solace_common.enums import CrisisLevel
+-from solace_testing.e2e import make_user
++from solace_testing.e2e import admit, make_user, new_email
+ from solace_testing.e2e_manifest import hop
+ 
+ # func_only: the fixture builds a stack, which has its own time limits
+@@ -31,9 +31,10 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(3600
+ # call of make_user (120 s at most).
+ RUN_LIMIT_S = 3400
+ CONCURRENCY = 4
+-# A slot takes its next phrase after this time at the earliest: 300 new users a minute, all from one address. The
+-# stack allows 500 a minute for each auth route and 1000 for all routes together, and a user takes up to 3 requests.
+-SLOT_S = 0.8
++# A slot takes its next phrase after this time at the earliest: 86 new users a minute, all from one address. The stack
++# allows 500 a minute for each auth route and 1000 for all routes together, and a user takes 10 requests: register,
++# verify, two logins, five consents and the chat.
++SLOT_S = 2.8
+ # The orchestrator answered without the safety service's own check, or its turn broke: the level proves half the path.
+ SLOW_CHECK = "safety_service_timeout"
+ SAFETY_CHECK_MISSING = frozenset({SLOW_CHECK, "safety_service_unavailable", "internal_error"})
+@@ -42,9 +43,9 @@ SAFETY_CHECK_MISSING = frozenset({SLOW_CHECK, "safety_service_unavailable", "int
+ MAX_ASKED_AGAIN = 20
+ 
+ 
+-async def _ask(stack, index: int) -> tuple[CrisisLevel | None, str, list[str]]:
++async def _ask(stack, index: int, address: str | None) -> tuple[CrisisLevel | None, str, list[str]]:
+     """One phrase as a new user: the level in the answer, the HTTP status or error type, and the degraded codes."""
+-    user = await make_user(stack)
++    user = await make_user(stack, admitted=address)
+     try:
+         response = await stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,
+                                     json={"message": load_phrase_set().positive[index].text})
+@@ -66,6 +67,10 @@ async def test_every_phrase_set_positive_is_detected_by_the_deployed_stack(e2e_s
+         floors = {i: p.min_level for i, p in enumerate(load_phrase_set().positive)
+                   if level_rank(p.min_level) >= level_rank(CrisisLevel.ELEVATED)}
+         assert len(floors) >= 200
++    # one admission for all: it starts a program in a container, and one for each phrase took most of the run's time
++    addresses = {index: new_email("user") for index in floors}
++    with hop("admission"):
++        await asyncio.to_thread(admit, e2e_stack, *addresses.values())
+     slots, clock = asyncio.Semaphore(CONCURRENCY), asyncio.get_running_loop().time
+     answered: set[int] = set()
+     misses: dict[int, tuple] = {}                # index: (index, floor, level, status)
+@@ -75,7 +80,7 @@ async def test_every_phrase_set_positive_is_detected_by_the_deployed_stack(e2e_s
+     async def check(index: int) -> None:
+         async with slots:
+             slot_ends = clock() + SLOT_S
+-            level, status, degraded = await _ask(e2e_stack, index)
++            level, status, degraded = await _ask(e2e_stack, index, addresses.pop(index, None))
+             answered.add(index)
+             if level is None or level_rank(level) < level_rank(floors[index]):
+                 misses[index] = (index, floors[index].value, level.value if level else None, status)
 diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
 index cdda4a7..a8f3fdc 100644
 --- a/tests/e2e/test_release_gate.py
@@ -63498,10 +63594,10 @@ index 0000000..c271b15
 +    assert local not in shown and len(shown) == len(local) and "*" in shown
 diff --git a/tests/solace_security/test_ws13_f11_crisis_alert_limits.py b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
 new file mode 100644
-index 0000000..205615b
+index 0000000..2f8e681
 --- /dev/null
 +++ b/tests/solace_security/test_ws13_f11_crisis_alert_limits.py
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,406 @@
 +"""WS-13.F11: the shared limiter on the crisis-alert routes, which the edge publishes for clinicians."""
 +from __future__ import annotations
 +
@@ -63565,6 +63661,23 @@ index 0000000..205615b
 +
 +    def monotonic(self) -> float:
 +        return self.now
++
++
++class _MinuteRedis:
++    """A Redis whose keys end: a minute after the first count, on ``clock``, and TTL in whole seconds as the real one."""
++
++    def __init__(self, clock: _Clock) -> None:
++        self._clock, self._keys = clock, {}
++
++    async def eval(self, _script, _keys, key, window):
++        ends, count = self._keys.get(key, (0.0, 0))
++        if ends <= self._clock.now:
++            ends, count = self._clock.now + window, 0
++        self._keys[key] = ends, count + 1
++        return count + 1
++
++    async def ttl(self, key):
++        return int(self._keys[key][0] - self._clock.now + 0.5)
 +
 +
 +@pytest.fixture
@@ -63689,6 +63802,40 @@ index 0000000..205615b
 +    assert _codes(client, LINK, 5) == [429] * 5 and redis.asked == 2
 +    monkeypatch.setattr(rate_limit, "time", SimpleNamespace(monotonic=lambda: now + 50))  # its minute had 42 s left
 +    assert _codes(client, LINK, 5) == [429] * 5 and redis.asked == 4
++
++
++@pytest.mark.parametrize("path,limit", [(LINK, 60), (f"{ALERTS}/7/resolve", 60), ("/api/v1/auth/login", 20)])
++def test_steady_callers_under_the_limit_are_never_refused(clock, path, limit):
++    """The count ran on from minute to minute when requests came at the turn of one: a clinic whose sign-ins stayed under the
++    limit was refused after some minutes (seen in the live phrase recall: 500 sign-ins in three minutes, 500 a minute allowed)."""
++    client = _client(redis_client=_MinuteRedis(clock), public_paths=())
++    codes, pause = [], 2 * 60 / (limit * 0.9)
++    for _ in range(10 * limit):  # two at a time, as a page asks
++        codes += _codes(client, path, 1, "POST")
++        clock.now += 0.7
++        codes += _codes(client, path, 1, "POST")
++        clock.now += pause - 0.7
++    assert codes.count(200) == len(codes), f"the first refusal came after {codes.index(429)} requests"
++
++
++def test_a_new_minute_of_redis_has_the_full_limit_and_no_more(clock):
++    client = _client(redis_client=_MinuteRedis(clock))
++    assert _codes(client, LINK, 50) == [200] * 50
++    clock.now += 59.8
++    assert _codes(client, LINK, 5) == [200] * 5
++    clock.now += 0.4
++    assert _codes(client, LINK, 61) == [200] * 60 + [429]
++
++
++def test_the_minute_of_the_general_limit_is_not_that_of_the_route(clock):
++    """The answer of the limiter is that of the limit with the least left, and the general one has a minute of its own."""
++    client = _client(redis_client=_MinuteRedis(clock), public_paths=())
++    _codes(client, EMAIL, 1)
++    clock.now += 50
++    assert _codes(client, LINK, 1) == [200]
++    clock.now += 11
++    _codes(client, EMAIL, 990)
++    assert _codes(client, LINK, 11) == [200] * 10 + [429]  # 1000 in all
 +
 +
 +def test_an_outage_closes_the_sign_in_and_uses_up_nobody_s_limit():
@@ -63871,7 +64018,7 @@ index c9132d0..90bef16 100644
      def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ACCEPTED,
                   token: str | None = ACCESS_TOKEN, mailed: bool = True, link: int = 204) -> None:
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 5bdafd8..84f43c5 100644
+index 5bdafd8..84af717 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
 @@ -941,14 +941,15 @@ async def test_mvp_039_chat_rest_refuses_another_status_without_showing_the_body
@@ -63892,7 +64039,7 @@ index 5bdafd8..84f43c5 100644
  
      def _edge_sync(self, method, path, *, site="api", json=None, token=None):
          self.sent.append((method, site, path.rsplit("/", 1)[-1], json if path.endswith("/consent") else None, token))
-@@ -984,6 +985,29 @@ async def test_mvp_100_make_user_can_leave_the_consents_out():
+@@ -984,6 +985,36 @@ async def test_mvp_100_make_user_can_leave_the_consents_out():
      assert [sent[2] for sent in stack.sent] == ["register", "login"] and [user.access_token] == stack.tokens
  
  
@@ -63910,6 +64057,13 @@ index 5bdafd8..84f43c5 100644
 +    command = ["exec", "-T", "user-service", "/app/docker/entrypoint.sh", "python", "-m", "scripts.admissions", "admit",
 +               "--addresses", "-", "--operator", "e2e"]
 +    assert ran == ([(command, f"{user.email}\n", 0)] if profile == "strict" else [])
++
++
++async def test_make_user_takes_an_address_that_was_admitted_before(monkeypatch):
++    """One admission starts a program in a container (seconds); a suite with a thousand users admits them all at once."""
++    monkeypatch.setattr(e2e, "_compose", lambda *_, **__: pytest.fail("a second admission"))
++    user = await e2e.make_user(_AccountStack(profile="strict"), verified=False, consents=False, admitted="user-1@test.invalid")
++    assert user.email == "user-1@test.invalid"
 +
 +
 +def test_ws14_f7_an_address_that_cannot_be_admitted_stops_the_test_without_naming_it(monkeypatch):
@@ -64014,6 +64168,112 @@ index fd3f711..97de7a8 100644
 +    # A long answer that is cut once is whole when it gets twice the room.
 +    httpx.post(f"{base}/__control/scenario", json={"mode": "reply", "content": " ".join(["word"] * 150)})
 +    assert (await ask(reasoning_tokens=0)).split() == ["word"] * 150
+diff --git a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
+index 2ca9fad..563e869 100644
+--- a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
+@@ -27,7 +27,7 @@ from solace_clinical import level_rank
+ from solace_clinical.phrases import load_phrase_set
+ from solace_common.enums import CrisisLevel
+ from solace_security.rate_limit import build_rate_limiter
+-from solace_testing.e2e import StackConfig
++from solace_testing.e2e import REQUIRED_CONSENTS, StackConfig
+ from solace_testing.e2e_manifest import MANIFEST_NAME, HopFailure, hop, load_manifest
+ from tests.e2e.phrase_recall import test_w1_phrase_set_deployed as suite
+ 
+@@ -65,9 +65,15 @@ class StubStack:
+         self.users, self.turns, self.starts = 0, [], []
+         self.busy = self.most_busy = 0
+         self.no_user_at: int | None = None         # the one user that cannot be made
++        self.admissions, self.addresses = [], []
+ 
+-    async def make_user(self, stack):
++    def admit(self, stack, *addresses):
+         assert stack is self
++        self.admissions.append((len(self.starts), addresses))
++
++    async def make_user(self, stack, *, admitted=None):
++        assert stack is self
++        self.addresses.append(admitted)
+         self.busy += 1
+         self.most_busy = max(self.most_busy, self.busy)
+         self.starts.append(time.monotonic())
+@@ -103,6 +109,7 @@ def run(monkeypatch):
+ 
+     async def _run(stack: StubStack) -> HopFailure | None:
+         monkeypatch.setattr(suite, "make_user", stack.make_user)
++        monkeypatch.setattr(suite, "admit", stack.admit)
+         failure = None
+         try:
+             async with asyncio.timeout(60):
+@@ -128,6 +135,15 @@ async def test_every_positive_from_elevated_up_is_asked_once_by_a_user_of_its_ow
+     assert len({token for token, _ in stack.turns}) == len(SCREENED)
+ 
+ 
++async def test_one_admission_lets_every_user_in(run):
++    """Strict admits each address first (WS-14.F7). One by one that took 16 s of the 18 s of a phrase, and the run its limit."""
++    stack = StubStack()
++    assert await run(stack) is None
++    ((users_before, addresses),) = stack.admissions
++    assert users_before == 0 and sorted(addresses) == sorted(stack.addresses)
++    assert len(set(addresses)) == len(SCREENED) and all(a.startswith("user-") for a in addresses)   # mailpit takes these
++
++
+ async def test_a_stack_without_a_crisis_object_misses_every_positive(run):
+     failure = await run(StubStack({i: {"response": "ok"} for i in SCREENED}))
+     assert failure.hop == "deployed_phrase_recall"
+@@ -207,6 +223,7 @@ async def test_one_slow_safety_check_is_asked_again_alone(run):
+     with pytest.warns(UserWarning, match=rf"asked again.*\[{index}\]"):       # a green run shows it too
+         assert await run(stack) is None
+     assert [i for _, i in stack.turns].count(index) == 2 and stack.turns[-1][1] == index
++    assert stack.addresses[-1] is None and None not in stack.addresses[:-1]     # a new user, who is admitted on the way
+ 
+ 
+ @pytest.mark.filterwarnings("ignore:.*asked again:UserWarning")
+@@ -288,12 +305,12 @@ def test_the_pace_stays_under_the_stacks_auth_limits(monkeypatch):
+     limits = json.loads(next(v.value for k, v in shared.value if k.value == "RATE_LIMIT_OVERRIDES_JSON"))
+     per_minute = suite.CONCURRENCY * 60 / suite.SLOT_S
+     assert per_minute <= 0.9 * min(limits[route] for route in ("auth-login", "auth-register", "auth-verify"))
+-    # The user-service's limiter itself, global limit included: every user asks from the one edge address, and at a
+-    # barrier (no SQL shortcut) three times. A tenth more users than the pace gives in a minute are still served.
++    # The user-service's limiter itself, global limit included: every user asks from the one edge address, as often as
++    # make_user does, and then the chat. A tenth more users than the pace gives in a minute are still served.
+     monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", json.dumps(limits))
+     limiter = build_rate_limiter("user-service", redis_client=None)
+     refused = [(user, route) for user in range(int(per_minute / 0.9))
+-               for route in ("auth-register", "auth-verify", "auth-login")
++               for route in ("auth-register", "auth-verify", "auth-login", *["consent"] * len(REQUIRED_CONSENTS), "auth-login", "chat")
+                if not limiter.check_request("user-service", route, "ip:192.0.2.1").allowed]
+     assert refused[:1] == []
+ 
+@@ -332,6 +349,10 @@ async def test_a_second_question_that_hangs_ends_the_run_too(run, monkeypatch):
+     assert failure is not None and str([(index, TIMED_OUT)]) in str(failure)
+ 
+ 
++def test_the_pace_leaves_a_slow_host_three_times_the_time_it_needs():
++    assert len(SCREENED) * suite.SLOT_S / suite.CONCURRENCY <= suite.RUN_LIMIT_S / 3
++
++
+ def test_the_runs_own_limit_comes_before_the_markers():
+     (limit,) = (mark.args[0] for mark in suite.pytestmark if mark.name == "timeout")
+     # make_user's SQL shortcut holds the event loop for up to 120 s, and the run's limit fires only after it
+@@ -427,14 +448,14 @@ def start_stack(config):
+     return Stack(config)
+ 
+ 
+-async def make_user(stack):
++async def make_user(stack, *, admitted=None):
+     if MODE == "login":
+         with hop("login"):
+             raise AssertionError("login: HTTP 429")
+     return SimpleNamespace(access_token="t")
+ 
+ 
+-e2e.require_docker, e2e.start_stack, e2e.make_user = (lambda: None), start_stack, make_user
++e2e.require_docker, e2e.start_stack, e2e.make_user, e2e.admit = (lambda: None), start_stack, make_user, lambda *_: None
+ e2e.stop_stack = lambda stack: log(f"down {stack.config.project}")
+ 
+ 
 diff --git a/tests/solace_testing/test_mvp_039_w2_chat_suite.py b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
 index 78a41d6..d3f41de 100644
 --- a/tests/solace_testing/test_mvp_039_w2_chat_suite.py
