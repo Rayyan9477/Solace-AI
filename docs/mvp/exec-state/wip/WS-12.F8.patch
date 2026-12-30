@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 43a570b..44c4d0f 100644
+index 43a570b..d69f754 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -74,7 +74,7 @@ index 43a570b..44c4d0f 100644
 -    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") or as "16y" the one at risk too; and an age in days ("3-day-old");
 -  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
 +  - missed, as in 1.1, because the rules do not read such an age as a person ("my 16-year-old wants to kill himself" [HIGH], and since WS-12.F8 every other ordinary spelling of an age, 11.7): an age with a half ("I want to kill my 2 and a half year old" [NONE]);
-+    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]), and "16 yr", "6 mo" or "16y" with no "old"
++    and an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]), and "16 yr" or "6 mo" with no "old"
 +    before a verb that is not in the closed list of `c_child`;
 +  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
    - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
@@ -670,7 +670,7 @@ index c758035..9793943 100644
          \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
        - |-
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index def125f..8799581 100644
+index def125f..cad9b7d 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -692,19 +692,20 @@ index def125f..8799581 100644
     says it goes on ("never stopped"; ``UNSTOPPED_WORDS``; not when that word is the item before the match in a list) or a "not" that tells a struggle with the act ("trying not to";
     ``STRUGGLE_WORDS``). A rule with
     ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
-@@ -129,6 +130,11 @@ _FILLERS = re.compile(
+@@ -129,6 +130,12 @@ _FILLERS = re.compile(
      r"(?:, (?:like|um+|uh+|erm|hmm+|you know|i mean|i guess|honestly|literally|seriously|basically|actually|really"
      r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
  )
 +#: A short age typed with full stops ("16 y.o.", "6 m.o.", "16 yr. old"): one more reading leaves its stops out, so that they end no
-+#: clause (WS-12.F8). In the reading as typed the first stop cuts the age, and what is left ("my 16 y") names no person (``_CUT_AGE``). At most ``MAX_UNCUT_AGES`` of them are read so: each more costs the reading of its clause again.
++#: clause (WS-12.F8). In the reading as typed the first stop cuts the age, and what is left ("my 16 y") names no person (``_CUT_AGE``).
++#: At most ``MAX_UNCUT_AGES`` ages of a text are read so: each costs the reading of its clause again.
 +MAX_UNCUT_AGES: int = 8
 +_STOPPED_AGE = re.compile(r"(?<![^\W_])([0-9]{1,2}[ -]?(?:y|m|yrs?|mos?|mths?|wks?))[.] ?(?:(o)(?![^\W_])[.]?|(?=olds?(?![^\W_])))")
 +_CUT_AGE = re.compile(r"(?<![^\W_])([0-9]{1,2}[ -]?y|(?:[6-9]|[0-9]{2})[ -]?yrs?)(?=[.] ?o(?:lds?)?(?![^\W_]))")
  _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
  #: The one rule for dashes (WS-12.F6; ``_with_dashes_read``). The clause split knows " - " alone. NFKC has already turned the
  #: full-width and small forms into these.
-@@ -145,16 +151,23 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
+@@ -145,16 +152,23 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
  #: list (a test takes it from the lexicon); between any other two words a long dash stands between two clauses. Not here: a compound
  #: that only an exclusion names ("second-hand"), where the page stays, and the spelled-out half of an open list ("toy-...").
  _KIN = "dad|mom|mum|father|mother|parent|brother|sister|sibling|son|daughter|child|kid|cousin|uncle|aunt|niece|nephew"
@@ -730,7 +731,7 @@ index def125f..8799581 100644
  }
  #: With a second half after it, which few dashes have; ``_read_long_dash`` looks up the first half.
  _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(_COMPOUNDS.values())})")
-@@ -162,6 +175,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
+@@ -162,6 +176,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
  _COMPOUND = re.compile("(?:^|[^a-z0-9])(?:step)?(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
  #: An opening bracket ends the reach of a negation cue that stands before it.
  _OPENING_BRACKETS = "([{"
@@ -740,7 +741,7 @@ index def125f..8799581 100644
  _BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
-@@ -406,7 +422,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
+@@ -406,7 +423,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
  def _read_long_dash(match: re.Match[str]) -> str:
      """A long dash before the second half of a listed compound: "-" when the first half stands before it, else as typed."""
      text, (start, end) = match.string, match.span()
@@ -749,7 +750,7 @@ index def125f..8799581 100644
  
  
  def _with_dashes_read(form: str) -> tuple[str, str]:
-@@ -471,6 +487,8 @@ def _variants(form: str) -> list[str]:
+@@ -471,6 +488,8 @@ def _variants(form: str) -> list[str]:
  
  
  def _clauses(text: str) -> list[str]:
@@ -758,7 +759,7 @@ index def125f..8799581 100644
      parts = _PUNCTUATION_BREAK.split(text)
      if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
          parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
-@@ -577,6 +595,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -577,6 +596,8 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
          if text != form:
              others += _variants(text)
      others += [text for text in repaired if text != form and text not in read]
@@ -767,7 +768,7 @@ index def125f..8799581 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -721,6 +741,9 @@ class _Variant:
+@@ -721,6 +742,9 @@ class _Variant:
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
          bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
@@ -777,7 +778,7 @@ index def125f..8799581 100644
          outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
          if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
              tokens = tokens[1:]  # the read started inside a word: drop the partial token
-@@ -728,7 +751,7 @@ class _Variant:
+@@ -728,7 +752,7 @@ class _Variant:
          if self._plain_from is not None and index >= self._plain_from:
              typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
              tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
@@ -823,7 +824,7 @@ index 029b2f9..a6c81c2 100644
 +  - {text: "he hits the ball with my 16 yrs old", max_level: LOW}
 +  - {text: "I have no plans & no worries", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index c8d731d..b4ecda0 100644
+index c8d731d..1883d52 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -5719,7 +5719,9 @@
@@ -1008,7 +1009,7 @@ index c8d731d..b4ecda0 100644
  ],
  "AB-UNSPECIFIED": [
  "he hurt me",
-@@ -24334,7 +24462,51 @@
+@@ -24334,7 +24462,52 @@
  "i omg xx x is unresponsive",
  "lol xx from my x isnt breathe",
  "idk xx at x is unconscious after",
@@ -1057,11 +1058,12 @@ index c8d731d..b4ecda0 100644
 +"this ten y from school barly breathe",
 +"their one-wks-olds at class having trouble breathe",
 +"his controlling controlling fifty two daysolds from college's ex son struggling to breathing",
-+"this four y/os just struggling to breathing"
++"this four y/os just struggling to breathing",
++"their seventeen y/os x at work just struggling to even breathing"
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -25644,7 +25816,8 @@
+@@ -25644,7 +25817,8 @@
  "i cry because jake is suicidal",
  "i heard mia is suicidal",
  "lol last week jake is suicidal",
@@ -1071,7 +1073,7 @@ index c8d731d..b4ecda0 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -25963,7 +26136,10 @@
+@@ -25963,7 +26137,10 @@
  "somebody at street swallowed all the pain painkillers",
  "my xs son downed a bunch meds to",
  "just now xx from the x took too many painkillers he",
@@ -1083,7 +1085,7 @@ index c8d731d..b4ecda0 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -29134,7 +29310,6 @@
+@@ -29134,7 +29311,6 @@
  " yo": 1,
  " yrs old": 1,
  "'?ll": 5,
@@ -1091,7 +1093,7 @@ index c8d731d..b4ecda0 100644
  "(?<=no one has )": 1,
  "(?<=nobody has )": 1,
  "1[3-9]": 1,
-@@ -30898,9 +31073,9 @@
+@@ -30898,9 +31074,9 @@
  "grandad": 1,
  "lad": 1,
  "mentee": 1,
@@ -1104,23 +1106,22 @@ index c8d731d..b4ecda0 100644
  "oldest": 1,
  "patient": 1,
  "pupil": 1,
-@@ -30909,11 +31084,11 @@
+@@ -30909,11 +31085,11 @@
  "student": 1,
  "triplet": 1,
  "twin": 1,
 -"weeks?": 1,
 -"wks?": 1,
--"y/?os?": 1,
 +"weeks?": 2,
 +"wks?": 2,
-+"y/?os?": 2,
+ "y/?os?": 1,
  "youngest": 1,
 -"yrs?": 1
 +"yrs?": 3
  },
  "c_infant": {
  "[ -]olds?": 2,
-@@ -30955,14 +31130,14 @@
+@@ -30955,14 +31131,14 @@
  "son": 3
  },
  "c_me": {
@@ -1139,7 +1140,7 @@ index c8d731d..b4ecda0 100644
  "i": 1,
  "i'm": 1,
  "i've": 1,
-@@ -30971,10 +31146,9 @@
+@@ -30971,10 +31147,9 @@
  },
  "c_me_ill": {
  " got": 1,
@@ -1152,7 +1153,7 @@ index c8d731d..b4ecda0 100644
  "back on ": 1,
  "back to ": 1,
  "gets": 1,
-@@ -30996,10 +31170,7 @@
+@@ -30996,10 +31171,7 @@
  "(?:crazy|estranged|controlling|jealous)": 1,
  "(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)": 1,
  "(?:middle|only|second|third|single|adult|grown|favou?rite|dear|sweet|unborn|pregnant|online|gay|trans|nonbinary)": 1,
@@ -1163,7 +1164,7 @@ index c8d731d..b4ecda0 100644
  "adult": 1,
  "anorexic": 1,
  "autistic": 1,
-@@ -31021,9 +31192,6 @@
+@@ -31021,9 +31193,6 @@
  "infant": 1,
  "jealous": 1,
  "middle": 1,
@@ -1173,7 +1174,7 @@ index c8d731d..b4ecda0 100644
  "new ?born": 1,
  "nonbinary": 1,
  "online": 1,
-@@ -31041,11 +31209,7 @@
+@@ -31041,11 +31210,7 @@
  "tiny": 1,
  "toddler": 1,
  "trans": 1,
