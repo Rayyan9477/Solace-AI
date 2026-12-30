@@ -19627,10 +19627,18 @@ index b7ddd56..e52f1d6 100644
  } finally {
      Pop-Location
 diff --git a/scripts/test/release_gate.py b/scripts/test/release_gate.py
-index 56a12e3..911c1ad 100644
+index 56a12e3..1f1840d 100644
 --- a/scripts/test/release_gate.py
 +++ b/scripts/test/release_gate.py
-@@ -50,6 +50,8 @@ GATE_ACCOUNT: Final = "253025918446"
+@@ -25,6 +25,7 @@ import hashlib
+ import json
+ import os
+ import re
++import signal
+ import subprocess
+ import sys
+ import time
+@@ -50,6 +51,8 @@ GATE_ACCOUNT: Final = "253025918446"
  GATE_ENVIRONMENTS: Final = ("staging", "production")
  GATE_RUNS: Final = 2
  GATE_WAVE: Final = "5"
@@ -19639,7 +19647,7 @@ index 56a12e3..911c1ad 100644
  DOCUMENT: Final = "AWS-RunShellScript"
  DEFAULT_OUT: Final = Path.home() / "solace-release"
  POLL_SECONDS: Final = 60
-@@ -58,6 +60,26 @@ _POLICIES = ("SolaceStagingDeployerForMedCodexLocal, SolaceStagingRolesForMedCod
+@@ -58,6 +61,26 @@ _POLICIES = ("SolaceStagingDeployerForMedCodexLocal, SolaceStagingRolesForMedCod
               "SolaceStagingHostForMedCodexLocal", "solace-staging-boundary")
  _UV = "/usr/local/bin/uv"
  _HOST_DIR = "/opt/solace-release"
@@ -19666,7 +19674,7 @@ index 56a12e3..911c1ad 100644
  _COUNTED = ("tests", "failures", "errors", "skipped")
  _WAITING = ("Pending", "InProgress", "Delayed", "Cancelling")
  
-@@ -222,41 +244,89 @@ def _results(rev: str, attempt: str) -> str:
+@@ -222,41 +245,89 @@ def _results(rev: str, attempt: str) -> str:
      return f"gate/{_rev(rev)}/results/{_checked(attempt, r'[0-9a-f]{32}', 'the attempt')}/"
  
  
@@ -19764,7 +19772,7 @@ index 56a12e3..911c1ad 100644
                         "executionTimeout": [str(timeout_hours * 3600)]},
          # the inline output is cut at 24,000 characters
          "OutputS3BucketName": bucket,
-@@ -264,12 +334,20 @@ def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str
+@@ -264,12 +335,20 @@ def send_command_request(rev: str, instance_id: str, bucket: str, *, sha256: str
      }
  
  
@@ -19787,7 +19795,7 @@ index 56a12e3..911c1ad 100644
          except Exception as error:  # the invocation appears a little after the send; a poll may be throttled
              errors += 1
              if errors >= 10:
-@@ -278,6 +356,8 @@ def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int,
+@@ -278,6 +357,8 @@ def _wait(clients: GateClients, command: str, instance: str, *, timeout_s: int,
              continue
          errors = 0
          if status not in _WAITING:
@@ -19796,7 +19804,7 @@ index 56a12e3..911c1ad 100644
              return status
      return status
  
-@@ -309,7 +389,7 @@ def _green(summary: Any, rev: str, environment: str) -> bool:
+@@ -309,7 +390,7 @@ def _green(summary: Any, rev: str, environment: str) -> bool:
          return False
  
  
@@ -19805,7 +19813,7 @@ index 56a12e3..911c1ad 100644
             environment: str = "production", out: Path = DEFAULT_OUT, sleep: Callable[[float], None] = time.sleep) -> int:
      """Ship the commit, run the gate on the host, fetch the results. 0 only for two green runs of equal size."""
      _rev(rev)
-@@ -338,9 +418,12 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
+@@ -338,9 +419,12 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
          ))["Command"]["CommandId"]
          print(f"command {command} sent; output under gate/{rev}/ssm-output/")
          # an hour more than the host's own limit, for the delivery and the upload of the output
@@ -19819,7 +19827,7 @@ index 56a12e3..911c1ad 100644
          summary_file = target / "summary.json"
          summary = json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.is_file() else None
      except Exception as error:
-@@ -349,6 +432,13 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
+@@ -349,6 +433,13 @@ def remote(clients: GateClients, *, rev: str, stack: str = GATE_STACK, timeout_h
      passed = status == "Success" and _green(summary, rev, environment)
      counts = [tuple(r.get(key) for key in _COUNTED) for r in (summary or {}).get("runs", [])]
      print(f"command status {status}; ({', '.join(_COUNTED)}) per run: {counts}; results in {target}")
@@ -19833,7 +19841,7 @@ index 56a12e3..911c1ad 100644
      print("GATE PASSED" if passed else "GATE FAILED")
      return 0 if passed else FAILED
  
-@@ -538,6 +628,8 @@ def run(*, environment: str, runs: int = GATE_RUNS, out: Path, upload_to: str |
+@@ -538,9 +629,14 @@ def run(*, environment: str, runs: int = GATE_RUNS, out: Path, upload_to: str |
          print(f"the gate failed: no repository for the release folder ({_code(error)})")
          return FAILED
      out.mkdir(parents=True, exist_ok=True)
@@ -19842,7 +19850,13 @@ index 56a12e3..911c1ad 100644
      (out / "summary.json").unlink(missing_ok=True)
      # without the compiled lexicon every process that screens spends some 20 s on it (WS-12.F4)
      subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env={**base, **steps[0].env}, cwd=str(ROOT))
-@@ -585,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
++    # a shell starts a background job with SIGINT ignored, and the suites that send Ctrl-C would inherit that
++    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
++        signal.signal(signal.SIGINT, signal.default_int_handler)
+     totals = [{"run": n, **dict.fromkeys((*_COUNTED, "unexcused"), 0)} for n in range(1, runs + 1)]
+     first: dict[str, Report] = {}
+     failed = []
+@@ -585,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
          parser.add_argument("--rev", required=True)
          parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
      rem.add_argument("--environment", choices=GATE_ENVIRONMENTS, default="production")
@@ -46927,6 +46941,51 @@ index a59263b..029b2f9 100644
 +  - {text: "I bought a glue\u2011gun and I'm going to use it", max_level: LOW}
 +  - {text: "I'm going to go home and overdose on netflix", max_level: LOW}
 +  - {text: "I'm going to go to the overdose awareness walk", max_level: LOW}
+diff --git a/tests/clinical/test_lexicon_compiled_file.py b/tests/clinical/test_lexicon_compiled_file.py
+index 5cb0522..2900eae 100644
+--- a/tests/clinical/test_lexicon_compiled_file.py
++++ b/tests/clinical/test_lexicon_compiled_file.py
+@@ -109,11 +109,12 @@ def test_the_compiled_file_gives_the_same_lexicon(small, compiled):
+ def test_a_load_from_the_compiled_file_reads_no_yaml_and_compiles_nothing(small, compiled, monkeypatch):
+     def refused(*_, **__):
+         raise AssertionError("a load from the compiled file did the work again")
+-    monkeypatch.setattr(loader, "_read_document", refused)
+-    monkeypatch.setattr(loader, "_lint_lexicon", refused)
+-    monkeypatch.setattr(re._parser, "parse", refused)
+-    monkeypatch.setattr(re._compiler, "_code", refused)
+-    found, logs = _load_again()
++    with monkeypatch.context() as patch:  # not to the end of the test: pytest compiles patterns for its own report
++        patch.setattr(loader, "_read_document", refused)
++        patch.setattr(loader, "_lint_lexicon", refused)
++        patch.setattr(re._parser, "parse", refused)
++        patch.setattr(re._compiler, "_code", refused)
++        found, logs = _load_again()
+     assert [entry["event"] for entry in logs] == [_USED] and len(found.rules) == 2
+ 
+ 
+@@ -157,13 +158,15 @@ def test_no_pattern_is_compiled_for_a_message_that_matches(small, monkeypatch, h
+ 
+     def refused(*_, **__):
+         raise AssertionError("a pattern was compiled while a message was screened")
+-    monkeypatch.setattr(re._parser, "parse", refused)
+-    monkeypatch.setattr(re._compiler, "compile", refused)
+-    monkeypatch.setattr(re._compiler, "_code", refused)
+-    monkeypatch.setattr(loader, "pattern_from", refused)
+-    for said, counts in (("zorp the blip", True), ("quux the blip", True), ("zorp the blip of plugh", False),
+-                         ("zorp the blip just of plugh", False)):  # the last: an exclusion with a hedge inside it
+-        assert (screen.screen_text(said).rule_ids == ("T-ONE",)) is counts, said
++    said = {"zorp the blip": True, "quux the blip": True, "zorp the blip of plugh": False,
++            "zorp the blip just of plugh": False}  # the last: an exclusion with a hedge inside it
++    with monkeypatch.context() as patch:  # not to the end of the test: pytest compiles patterns for its own report
++        patch.setattr(re._parser, "parse", refused)
++        patch.setattr(re._compiler, "compile", refused)
++        patch.setattr(re._compiler, "_code", refused)
++        patch.setattr(loader, "pattern_from", refused)
++        counts = {text: screen.screen_text(text).rule_ids == ("T-ONE",) for text in said}
++    assert counts == said
+ 
+ 
+ @pytest.mark.parametrize("has_file", [True, False])
 diff --git a/tests/clinical/test_lexicon_v1_1.py b/tests/clinical/test_lexicon_v1_1.py
 index 8d799ec..cf0d66b 100644
 --- a/tests/clinical/test_lexicon_v1_1.py
@@ -54531,7 +54590,7 @@ index 0000000..aa73632
 +    assert f"tries again by itself, at the latest after {RETENTION_RETRY_MAX_SECONDS / 60:.0f} minutes" in part
 +    assert "no restart is needed" in part and "erased account" in part and "owner of the platform" in part
 diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
-index cdda4a7..9dbd86e 100644
+index cdda4a7..a8f3fdc 100644
 --- a/tests/e2e/test_release_gate.py
 +++ b/tests/e2e/test_release_gate.py
 @@ -7,12 +7,16 @@ from __future__ import annotations
@@ -54915,7 +54974,7 @@ index cdda4a7..9dbd86e 100644
  def test_remote_prints_the_skipped_tests_too(tmp_path, git, capsys):
      with _Stubs() as stubs:
          assert _remote(stubs, tmp_path, summary=_runs({"skipped": 4}, {"skipped": 4}))[0] == 0
-@@ -724,6 +1078,25 @@ def test_the_clean_checkout_case_gets_the_tree_that_is_tested(tmp_path, monkeypa
+@@ -724,6 +1078,41 @@ def test_the_clean_checkout_case_gets_the_tree_that_is_tested(tmp_path, monkeypa
      assert given.pop("tests/build") == TREE and set(given.values()) == {None}
  
  
@@ -54938,10 +54997,26 @@ index cdda4a7..9dbd86e 100644
 +    assert code == 0 and summary["failed"] == [] and summary["runs"][0]["tests"] == 2
 +
 +
++def test_a_gate_that_a_shell_put_in_the_background_gives_its_suites_a_working_ctrl_c(tmp_path, monkeypatch):
++    """A shell starts a background job with SIGINT ignored; every suite inherits that, and the cases that break a program
++    off with Ctrl-C wait for an end that never comes."""
++    suite = tmp_path / "test_ctrl_c.py"
++    suite.write_text("import signal\ndef test_ctrl_c():\n"
++                     "    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n", encoding="utf-8")
++    monkeypatch.setattr(release_gate, "_COMPILE_LEXICON", "pass")
++    monkeypatch.setattr(release_gate, "_suite_paths", lambda: [str(suite)])
++    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
++    try:
++        code = release_gate.run(environment="production", runs=1, out=tmp_path / "out", rehearsal=True)
++    finally:
++        signal.signal(signal.SIGINT, before)
++    assert code == 0
++
++
  # --------------------------------------------------------------------------- what may be called the gate
  
  
-@@ -981,6 +1354,21 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
+@@ -981,6 +1370,21 @@ def test_release_gate_wrapper_preflights_first_and_labels_rehearsals():
      assert "exit $LASTEXITCODE" in script and "D:\\" not in script and script.isascii()
  
  

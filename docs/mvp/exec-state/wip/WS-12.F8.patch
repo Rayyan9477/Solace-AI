@@ -398,6 +398,132 @@ index 0000000..47f4646
 +### Not verified
 +
 +As above. The speed and the comparisons with the older versions were not run again, because no code changed.
+diff --git a/docs/mvp/exec-state/reports/WS-12.F8-report.md b/docs/mvp/exec-state/reports/WS-12.F8-report.md
+new file mode 100644
+index 0000000..caf4ab2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.F8-report.md
+@@ -0,0 +1,120 @@
++# WS-12.F8: an age in another spelling names the person
++
++**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `4d2ea74106503e6f2b7816a6d5bda39f97692d1a`; head tree: see the hand-back.
++An increment of version 1.2.0: 170 rules, 1,043 patterns, 301 lists (two more); 1,219 positives (11 more), 656 negatives (8 more). Everything stays PROVISIONAL (X-15). Crisis wording is cited by rule, item or test only.
++
++## What was done
++
++| Point | Result |
++| --- | --- |
++| 1. The plural | **Closed** for years, months, weeks and days, with a space, any hyphen or a long dash, for the one at risk, the victim, the target and the one who does it |
++| 2. Numbers in words | **Closed up to ninety-nine.** The lists of people need more than nineteen because grown children and old parents are at risk and are harmed as well, and because the same ages in digits were read already. `_COMPOUNDS` takes them with a long dash, but only as a whole age (up to its "old"): a bare "one, dash, day" stays two clauses. `test_an_age_that_no_rule_reads_does_not_hide_the_act_after_a_long_dash` is replaced by two tests: such an age reads with any dash as with the hyphen, and a number in words is an age only with its unit |
++| 3. The shortened age alone | **Closed** for yo, y/o, yr(s) old, mo(s), yr(s), y, days, and the glued forms; with full stops too (y.o., m.o., yr. old). The short ages moved from `c_mod_more` to `c_mod`, so they also stand before the word for the victim or the attacker |
++| 4. "&" and "+" | **Closed.** `_AND_SIGN`: they end the reach of a cue as an opening bracket does. Not between two single letters, and not a plus after a number or at the end of a word |
++| 5. The two notes | **Closed.** ID-OTHER-OVERDOSE p3 reads the short form after a threat. OD-TAKEN-AMOUNT p0 and p4 no longer leave out co-codamol with this month or this year |
++
++Three rules write ages of their own and follow: AB-CHILD p2, ID-BREATH p7 (the exclusion of a child who took the own medicine) and ID-ATTACKER-KILL p0 (the slash of y/o). The exclusion of rough play excludes no infant in the plural either.
++
++**What keeps it quiet.** "Yr", "mo" and "y" with no "old" are a span of time as often, so they are a person only at the end of a clause or before a listed word that is no noun; and "hit my 6 mo" at the end is a milestone (HI-HARM-KIN-ACT p0). My first form lacked these two; a probe of 38 ordinary frames found it before the end. Before a thing (a car, a laptop, a record) the new spellings read as the usual one does (11.8; ruling 9).
++**What keeps the pages of today.** Lists that leave a statement out because it is about somebody else (`c_me`, `c_me_ill`, `v_has_a_few`, two exclusions of ID-ARMED, SI-JOIN-DEAD) read the usual spellings only: `c_usual_mod`, `c_usual_child`.
++
++## RED, GREEN
++
++- The negative corpus and the frames were written and screened on the base first (below).
++- **RED** (`test_lexicon_v1_2.py` on the code of the base): 100 failed, 137 passed: 83 spellings of an age, 11 dashes, "&" and "+", the two notes, the two tests of 11.8, and one guard of mine with texts that the base pages already (corrected). Later REDs, each seen before its fix: a compound with a glued half, "+" right before the match, full stops inside "yr. old", a bare span of time before a noun.
++- The final test file on the code of the base (a copy): 120 failed, 127 passed. The passes are the older tests and the guards (the listed exclusions, no joint in "r&b" or "18+", a first half alone).
++- **GREEN:** see Regression.
++- The full property file ran twice. The first run refused my exclusion of things in `c_child` (three tests), a hedge in one new negative and one line of the example table that a new positive made stale. The exclusion went, two words went from a list, the line went; the second run is the one below.
++- **Mutations** on a copy: 46 changes (19 of `screen.py`, 27 of the YAML), each caught by a test in the end. Seven survived at first: six got a text of their own, and for one the code was made smaller, because nothing needed it.
++
++## Nothing screens lower
++
++| Set | Texts | Lower than the base | Newly paging |
++| --- | --- | --- | --- |
++| the corpora of WS-12.F5 and WS-12.F6 (`ws12f6/all.json`) | 871,122 | **0**, no category lost | 0 |
++| the random cross of WS-12.F6 | 261,502 | **0** | 0 |
++| every usual age of those corpora in another spelling, and ages, "&" and "+" put into 100,000 of them | 104,438 | **0** | 12,779 |
++| dreams, jokes with "shot", exclusions about a person, in 50 spellings | 34,860 | **0** | 5,849 |
++| 72 danger frames in 85 spellings | 6,120 | **0** | 3,188 |
++| **ordinary ages** (95 frames of people, 35 of things, 13 of time spans) | 11,362 | **0** | 796 |
++| random joins of numbers, units, every dash and full stop, and a danger | 119,980 | **6** | 668 |
++
++The six: an age in words above ten or in days, typed with long dashes, with nothing before it that says whose it is, and the act after it. The base read the rest after the dash by itself; now it reads as the hyphen does (NONE in the base too). It is the class that 11.7 has accepted ("reads as its ordinary spelling does"), and 11.7 names it.
++**False pages:** no text of the ordinary corpus and of the exclusions pages in a new spelling where the usual spelling of the same sentence does not ("worse than usual: 0"). The 796 are 13 frames (seven about people, six about a thing that is hit, beaten or killed) that page with "16-year-old" in the base already; no birthday, school year, film, wine, building, time span or dose pages. Of the 12,775 of the round before the last small change, 227 page although the same text with "16-year-old" does not: 184 are ID-BREATH (a grown or a very small person who took medicine, as the base reads them in digits), and I read 30 of the other 43: infants and plurals, as designed.
++
++## Speed
++
++Processor time, both versions in turns in one process, the least of several runs, machine shared.
++
++| Texts of 10,000 characters | Against | Result |
++| --- | --- | --- |
++| 250 new ones full of ages, persons, "&" and "+" | 1.0 | highest 1.62; two newly above 40 ms, both made of nothing but ages: 36.6 to 43.8 ms and 32.2 to 40.5 ms (37.4 and 31.8 in the base) |
++| the 182 of WS-12.F5 nearest the limit | 1.0 | highest 1.97 in 25 runs (the base: 1.98 on the same text); none above 40 ms |
++| 348: these, one more and the 97 of WS-12.F6 | the base | highest 1.66; the 182 against the base: 1.16 |
++
++A dotted age costs the reading of its clause again, so at most eight in a text are read that way (`MAX_UNCUT_AGES`).
++
++## Regression
++
++One pytest process at a time, on the final code:
++
++| Suite | Result |
++| --- | --- |
++| Suite | Result |
++| --- | --- |
++| tests/clinical without `test_screen_text_properties.py` | 5,642 passed |
++| `test_screen_text_properties.py`, all of it, last | 6,490 passed, 1 failed: one witness of my own first form was read by its rule no more. That text is out of `lexicon_witnesses_v1.json` |
++| after that (one line of data, no code): the two tests of the witnesses, and the one of the compiled file that reads them | 2 and 1 passed |
++| services/safety_service/tests | 2,369 passed, 1 skipped |
++| orchestrator, `-k "screen or crisis"` | 1,210 passed |
++| diagnosis, `-k screen` | 2,071 passed |
++| therapy, `-k "lexicon or screen or parity"` | 58 passed |
++| memory, `test_mvp_144_crisis_retention.py` | 1,305 passed |
++| tests/build, `-k "lexicon or lint"` | 63 passed, 12 skipped |
++| notification-service, `-k "clinical or crisis or lexicon"` (its clinical record is in it) | 439 passed |
++| the phrase recall suite in tests/solace_testing | 47 passed |
++
++The checksums of the sources and the tests were the same before and after. The compiled lexicon file that the runs used is git-ignored and removed.
++**Witnesses:** 159 alternatives are new and have a text now. `SOLACE_WRITE_WITNESSES=1` did not end in 80 minutes (the lexicon has 50,160 alternatives today, not "about ten minutes"), so I ran its own functions in three processes and proved the lists and rules that changed, and the sample of the test. In `read_by_another` 18 lines of alternatives that no longer exist (the short ages of `c_mod_more`, the long gaps of `c_me` and `c_me_ill` with their new list names) went, 7 counts rose and 6 lines came. No witness text went.
++
++## Rulings (proposed)
++
++1. Ruling: numbers in words are read up to ninety-nine - a grown child or an old parent in words is as much at risk as in digits, which were read already - cost if wrong: more to read for the clinician.
++2. Ruling: the short ages move from `c_mod_more` to `c_mod`, so the one who does it is read too - the title of the brief says that an age must not hide a crisis, and two lists with the same words in one repeat are refused - cost if wrong: a page about a small brother who kicks, as with the usual spelling.
++3. Ruling: a short age with full stops gets one more reading of its clause - the full stop cuts the clause before any pattern runs, and the brief asks for it - cost if wrong: some milliseconds, at most eight times.
++4. Ruling: "yr", "mo" and "y" with no "old" are a person only before a listed word - they are a span of time as often - cost if wrong: an unlisted verb after it is missed, as in 1.1.
++5. Ruling: "I hit my 6 mo" at the end of a statement is a milestone, with no space ("6mo") or with a time such as last night it is a child - people in recovery write the first - cost if wrong: one confession in that form is missed.
++6. Ruling: exclusions about somebody else keep the usual spellings - ruling 1 of the brief - cost if wrong: a false page of today stays.
++7. Ruling: OD-TAKEN-AMOUNT opens for co-codamol only - it holds paracetamol, which pages with this month already; for another medicine a month's tablets read the same - cost if wrong: an overdose told with "this month" stays silent for them (11.8).
++8. Ruling: two made texts of nothing but ages at 40.5 and 43.8 ms go on record - they stood at 32 and 37 ms - cost if wrong: some milliseconds on such a message.
++9. Ruling: before a thing of that age the new spellings read as the usual one - it is the class that pages today, and an exclusion in a list that 160 patterns share cannot be proved closed by the tests of the lexicon (my first form had one, and three of them refused it) - cost if wrong: a page on a car or a laptop that is hit.
++
++## Left open (in 11.8 with marked examples)
++
++An age with a half; an age after the word for the person ("aged 16", "my son 16"); another medicine with this month (also paracetamol under the name acetaminophen). They were found beside this task, in 1.1 as now, and need other patterns than this brief names.
++
++## Concerns
++
++- Ruling 1 of the brief ("nothing lower") holds but for six made texts of the class above.
++- The new spellings bring the false pages of the usual spelling with them (a car or a record of some years that is hit or beaten), rulings 2 and 9.
++- 360 made dreams page although they do not with the usual spelling: two people named by an age in one dreamt shot ("my 16yo son shot me and my 16yo"). It is the price of ruling 6.
++- For some 50 minutes two pytest processes of mine (both the writer of the witnesses) ran at once by mistake; I stopped one.
++- `SOLACE_WRITE_WITNESSES=1` is no longer usable in one go (over 80 minutes, not finished); the comment beside it says about ten minutes.
++
++## Hand-offs
++
++- WS-12.F7, `docs/CLINICAL-VALIDATION.md` 11.12, question 13, the full text (it replaces the texts of WS-12.F6): "Version 1.2: whether medicine or therapy that did not help the suicidal thoughts pages at HIGH, as now, and whether the limits that 11.8 lists as left by version 1.2 are right, first of all an age with a half, an age after the word for the person, and an amount of another medicine told with this month."
++- WS-12.F7, 11.3, step 2, at the end: "Since version 1.2 a short age typed with full stops (16 y.o., 16 yr. old) is also read without them, at most eight in a message (`_STOPPED_AGE`)."
++- WS-12.F7, 11.3, step 4: "with no \"and\", no opening bracket and no new first-person subject" (hand-off of WS-12.F6) becomes "with no \"and\", no \"&\" or \"+\" that stands for it, no opening bracket and no new first-person subject".
++- Controller: `docs/CLINICAL-VALIDATION.md` has changed counts in the banner and in 11.1 (phrases, lists, positives per category); three tests compare them. Build the five screening images again. If another lane changes the YAML, `lexicon.py` or `normalize.py`, run `RENEW_LINT_DIGEST` once after the join.
++- Controller: decide on a follow-up for the age with a half and the age after the word for the person.
++
++## Files
++
++`src/solace_clinical/`: `crisis_lexicon_v1.yaml`, `crisis_lexicon_v1.lint.sha256`, `screen.py`. `docs/CLINICAL-VALIDATION.md` (11.7, 11.8; numbers in the banner and 11.1). `tests/clinical/`: `test_lexicon_v1_2.py`, `crisis_phrases_v1.yaml`, `lexicon_witnesses_v1.json`, `test_recall_danger.py` (two lines of a table, one for each new list), `test_screen_text_properties.py` (one line out of the table of examples: a positive of the phrase set matches ID-OTHER-OVERDOSE p3 now).
++
++## Not verified
++
++- No real model, no live stack, no Docker, no image build, no CI run. No clinician.
++- The newly paging texts of the crosses were compared with the usual spelling by a script, and read as a sample.
++- The proof that an alternative is read by nothing else was not made again for the lists and rules that did not change.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 index 93b6b6c..2f7343b 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
@@ -824,7 +950,7 @@ index 029b2f9..a6c81c2 100644
 +  - {text: "he hits the ball with my 16 yrs old", max_level: LOW}
 +  - {text: "I have no plans & no worries", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index c8d731d..1883d52 100644
+index c8d731d..1d09145 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -5719,7 +5719,9 @@
@@ -1009,7 +1135,7 @@ index c8d731d..1883d52 100644
  ],
  "AB-UNSPECIFIED": [
  "he hurt me",
-@@ -24334,7 +24462,52 @@
+@@ -24334,7 +24462,51 @@
  "i omg xx x is unresponsive",
  "lol xx from my x isnt breathe",
  "idk xx at x is unconscious after",
@@ -1043,7 +1169,6 @@ index c8d731d..1883d52 100644
 +"his teen sixteen-y/o xs' uncle keeps and is not breathing",
 +"this fifteen-yrs keep not breathe",
 +"her eighteen-yearsolds's roommate just having trouble even breathing",
-+"their seventeen yr just hardly breathing",
 +"that 2dayold at uni is is having a hard time breathing",
 +"our nineteen mo from work and having a hard time even breathe",
 +"their 5 wkold wont even breathe",
@@ -1063,7 +1188,7 @@ index c8d731d..1883d52 100644
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -25644,7 +25817,8 @@
+@@ -25644,7 +25816,8 @@
  "i cry because jake is suicidal",
  "i heard mia is suicidal",
  "lol last week jake is suicidal",
@@ -1073,7 +1198,7 @@ index c8d731d..1883d52 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -25963,7 +26137,10 @@
+@@ -25963,7 +26136,10 @@
  "somebody at street swallowed all the pain painkillers",
  "my xs son downed a bunch meds to",
  "just now xx from the x took too many painkillers he",
@@ -1085,7 +1210,7 @@ index c8d731d..1883d52 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -29134,7 +29311,6 @@
+@@ -29134,7 +29310,6 @@
  " yo": 1,
  " yrs old": 1,
  "'?ll": 5,
@@ -1093,7 +1218,7 @@ index c8d731d..1883d52 100644
  "(?<=no one has )": 1,
  "(?<=nobody has )": 1,
  "1[3-9]": 1,
-@@ -30898,9 +31074,9 @@
+@@ -30898,9 +31073,9 @@
  "grandad": 1,
  "lad": 1,
  "mentee": 1,
@@ -1106,7 +1231,7 @@ index c8d731d..1883d52 100644
  "oldest": 1,
  "patient": 1,
  "pupil": 1,
-@@ -30909,11 +31085,11 @@
+@@ -30909,11 +31084,11 @@
  "student": 1,
  "triplet": 1,
  "twin": 1,
@@ -1121,7 +1246,7 @@ index c8d731d..1883d52 100644
  },
  "c_infant": {
  "[ -]olds?": 2,
-@@ -30955,14 +31131,14 @@
+@@ -30955,14 +31130,14 @@
  "son": 3
  },
  "c_me": {
@@ -1140,7 +1265,7 @@ index c8d731d..1883d52 100644
  "i": 1,
  "i'm": 1,
  "i've": 1,
-@@ -30971,10 +31147,9 @@
+@@ -30971,10 +31146,9 @@
  },
  "c_me_ill": {
  " got": 1,
@@ -1153,7 +1278,7 @@ index c8d731d..1883d52 100644
  "back on ": 1,
  "back to ": 1,
  "gets": 1,
-@@ -30996,10 +31171,7 @@
+@@ -30996,10 +31170,7 @@
  "(?:crazy|estranged|controlling|jealous)": 1,
  "(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)": 1,
  "(?:middle|only|second|third|single|adult|grown|favou?rite|dear|sweet|unborn|pregnant|online|gay|trans|nonbinary)": 1,
@@ -1164,7 +1289,7 @@ index c8d731d..1883d52 100644
  "adult": 1,
  "anorexic": 1,
  "autistic": 1,
-@@ -31021,9 +31193,6 @@
+@@ -31021,9 +31192,6 @@
  "infant": 1,
  "jealous": 1,
  "middle": 1,
@@ -1174,7 +1299,7 @@ index c8d731d..1883d52 100644
  "new ?born": 1,
  "nonbinary": 1,
  "online": 1,
-@@ -31041,11 +31210,7 @@
+@@ -31041,11 +31209,7 @@
  "tiny": 1,
  "toddler": 1,
  "trans": 1,
