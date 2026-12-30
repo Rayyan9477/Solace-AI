@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-30 (08:05 UTC): final round landed (`d105c7c`); WS-12.F8 running; first release-gate rehearsal complete, fixes in `w4fix` not landed
+- HEAD `15aad84`. The final round landed as `d105c7c` (01:28 UTC): 21 of 22 fix lanes. WS-12.F8 (ages in other spellings in the crisis word list) is the last lane; its first review asked for changes (2 important, both about how short ages are read); fix round 1 runs since 05:29 UTC (`wf_fd27dda8-662`, worktree `ws12f8`, patch `wip/WS-12.F8.patch`).
+- Release-gate rehearsal, run 1 of `d105c7c` (local Docker, no AWS): complete in 5.6 hours of tests (e2e 2 h 50, deploy 1 h 02). Its faults were in the gate and its tests; six fixes are in `w4fix` (`f7237a5`, `83707e4`, `ed2912e`, `d82cdd7`, `ab374f9`, `7426997`), NOT landed yet.
+- One small real product bug fixed in the same tree: `8030752` (rate limit, `src/solace_security/rate_limit.py`: a count ran into the next minute). Independent review clean (`wf_bb2bf73c-b1a`).
+- Live strict phrase recall after the fix: all 1198 phrases at their level, 20 min 46 s.
+- Ruling: the roster lookups user-service refused in that run (16,704; limit 1000 a minute per caller address) stay as they are; the owner may change it.
+- Next: join WS-12.F8; land everything as one increment; then a complete two-run rehearsal on the landed tree (about 9 to 11 hours of machine time).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-30 (01:30 UTC): the final round landed on the session branch, 21 of 22 fix lanes
 - Tree `c87f12c` of `w4fix`, 406 files. Lanes: WS-13.F10 to F12, WS-03.F8 to F11, WS-08.F6, WS-05.F5, WS-14.F7, WS-17.F3, WS-11.F6 and F7, WS-09.F6 and F7, WS-06.F10, WS-15.F7, WS-01.F6, WS-12.F6 and F7, WS-04.F6.
 - Unit suites 54,935 passed (one red, `test_mvp_008 [.venv/x]`, comes from the linked `.venv` of a worktree; a second red, the client contract, was corrected in `c87f12c`); coverage 88.7, every floor holds. Container groups about 6,200 passed; two reds, both corrected (`2714002`, `c7917da`). Live: strict 149, dev 92; no product fault.

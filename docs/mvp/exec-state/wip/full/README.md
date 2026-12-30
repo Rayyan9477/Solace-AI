@@ -1,8 +1,8 @@
-# Self-contained patches, saved 2026-12-30 08:00 UTC
+# Self-contained patches, saved 2026-12-30 09:05 UTC
 
 Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed. A patch in this folder that the table does not name belongs to a lane that landed with W4 (514cabe) or before: never apply it.
 
 | Worktree | Base (on the pushed branch) | Lines |
 |---|---|---|
 | w4fix | fc6fe8556 | 64415 |
-| ws12f8 | 00e487094 | 45737 |
+| ws12f8 | 00e487094 | 45741 |

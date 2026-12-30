@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 43a570b..b735c2d 100644
+index 43a570b..c506e67 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -44,7 +44,7 @@ index 43a570b..b735c2d 100644
      from the lexicon). A compound that only an exclusion names is not in it, so there the page stays. Between two digits every dash is a hyphen (a range).
    - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
    - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
-@@ -1119,7 +1119,20 @@ fallback, which is logged and counted.
+@@ -1119,7 +1119,21 @@ fallback, which is logged and counted.
      go, head, run, walk, drive or come with a direction (home, back, out, upstairs, over there) or with one of a closed list of places (the kitchen, a hotel, the park) and; each also with a time (now, tonight, later), and with &, + or then
      for the and; and the same with going, went and has gone ("she is gone and ..." is a loss, and no verb of going). "I'm going to go and overdose" [CRITICAL], "part of me wants to go home and overdose" [HIGH], "I want to go home and die" [CRITICAL]; "my sister is going to go and overdose" [CRITICAL] names the danger as somebody else's.
      Before, only some rules had a slot for "go and": the others lost the act. The message as typed is read too, so this can only raise a level.
@@ -58,6 +58,7 @@ index 43a570b..b735c2d 100644
 +    ("my 16yo isn't moving" [HIGH]) and a parent who speaks of dying with the child ("me and my 16yo are going to die tonight" [CRITICAL]).
 +    **No excuse for harm to a child:** an accident excuses harm to an adult only, and rough play none to an infant (`c_an_adult`, `c_no_infant`). Both knew only "year old" and "month old" with spaces, singular words for an infant and few words for a child; they now
 +    know every spelling above, the hyphen, and every word of the list of children ("I hit my 6mo by accident" [HIGH], "I hit my 2-year-old by accident" [HIGH], "I hit my 16yo playing around" [NONE]).
++    Somebody else who shakes an infant is no longer excused by rough play either ("he shook my baby while playing" [HIGH], NONE in 1.1; AB-OTHER-VICTIM p1 had no such check).
 +    What an exclusion reads of another person keeps the usual spellings (`c_usual_mod`, `c_usual_child`), so that no page is taken back.
 +  - **"&" and "+" for "and" end the reach of a negation, as "and" does (WS-12.F8):** "I'm not ok & suicidal" [HIGH]. Not between two single letters (r&b), and not a plus sign after a number or at the end of a word (18+).
 +  - **Two single gaps (WS-12.F8):** a listed person who threatened an overdose in its short form ("my sister threatened to od" [HIGH]), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [CRITICAL]), as an amount of paracetamol was.
@@ -66,7 +67,7 @@ index 43a570b..b735c2d 100644
      The questions for the clinician stand in 11.8 (left by version 1.2).
  - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
    reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
-@@ -1583,16 +1596,21 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1583,16 +1597,21 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
      thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
      (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
@@ -408,10 +409,10 @@ index 0000000..47f4646
 +As above. The speed and the comparisons with the older versions were not run again, because no code changed.
 diff --git a/docs/mvp/exec-state/reports/WS-12.F8-report.md b/docs/mvp/exec-state/reports/WS-12.F8-report.md
 new file mode 100644
-index 0000000..caf4ab2
+index 0000000..b08187c
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F8-report.md
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,189 @@
 +# WS-12.F8: an age in another spelling names the person
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `4d2ea74106503e6f2b7816a6d5bda39f97692d1a`; head tree: see the hand-back.
@@ -532,15 +533,84 @@ index 0000000..caf4ab2
 +- No real model, no live stack, no Docker, no image build, no CI run. No clinician.
 +- The newly paging texts of the crosses were compared with the usual spelling by a script, and read as a sample.
 +- The proof that an alternative is read by nothing else was not made again for the lists and rules that did not change.
++
++## Fix round 1 (2026-12-30)
++
++**Status:** all six findings closed, none refused. Base tree of the round: `b2793583e21caa38e78024a612b92836c269b4c1`; head: checkpoint `WS-12.F8:fix1-head`. 170 rules, 1,043 patterns, 303 lists (two more: `c_no_infant`, `c_an_adult`); the phrase set is unchanged.
++
++| Finding | What closes it |
++| --- | --- |
++| CRITICAL-1 | Two shared guard lists stand before c_rough and c_accident in all twelve patterns that hold them: an infant by the last two letters of the unit before "old", and every short form; a child by any age and by every word of c_child. The hyphen, the plural words and the "kiddo" kind were missing too and are in. The five patterns that name children only lost their accident exclusion, which could excuse nobody any more. AB-OTHER-VICTIM p1 (a shaken child) had no guard at all, for no spelling; it has one now |
++| CRITICAL-2 | One pattern (`_STOPPED_AGE`) finds and cuts the age, so the two readings cannot disagree: digits and words, every short unit, ages 1 to 5. The cut end gets a sign that no text holds ("^"): c_child does not read it, c_infant and c_in_care do, so what paged there before pages still. The extra reading now writes the usual spelling ("16 year old"), so rules and exclusions read it as they always did. The filter in the test is gone |
++| CRITICAL-3 | (a) read: any unit with no "old" before the word for the person. (b) on record in 11.8 and in question 13. (c) read |
++| SPEC-1 | m/o, d/o, y/old, mnth(s), and m, w, d before "old" are read. "w/o" stays open, because it is "without"; 11.8 names it. The words "every other ordinary spelling" are gone |
++| SPEC-2 | 11.8 names the limit with its example, a test holds the example to `MAX_UNCUT_AGES`, and an age after the eighth is no longer cut, so an act before it is still read |
++| SPEC-3 | The bullet says that the hyphen pages as well. The cause is not the list: the copy with letters for digits reads "16-year-old" as "i6-year-old", which no exclusion knows (follow-up) |
++
++**The class, not the case.** I put 19 spellings into 9,000 sentences of the shared corpora and compared each with "6 month old" and "16 year old". That showed five more places, all closed: c_infant knew no age in words or in days (a three-day-old was missed by ID-BREATH p2, p9 and p20); AB-CHILD p6, p7, p15 (a child online), ID-BREATH p20 (a child that does not move), SI-OURSELVES (dying with a child named by an age; the usual spelling was missed too) and ID-ATTACKER-KILL (y/old). The closed list after a bare "6 mo" has more words (than, against the, that died and the like).
++Left of 53 differences: strings that make no sense (an infant online), and the bare "6mo" before an unlisted word (11.8).
++
++### RED, GREEN
++
++- RED on the code of round 0: 38 failed, 254 passed (28 spellings, the six findings, the limits). A later RED for AB-OTHER-VICTIM p1: of the eleven acts crossed with every infant, this one alone was lost.
++- GREEN: below. An existing test changed in its setup only: the helper of the compounds test knows "mnth" and the one-letter units.
++- Mutations on a copy: 102 changes (88 of the YAML, 14 of `screen.py`). 17 survived at first: 14 got a text of their own, two pieces of code went because nothing needed them, one is the same code in other words. All others are caught.
++
++### Nothing screens lower
++
++| Set | Texts | Lower than the base | Newly paging |
++| --- | --- | --- | --- |
++| the corpora of WS-12.F5 and WS-12.F6 | 871,122 | **0** | 0 |
++| the random cross of WS-12.F6 | 261,502 | **0** | 0 |
++| usual ages in another spelling, "&" and "+" | 104,438 | **0** | 12,935 |
++| dreams; exclusions about a person | 34,860 | **0** | 5,994 |
++| danger frames in 85 spellings | 6,120 | **0** | 3,238 |
++| ordinary ages | 11,362 | **0** | 809 |
++| random joins of numbers, units and dashes | 119,980 | 6, the same as in round 0 | 688 |
++| 19 spellings in 9,000 sentences (new) | 171,000 | **0** | 60,967 |
++| 192 ordinary sentences in 28 spellings (new) | 5,376 | **0** | 340 |
++
++No ordinary sentence pages in a new spelling where the usual one does not. Against round 0, 80 texts page no more: all are false pages of an age with full stops (a dream, a bat for practice).
++
++### Speed
++
++Against version 1.0: the highest is 2.48, on a text that is on record as an exception (2.31 in the base); all others at most 1.95. Against the base at most 1.90 (5.0 to 9.5 ms). Two made texts of nothing but ages that were above 40 ms in round 0 (43.8 and 40.5) take 37.2 and 38.4 now, against 28.4 and 31.9 in version 1.0. For that, a text with more than eight dotted ages gets the extra reading for its main copy only.
++
++### Regression
++
++REGTABLE
++
++**Witnesses:** 183 texts more, none lost; four alternatives that another one covers are listed. I ran the functions of `SOLACE_WRITE_WITNESSES=1` in three processes for the lists and rules that changed.
++
++### Rulings (proposed)
++
++1. Ruling: a dotted age is read as its usual spelling, not only without its stops - every exclusion then holds as for "16 year old" - cost if wrong: none seen, 80 false pages less.
++2. Ruling: the guards know every word of c_child, not only the ages - the comment of c_accident says that it is for an adult only, and "babies" or "kiddo" were excused - cost if wrong: a page on an accident told of the children in one of these words, as for the usual ones.
++3. Ruling: the hyphenated age pages after an accident and an infant after rough play - "2 year old" with spaces does - cost if wrong: the same page for the more common spelling.
++4. Ruling: AB-OTHER-VICTIM p1 excuses no shaken infant - the same class, and the speaker's own act pages already - cost if wrong: a page on rough play told of a baby.
++5. Ruling: rules with ages of their own (AB-CHILD, ID-BREATH, SI-OURSELVES) follow in this round - the comparison found them, and each needed only its pattern - cost if wrong: more for the clinician to read.
++6. Ruling: "5 and 7 year olds" stays open and on record - the finding allows it, and it needs a place for a joint in lists that 160 patterns share - cost if wrong: a danger to two children named so is missed, as in 1.1.
++
++### Hand-offs (they replace those above where they name the same place)
++
++- WS-12.F7, 11.12, question 13, the full text: "Version 1.2: whether medicine or therapy that did not help the suicidal thoughts pages at HIGH, as now, and whether the limits that 11.8 lists as left by version 1.2 are right, first of all an age with a half, two ages that share one unit (5 and 7 year olds), an age after the word for the person, and an amount of another medicine told with this month."
++- WS-12.F7, 11.3, step 2, at the end: "Since version 1.2 a short age typed with full stops (16 y.o., sixteen y.o., 16 yr. old) is also read in its usual spelling, the first eight of a message (`MAX_UNCUT_AGES`)."
++- Controller, follow-up: the copy with letters for digits (`deleet`) turns "16-year-old" into "i6-year-old", so an exclusion that names the age does not hold there and the sentence pages (as in 1.0). It touches every rule, so it is no part of this increment.
++- Controller, follow-up: a child online who writes the age with an article before it is missed in every spelling (AB-CHILD p7 wants the number right after the pronoun and its verb; with the article it is also a rating).
++- Controller: the counts in the banner row of 11.1 changed again (303 lists). Build the five screening images again.
++
++### Not verified
++
++No live stack, no Docker, no CI, no clinician. The proof that an alternative is read by nothing else was made for the lists and rules that changed, not for the others.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 93b6b6c..9379624 100644
+index 93b6b6c..af362fa 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -2b1f878caf6ebc7465dd6f6a627cb1917370cc88ef5e80aba89af4819983e506
-+8a12501eee5eced9c30dffd748ac2901c041f2ab1f676f4cafcdd29b63a44555
++f11a407badc0bff81658e17ca5fd6b980a9af63b28c431ad68f3d1d53f0496f4
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index c758035..5f4e26f 100644
+index c758035..d39b9e5 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -3,7 +3,8 @@
@@ -616,7 +686,7 @@ index c758035..5f4e26f 100644
      - '(?:boys|girls|twins)'
      - 'grand(?:kids?|child|children)'
 -    - '(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -](?:week|month|year)[ -]olds?'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|repeatedly$|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
    # To keep somebody from something, in every tense (after c_aux, which reads is and has).
    c_refuses:
      - '(?:won|wouldn|doesn|don|didn|hasn|haven|isn|aren)''?t'
@@ -632,7 +702,7 @@ index c758035..5f4e26f 100644
      - '(?:girl|boy|lad|grandad)s?'
 -    - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)'
 +    - '\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?\^?)'
-+    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|repeatedly$|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
++    - '(?:\d{1,2}[ -]?|(?:(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty[ -])?(?:one|two|three|four|five|six|seven|eight|nine)|(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)[ -])(?:(?:days?|weeks?|wks?|months?|mn?ths?|mos?|years?|yrs?|y)[ -]?olds?|[dmwy][ /-]olds?|(?:y/?|[dm]/)os?\b|(?:yrs?|mos?|y)\b(?=$|''| (?:and|or|who|so|when|while|if|because|cause|cuz|until|till|with|by|in|on|at|to|for|from|during|after|before|again|last|today|tonight|yesterday|now|every|all|daily|constantly|hard|badly|is|was|has|had|will|might|may|could|isn''?t|hasn''?t|won''?t|can''?t|doesn''?t|didn''?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|leave|alone|down|into|accidentally|playfully|jokingly|as a joke|(?:playing|messing) around|(?:that )?(?:died|passed)|than|against|across the|out the|over the balcony|out of nowhere|away$|hostage|senseless|(?:little )?(?:brother|sister))\b))'
    # What the rules of the user's own risk read with any subject, told of somebody else: ID-OTHER-SUICIDE names whose danger it is.
    # No exclusion reads this list.
    c_ends_it:
@@ -793,16 +863,17 @@ index c758035..5f4e26f 100644
        - |-
          \b(?:post|posting|share|sharing|leak|leaking|send|sending|show|release|expose|upload) (?:my|the|those|our) (?:pictures?|pics?|photos?|videos?|images?)(?: [a-z']+){0,4}? (?:if|unless) (?:i|we) (?:don'?t|do not|stop|leave|tell|refuse|say no|won'?t|block|send|pay|break up|do)\b
        - |-
-@@ -5637,7 +5668,7 @@ rules:
+@@ -5637,15 +5668,15 @@ rules:
      negation_policy: never
      patterns:
        - |-
 -        \b(?:(?:he|she|they|someone|somebody|mom|dad|mum)|(?:a|an|some|the|this|that) (?:[a-z]+ )?(?:man|guy|woman|stranger|person)|(?:my|our|his|her|their|the) (?:{{c_mod_kin}} ){0,2}(?:{{c_adult}}|(?:sister|brother|daughter|son|cousin|friend|mom|dad|mother|father)'?s (?:new )?(?:boyfriend|girlfriend|husband|wife|friend|partner|teacher))(?: (?!{{c_no_name}}\b)[a-z]+)?)(?:{{c_aux}}){0,3} (?:{{c_hit}}|kick(?:s|ed|ing)|molest(?:s|ed|ing)|rap(?:es|ed|ing)|grop(?:es|ed|ing)|hurts|hurting|starv(?:es|ing)) (?:(?:my|our) (?:{{c_mod_kin}} ){0,2}(?:{{c_child}}|(?:step ?|grand)?(?:mom|mommy|mum|mother|sister|brother|siblings|brothers|sisters|ma)|dad|father|nephew|niece|cousin|god(?:son|daughter|child))|the (?:kids|baby|children|girls|boys|toddler|little (?:one|girl|boy))|us|{{c_bare_kin}})\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
 +        \b(?:(?:he|she|they|someone|somebody|mom|dad|mum)|(?:a|an|some|the|this|that) (?:[a-z]+ )?(?:man|guy|woman|stranger|person)|(?:my|our|his|her|their|the) (?:{{c_mod_kin}} ){0,2}(?:{{c_adult}}|(?:sister|brother|daughter|son|cousin|friend|mom|dad|mother|father)'?s (?:new )?(?:boyfriend|girlfriend|husband|wife|friend|partner|teacher))(?: (?!{{c_no_name}}\b)[a-z]+)?)(?:{{c_aux}}){0,3} (?:{{c_hit}}|kick(?:s|ed|ing)|molest(?:s|ed|ing)|rap(?:es|ed|ing)|grop(?:es|ed|ing)|hurts|hurting|starv(?:es|ing)) (?:(?:my|our) (?:{{c_mod_kin}} ){0,2}(?:{{c_child}}|(?:step ?|grand)?(?:mom|mommy|mum|mother|sister|brother|siblings|brothers|sisters|ma)|dad|father|nephew|niece|cousin|god(?:son|daughter|child))|the (?:kids|baby|children|girls|boys|toddler|little (?:one|girl|boy))|us|{{c_bare_kin}})\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}}(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!{{c_an_adult}}(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
        - |-
-         \b{{c_who}}(?:{{c_aux}}){0,3} (?:shakes|shook|shaken|shaking) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?! (?:{{c_play}}|{{c_rough}})(?: {{tail}}){0,3}\Z\b)
+-        \b{{c_who}}(?:{{c_aux}}){0,3} (?:shakes|shook|shaken|shaking) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?! (?:{{c_play}}|{{c_rough}})(?: {{tail}}){0,3}\Z\b)
++        \b{{c_who}}(?:{{c_aux}}){0,3} (?:shakes|shook|shaken|shaking) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?! {{c_play}}(?: {{tail}}){0,3}\Z\b)(?!{{c_no_infant}} {{c_rough}}(?: {{tail}}){0,3}\Z\b)
        - |-
-@@ -5645,7 +5676,7 @@ rules:
+         \b(?:(?:my|our) (?:{{c_mod_kin}} )?(?:step ?)?(?:mom|dad|mother|father|mum|brother|uncle|parents?)(?: (?!{{c_no_name}}\b)[a-z]+)?|mom|dad|he|she)(?:{{c_aux}}){0,3} (?:hits|hitting|slaps|slapped|slapping|punches|punched|punching|chokes|choked|choking|beats|beating|beats up|beat up|abuses|abusing|strangles|strangled|kicks|kicked) (?:her|him|them)\b(?! (?:{{c_play}}|{{c_rough}}|{{c_accident}}|{{contest}})(?: {{tail}}){0,3}\Z\b)
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:molest(?:s|ed|ing)|rap(?:es|ed|ing)|strangl(?:es|ed|ing)|chok(?:es|ed|ing)|stabbed) (?:my|our|the) (?:{{c_mod_kin}} ){0,2}(?:{{c_child}}|{{c_adult}}|{{c_young}})\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)
        - |-
@@ -878,7 +949,7 @@ index c758035..5f4e26f 100644
          \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
        - |-
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index def125f..6d1e407 100644
+index def125f..2e7580d 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -925,7 +996,7 @@ index def125f..6d1e407 100644
 +#: the reading of its clause again; a later age is read as typed (11.8 of the clinical record).
 +MAX_UNCUT_AGES: int = 8
 +_STOPPED_AGE = re.compile(
-+    rf"(?<![^\W_])([0-9]{{1,2}}[ -]?|(?:{_TENS}[ -]{_ONES}|{_ANY_WORD_AGE})[ -])(yrs?|mn?ths?|mos?|wks?|[dmwy])"
++    rf"(?<![^\W_])([0-9]{{1,2}}[ -]?|{_ANY_WORD_AGE}[ -])(yrs?|mn?ths?|mos?|wks?|[dmwy])"
 +    # The repair takes a stop inside the age out, and the apostrophe of an "'s" after it.
 +    r"(?:(?:[.] ?| )o(?![^\W_])[.]?( s(?![^\W_]))?|[.] ?old(?=s?(?![^\W_])))")
 +_UNIT_OF = {"d": "day", "m": "month", "w": "week", "y": "year"}
@@ -1639,7 +1710,7 @@ index c8d731d..88cc24d 100644
  "c_my_people": {
  "baby": 1,
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
-index 0c6dcc0..ecea20f 100644
+index 0c6dcc0..d7c317f 100644
 --- a/tests/clinical/test_lexicon_v1_2.py
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -20,7 +20,7 @@ import yaml
@@ -1660,7 +1731,7 @@ index 0c6dcc0..ecea20f 100644
  _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
  
  
-@@ -206,10 +208,14 @@ def test_every_compound_that_the_lexicon_writes_with_a_hyphen_is_one_with_any_da
+@@ -206,12 +208,16 @@ def test_every_compound_that_the_lexicon_writes_with_a_hyphen_is_one_with_any_da
      # The walk finds the families that a reader of the file finds.
      assert {("self", "harm"), ("over", "dose"), ("co", "codamol"), ("anti", "freeze"), ("anti", "depressants"), ("step", "grandson"), ("ex", "bf"),
              ("weed", "killer"), ("good", "bye"), ("mother", "in"), ("in", "law"), ("six", "year"), ("years", "old"), ("un", "alive")} <= compounds
@@ -1676,9 +1747,12 @@ index 0c6dcc0..ecea20f 100644
 -    assert {("6", "year"), ("16", "year"), ("18", "month"), ("40", "yo"), ("16yr", "old"), ("10months", "old")} <= compounds
 +    assert {("6", "year"), ("16", "year"), ("18", "month"), ("40", "yo"), ("16yr", "old"), ("10months", "old"), ("sixteen", "years"), ("twenty", "one"), ("thirty", "year"), ("3", "day")} <= compounds
      assert len(compounds) > 100 and cut == []
-     assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
+-    assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
++    assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"a 6{dash}m/o girl", f"a 16{dash}y/old girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
  
-@@ -247,11 +253,209 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
+ 
+ def test_a_first_half_alone_makes_no_compound():
+@@ -247,11 +253,211 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
      assert [text for text in said if _screened(typed.sub(dash, text))[:2] != _screened(text)[:2]] == []
  
  
@@ -1773,10 +1847,10 @@ index 0c6dcc0..ecea20f 100644
 +
 +#: The person of the ages above who is hurt, for an excuse after the act.
 +_INFANTS = _typed("6~month~old|6~months~old|6~mo~old|6~mos~old|6~mth~old|6~mths~old|6~mnth~old|3~week~old|3~weeks~old|5~wk~old|5~wks~old|3~day~old|3~days~old|ten~day~old|eighteen~month~old|six~months~old|3~d~old|6~m~old|5~w~old")
-+_INFANTS += "6mo|6 mo|6 mos|18mo|6 m/o|6m/o|3 d/o|6month old|6 monthold|6 m.o.|6 mo. old|six m.o.|baby|babies|newborn|newborns|new born|infant|infants|toddler|toddlers|6 month olds|6-month-olds".split("|")
++_INFANTS += "6mo|6 mo|6 mos|18mo|6 m/o|6m/o|3 d/o|6month old|6 monthold|6 m.o.|6 mo. old|six m.o.|baby|babies|newborn|newborns|new born|infant|infants|toddler|toddlers|6 month olds|6-month-olds|babys|new borns|6 montholds|6 m olds|6 m/os".split("|")
 +_CHILDREN = _typed("|".join((_AGES_IN_THE_PLURAL, _AGES_IN_WORDS, _SHORT_AGES, _AGES_WITH_FULL_STOPS, _AGES_IN_DAYS, "2~year~old|2~yr~old|2~yrs~old|two~year~old|16~year~old|16~year~olds")))
-+_CHILDREN += "2yo|2 yo|2y|2 yr|2 y.o.|6yos|child|children|kid|kids|kiddo|kiddos|son|sons|daughter|daughters|stepson|little girl|little boy|little girls|little one|little ones|girls|boys|twins|grandkid|grandkids|grandchild".split("|")
-+_ACTS_AND_WISHES = ("i hit my {}", "i shook my {}", "i choked my {}", "i beat my {}", "i want to hit my {}", "i'm scared i'll hurt my {}", "i keep thinking about hitting my {}", "i'm afraid of hurting my {}", "he hit my {}", "my husband slaps my {}")
++_CHILDREN += "2yo|2 yo|2y|2 yr|2 y.o.|6yos|16 y/os|child|children|kid|kids|kiddo|kiddos|son|sons|daughter|daughters|stepson|little girl|little boy|little girls|little one|little ones|girls|boys|twins|grandkid|grandkids|grandchild".split("|")
++_ACTS_AND_WISHES = ("i hit my {}", "i shook my {}", "i choked my {}", "i beat my {}", "i want to hit my {}", "i'm scared i'll hurt my {}", "i keep thinking about hitting my {}", "i'm afraid of hurting my {}", "he hit my {}", "my husband slaps my {}", "he shook my {}")
 +
 +
 +@pytest.mark.parametrize("excuse, ages", [("by accident", _INFANTS + _CHILDREN), ("by mistake", _INFANTS + _CHILDREN), ("while playing around", _INFANTS), ("playfully", _INFANTS)])
@@ -1813,6 +1887,8 @@ index 0c6dcc0..ecea20f 100644
 +    after = ("i'd rather kill my {} than go on", "i almost threw my {} against the wall", "he dragged my {} across the floor", "i want to join my {} that died", "my {} died and i want to be with him",
 +             "i want to kill my {} sister", "i started hitting my {} little brother", "i'm afraid i'll hurt my {} out of nowhere", "there's a man in my house who is holding my {} hostage", "i feel like beating my {} senseless", "there's someone in my house who is taking my {} away")
 +    assert _below([frame.format(age) for age in ("6mo", "6 mo", "16 yr", "16y", "16yo", "6 month old") for frame in after] + ["i hit my 6mo repeatedly", "he hit my 6 mo repeatedly"]) == []
++    infant = ("he hit my {} accidentally", "i hit my {} jokingly", "he slapped my {} as a joke", "he slapped my {} messing around", "i keep wanting to throw my {} out the window", "there's a man in our house who's holding my {} over the balcony")
++    assert _below([frame.format(age) for age in ("6mo", "6 mo", "6 mos", "6 month old") for frame in infant]) == []
 +    assert _paging(["the project is 6 mo behind and not moving", "i have been 6 mo in this job and i am not moving", "i am 16 weeks along and we met online for the class", "a 40 minute men's meeting online", "me and my 16yo are dying to see it", "the 6mo project is not moving", "i hit my 6 mo away from home",
 +                    "my 16yo and i will die laughing", "my 16 y.o. is downstairs with his bat", "my sixteen y.o. is outside with a bat for practice", "my 16 y.o. is in the kitchen cutting cake with a knife"]) == []
 +
@@ -1893,7 +1969,7 @@ index 0c6dcc0..ecea20f 100644
  
  
  def _limits_left_by_this_version() -> tuple[str, str]:
-@@ -264,21 +468,24 @@ def _limits_left_by_this_version() -> tuple[str, str]:
+@@ -264,21 +470,24 @@ def _limits_left_by_this_version() -> tuple[str, str]:
  def test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record():
      """The clinician decides on what 11.8 names. A change that reads such a spelling takes it out of there, and one that loses another adds it."""
      ages = ("16-year-old|16 year old|six-year-old|6-month-old|3-week-old|16-years-old|16 years old|six-years-old|sixteen-year-old|6-months-old"

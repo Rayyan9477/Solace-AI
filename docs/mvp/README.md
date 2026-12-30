@@ -6,13 +6,14 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-30 01:30 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
+*Edit this section by hand when the phase changes. Last updated 2026-12-30 08:05 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
 
-- **Phase:** W0 to W5 and 21 of the 22 fix lanes of the final round are on the branch `claude/sleepy-bell-1va8qc`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
-- **Evidence:** unit suites 54,935 passed, coverage 88.7 with every floor; container groups about 6,200 passed; live strict 149 and dev 92 passed.
-- **Running (1):** WS-12.F8 (ages in other spellings in the crisis word list), an increment.
-- **Then:** the crisis parts live once more, and a rehearsal of the release gate on local Docker.
-- **Owner only:** WS-05.19 (AWS); WS-12.13 and the removal half of WS-03.15 (X-17); X-05; X-06; X-15 and X-04 after the launch.
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. The final round landed as `d105c7c` (01:28 UTC). HEAD is `15aad84`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
+- **Running:** WS-12.F8 (ages in other spellings in the crisis word list; fix round 1 since 05:29 UTC). It is the last lane; it follows as an increment.
+- **Release-gate rehearsal:** run 1 of `d105c7c` completed (5.6 hours of tests). Its faults were in the gate and its tests. Six fixes are in `w4fix`, not landed yet. One small real product bug was fixed (rate limit: a count ran into the next minute; review clean). Live strict phrase recall after the fix: all 1198 phrases at their level.
+- **Next:** join WS-12.F8; land everything as one increment; then a complete two-run rehearsal on the landed tree (about 9 to 11 hours).
+- **Weekly usage limit:** the lanes stopped from about 01:00 to 02:00 UTC on 2026-12-29 and resumed at 10:27 UTC; nothing was lost.
+- **Owner only:** WS-05.19 (AWS); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
 
 ## Progress
 
