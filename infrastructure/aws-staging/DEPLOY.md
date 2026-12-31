@@ -53,7 +53,7 @@ window only.
 | 5 | `models`, choose one, put its two lines into the settings file (`models --profile-id <id>`), then `models --try <id> --apply` (section 0.4) | the admin profile with the right to subscribe to a model (X-08) |
 | 6 | `stack host`; confirm the mail of SNS; `status` until every alarm of the host says `OK` (sections 2 and 4) | steps 3 and 5 |
 | 7 | `stack watch`; confirm its mail too (section 3). Its three alarms may mail once now and say `ALARM` until step 11, because no heartbeat comes yet: do not wait for them | the admin profile, step 6: the budget has to count from the first day of the host |
-| 8 | `preflight --for gate`, then `.\scripts\test\release_gate.ps1 -Rev <commit> -Environment production` (section 0.5) | step 6 and no secret; the stack does not run on the host; the workstation stays awake (up to 24 hours; -TimeoutHours allows up to 48) |
+| 8 | `preflight --for gate`, then `.\scripts\test\release_gate.ps1 -Rev <commit> -Environment production` (section 0.5) | step 6 and no secret; the stack does not run on the host; the workstation stays awake (up to 24 hours; -TimeoutHours allows up to 48; the rehearsal took 13) |
 | 9 | Two custodians make their keys; then the environment's key and the SOPS file in `secrets-shell` ([secrets runbook](../../docs/runbooks/secrets.md)); then `smtp-credentials` | the custodians (X-07), step 4, the login of the alert relay |
 | 10 | Commit the encrypted file, `preflight --for ship`, then `ship --rev <commit>` (section 5) | steps 6 and 9 |
 | 11 | `preflight --for start`, then `session`; on the host `sudo -i`, then `unlock` and `first-start` (section 6) | step 10, the age key of the environment, DNS records that work |

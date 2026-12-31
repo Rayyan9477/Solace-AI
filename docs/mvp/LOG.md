@@ -11,6 +11,13 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-31 (15:50 UTC): release-gate rehearsal finished; not passed; the one failure was a test fault, fixed in `fff8a3e`
+- Two runs on `a9cbaa4` under production settings, 13 hours: 63,882 tests in each run; 63 skipped (all excused); the same single failure in both, `test_the_results_in_the_release_folder_are_no_file_of_the_release`. The fault was in the test (its sample file was named `code.py`, so Python wrote a `__pycache__` into the sample folder and the test counted it), not in the gate or the product. Fixed in `fff8a3e`; 220 tests of that file pass in a fresh archive of the newer commit.
+- The tool said "REHEARSAL NOT ok" for that reason. No rehearsal has said "ok"; the gate and the rehearsal are not recorded as passed.
+- `TIMEOUT_HOURS` stays 24 (13 hours measured on 4 cores). The binding gate on AWS (WS-05.19) still waits for the owner (X-01, X-07).
+- Cleanup done: images removed by tag, one test container, anonymous volumes, the release folder. Follow-up (minor, no data): every live stack leaves four empty anonymous volumes behind although it goes down with `-v`.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-31 (02:45 UTC): WS-12.F8 finished; final increment `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) with the release-gate fixes and `8030752`; two-run rehearsal next
 - WS-12.F8 (ages in the crisis word list; last of 22 lanes) finished after three fix rounds; the controller closed the last finding (milestone rule in `src/solace_clinical/screen.py`) with two reviews of its own; all findings closed. Joined into `w4fix` with the texts of WS-12.F7 hand-off 1 and the WS-12.F8 hand-offs.
 - Lands as one increment, commit `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) (about 02:45 UTC), with the six release-gate fixes and the rate-limit fix `8030752`. Nothing in `wip/` or `pending/` is left to land.
