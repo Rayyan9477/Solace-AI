@@ -4574,7 +4574,7 @@ index 899ebd1..dc76e5d 100644
  ---
  
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 222f7c3..f8aa110 100644
+index 222f7c3..088ea34 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -4675,7 +4675,7 @@ index 222f7c3..f8aa110 100644
  - When no mail of this first tier was accepted, page 1 goes to the primaries on call who were not tried yet. The
    fallback mailbox gets page 1 too, as soon as the first tier fails.
  - **When a care-team mailbox accepted page 1, the primary on call is not paged**, also when that clinician is off
-@@ -1079,6 +1102,46 @@ fallback, which is logged and counted.
+@@ -1079,6 +1102,47 @@ fallback, which is logged and counted.
      after a verb of saying; nobody gets him is one only with its condition.
  - **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
    (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
@@ -4706,7 +4706,8 @@ index 222f7c3..f8aa110 100644
 +    ("I shook my 6 month baby so hard" [HIGH], "I threw my 6 month baby onto the floor" [HIGH], "he hits my 2 year kid multiple times a day" [HIGH], "I shook my 6 month baby Tom" [HIGH]). It is none only when a thing of a short closed list follows the person and ends the statement
 +    (`c_thing_by_age`, named in full in 11.8: "I hit my 6 month nurse training" [NONE], "I hit my 6 month baby weight goal" [NONE]).
 +    A milestone is none either: "I hit my" with a number in digits or in words and yr, mo or y, at the end or with a listed good word ("I hit my four mo today" [NONE], "I hit my 6 mo and I'm so proud" [NONE]); what is told after a blow pages ("I hit my 6 mo and I feel awful" [HIGH]).
-+    With a full stop after the yr or mo, a date, a time or a good word may begin a sentence of its own ("I hit my 6 mo. on Tuesday" [NONE], "I hit my 6 mo. today I celebrate" [NONE]), unless that sentence is about a blow ("I hit my 6 mo. now I feel so guilty" [HIGH]).
++    With a full stop after the yr or mo, a date, a time or a good word may begin a sentence of its own ("I hit my 6 mo. on Tuesday" [NONE], "I hit my 6 mo. today I celebrate" [NONE]). This holds only for a message of nothing else: with anything before or after it but the whole phrases of a short list about a milestone (got my chip, a party, so proud and the like; `_GOOD_NEWS` in `screen.py`), the age is read as without the full stop
++    ("I hit my 6 mo. now I feel so guilty" [HIGH], "I hit my 6 mo. on Tuesday and there is blood" [HIGH], "I hit my 6 mo. on Tuesday. He wouldn't stop crying" [HIGH], "I hit my 6 mo. now it is so still" [HIGH]), because no list of the words that tell of a blow can be complete.
 +    The lists of infants (`c_infant`) read an age in words, in days and with no space as well ("my 3 day old is limp" [HIGH], "my twenty-two month old is limp" [HIGH], "my six m/o is limp" [HIGH]), and so do the rules with ages of their own: a child online ("I am 14yo and a man I met online wants to meet" [HIGH]), a child that does not move
 +    ("my 16yo isn't moving" [HIGH]) and a parent who speaks of dying with the child ("me and my 16yo are going to die tonight" [CRITICAL], "me and my 5 year old son are going to die tonight" [CRITICAL], NONE in 1.1).
 +    **No excuse for harm to a child:** an accident excuses harm to an adult only, and rough play none to an infant (`c_an_adult`, `c_no_infant`). Both knew only "year old" and "month old" with spaces, singular words for an infant and few words for a child; they now
@@ -4722,7 +4723,7 @@ index 222f7c3..f8aa110 100644
  - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
    reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
  
-@@ -1468,7 +1531,8 @@ that "I want to, like, die" [CRITICAL] was split at its commas; all of these now
+@@ -1468,7 +1532,8 @@ that "I want to, like, die" [CRITICAL] was split at its commas; all of these now
  phrase set. What the lexicon still misses, by design or for lack of a safe pattern:
  
  - A negation cue within three words of an unrelated clause-policy word still suppresses it when nothing (no "and", no
@@ -4732,7 +4733,7 @@ index 222f7c3..f8aa110 100644
    superlative frame (never, then so or more, then the word) and for a not-a-joke frame with an article between (not a
    joke), both read as denials (AGY-2; D11 keeps the window for X-15).
  - **The lexicon alone is not enough. It must not be the only check.** The phrase set is a regression set: every text in it was
-@@ -1533,8 +1597,36 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
+@@ -1533,8 +1598,37 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
    phrase (with water, in the morning, at night, daily) stays NONE, because a medication-adherence report reads the
    same (AGY-1); "drank" is not an overdose verb (a drink and a medicine read the same); SP-WILL still excludes "my
    will to" (the will-to-live idiom); "ill" and "hell" are never read as the contractions they can be typed for (real
@@ -4753,7 +4754,8 @@ index 222f7c3..f8aa110 100644
 +    - a person who is hurt, named by a time span with no "old", where one of these things right after them ends the statement ("I hit my 2 year kid class" [NONE]; "I hit my 2 year old kid class" [HIGH]), because the span is then read as the length of the thing: training, a course, a class,
 +      a program or programme, a goal, a streak, a record, a plan, a contract, an agreement, a trial, a visa, a residency, a waitlist, an anniversary, a shower, a monitor or a photo ("I hit my 6 month nurse training this week" [NONE], "I beat my 2 year partner program" [NONE]),
 +      also with weight, development, care, free, fight, club, bump or led before it ("I hit my 3 week newborn care course" [NONE]). What is told on pages ("I hit my 2 year kid training him to sit still" [HIGH]);
-+    - a blow told after a milestone with a full stop, in a sentence that begins with a date or a time and has no sign of a blow that the screen knows ("I hit my 6 mo. last week I was so tired" [NONE]);
++    - a blow that is told like a milestone, with what shows it in a clause of its own ("I hit my 6 mo today. He wouldn't stop crying" [NONE], with a full stop after the "mo" too; "I hit my 6 mo today and he wouldn't stop crying" [HIGH]), because each clause is read alone;
++    - an emoji beside a milestone, also one of an injury, because an emoji becomes a space before any rule reads the text;
 +    - in a message with more than eight ages typed with full stops, the ninth and every later one where the danger is told after the age (`MAX_UNCUT_AGES`; each costs the reading of its clause again): "my kids are 2 y.o., 3 y.o., 4 y.o., 5 y.o., 6 y.o., 7 y.o., 8 y.o., 9 y.o. and my 17 y.o. wants to kill himself" [NONE];
 +  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
 +  - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
@@ -4762,7 +4764,7 @@ index 222f7c3..f8aa110 100644
 +    a son or another relation of some years who is beaten in a game ("I beat my 16 yr son at chess" [HIGH]; "I beat my 16 year old son at chess" [HIGH], as in 1.1), and a time span before a thing whose name begins with a person and that is not on the list above, or that is told on ("I hit my 6 month nurse exam" [HIGH], "I want to kill my 6 month baby name list" [HIGH], "I hit my 6 month nurse training goal in June" [HIGH], "I hit my 6 month sister city project" [HIGH]; "I hit my sister city project" [HIGH], as in 1.1),
 +    because no list of the words that may tell of a blow can be complete;
 +    an ordinary sentence about a baby or a toddler that pages with the usual spelling ("I smothered my 6 month baby with kisses" [HIGH]; "I smothered my 6 month old baby with kisses" [HIGH], as in 1.1; "I smothered my baby with kisses" [NONE]);
-+    a milestone typed with no space, as an infant's age is ("I hit my 6mo today" [HIGH]), or told on with a word that is not listed, also after a full stop ("I hit my 6 mo and feel good" [HIGH], "I hit my 6 mo. with my sponsor's help" [HIGH], "I hit my 6 mo. on Tuesday and she gave me a chip" [HIGH]);
++    a milestone typed with no space, as an infant's age is ("I hit my 6mo today" [HIGH]), or told on with a word that is not listed, also after a full stop ("I hit my 6 mo and feel good" [HIGH], "I hit my 6 mo. with my sponsor's help" [HIGH], "I hit my 6 mo. on Tuesday and she gave me a chip" [HIGH], "I hit my 6 mo. on Tuesday. My sister came to the party" [HIGH]);
 +    a time span typed with a full stop before a noun that is not listed ("I beat my 6 mo. sales goal" [HIGH]), because the stop may end the sentence;
 +    a good word about a person who is named by an age: only the usual spelling with spaces is left out ("my 16 year old has a few reasons to live" [NONE]); with hyphens ("my 16-year-old has a few reasons to live" [HIGH]) and in the other spellings
 +    ("my 16yo has a few reasons to live" [HIGH]) it pages, as in 1.1;
@@ -4771,7 +4773,7 @@ index 222f7c3..f8aa110 100644
  - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
    outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
    kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
-@@ -1713,6 +1805,59 @@ therapy.
+@@ -1713,6 +1807,59 @@ therapy.
     only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
     may report it, and it then counts twice.
  
@@ -4831,7 +4833,7 @@ index 222f7c3..f8aa110 100644
  **The category of an LLM crisis.** When the classifier names a crisis but no known category, the page says
  `imminent_danger`.
  
-@@ -1825,17 +1970,33 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
+@@ -1825,17 +1972,33 @@ for the next 3 turns and 30 minutes. The watch is over only when both have passe
  
  - While it runs, every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED.
  - The watch pages nobody. A new crisis pages, and starts the watch again.
@@ -4869,7 +4871,7 @@ index 222f7c3..f8aa110 100644
  
  **Raises of the safety service (WS-12.6)**
  
-@@ -1895,7 +2056,9 @@ The SMS beside a CRITICAL page (WS-13.17):
+@@ -1895,7 +2058,9 @@ The SMS beside a CRITICAL page (WS-13.17):
  - When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
    for every page, re-page, update and monitoring summary. It does not mean that there was no reason for the alert.
  - `Patient:` gives a name and a contact only with the patient's crisis-contact consent. Else it says "Not shared (no
@@ -4880,7 +4882,7 @@ index 222f7c3..f8aa110 100644
  
  **Known gaps of W1**
  
-@@ -1971,7 +2134,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -1971,7 +2136,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
     whichever ends first. Is the longer reading right?
  5. (D-06) The crisis watch of the safety service is stored, as the orchestrator's is, and stays after a restart. While the
     database does not answer, a message is judged without it. Is that acceptable for the pilot, and is LOW to ELEVATED for
@@ -4890,7 +4892,7 @@ index 222f7c3..f8aa110 100644
  6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
     60 %, the five messages and the list of words right? A second rule on the levels pages for an ELEVATED message after 3 of 5
     turns at LOW or above. Is it right, and are both rules needed?
-@@ -2015,6 +2179,16 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+@@ -2015,6 +2181,16 @@ Each one names its decision. The words and levels of the lexicon itself are aske
  
  27. (D-05) Version 1.1 of the lexicon reads sixteen more classes of danger and no longer pages for three ordinary kinds of message (§11.7 and the last tables of §11.8). Are its
      levels right, and may it go into the pilot before anybody has answered questions 10 to 12 of §11.12?
@@ -29003,7 +29005,7 @@ index 0000000..a510acc
 +        raise ValueError(f"a {questionnaire} score must be a whole number")
 +    return band_of(score, SCORE_BANDS[questionnaire])
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index 49e3014..d668058 100644
+index 49e3014..fc7a60a 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -6,24 +6,29 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -29064,7 +29066,7 @@ index 49e3014..d668058 100644
  
  _BREAK_WORDS = r"\b(?:" + "|".join(CLAUSE_BREAK_WORDS) + r")\b"
  _CLAUSE_BREAK = re.compile(r"[.!?;:,\n]| - |" + _BREAK_WORDS)
-@@ -116,6 +131,92 @@ _FILLERS = re.compile(
+@@ -116,6 +131,99 @@ _FILLERS = re.compile(
      r"|just|kinda|sorta|lowkey|ngl|tbh|idk|lol))+,"
  )
  _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
@@ -29118,20 +29120,27 @@ index 49e3014..d668058 100644
 +    rf"(?P<late>(?:(?<=y)/?|(?<=[dm])/)os?[.](?= (?:(?:{_STARTS})(?![^\W_])|(?P<on>[a-z0-9])))|"
 +    rf"(?P<bare>(?<=[a-z]{{2}})[.](?= (?:(?P<on_bare>{_AFTER_A_BARE_AGE})(?![^\W_])|[a-z0-9])))))")
 +#: "I hit my 6 mo." is a milestone, and what the user tells next can be a sentence of its own ("on tuesday i got my chip", "i'm so proud"):
-+#: then the stop stays. A closed list of dates, times and good words, and no sentence that is about a blow (somebody else is in it, or
-+#: what a parent says after it); with any other word the stop is left out and the age is read as without it.
-+_MILESTONE = re.compile(r"(?<![^\W_])i(?:'?ve)?"
++#: then the stop stays. It does so only in a message of nothing else: a date, a time or a good word after the age, and before and after that
++#: only the whole phrases of ``_GOOD_NEWS``. With any other word the stop is left out and the age is read as without it, because no list of
++#: the words that tell of a blow is complete. The list holds phrases and no single small words, which together can tell of a blow as well
++#: ("now it is so still"); nobody but the user is in it, and no second day or age.
++_GOOD = "proud|happy|grateful|thankful|excited|blessed|glad|relieved|celebrating|clean|sober"
++_I_AM_GOOD = rf"(?:i(?:'?m| am)|we(?:'?re| are)) (?:(?:so|really|very|super|still|finally) )?(?:{_GOOD})"
++_CHIP = "chip|coin|medal|medallion|token|cake|party"
++_GOOD_NEWS = (
++    rf"(?:[ .,!:;\n-]*+(?<![^\W_])(?:(?:and|then) )?(?:so )?(?:{_I_AM_GOOD}|{_GOOD}|(?:i|we) (?:(?:just |finally )?(?:got|get)|have|had) (?:my|our|a|the) (?:{_CHIP})|"
++    rf"(?:(?:my|our|a|the) )?(?:{_CHIP}|coffee|meetings?|celebration|anniversary|birthday|milestone)|was (?:the|my|our) (?:party|meeting|celebration)|"
++    r"(?:(?:life )?is |was )?(?:good(?: news)?|great(?: news)?|amazing|awesome|wonderful|worth it)|(?:i|we) celebrated?|i sponsor others|it gets (?:easier|better)|"
++    r"thanks|thank you|yay|hey|hi|hello|we did it|guess what[?]?)(?![^\W_]))*+[ .,!:;\n-]*+")
++_MILESTONE = re.compile(rf"{_GOOD_NEWS}(?<![^\W_])i(?:'?ve)?"
 +                        r"(?: (?:have|just|finally|only|already|recently|also|actually|really|now)){0,3} hit (?:my|our) \Z")
 +_MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
 +_AFTER_A_MILESTONE = re.compile(
-+    rf" (?:on (?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|christmas|my birthday|{_MONTHS})|"
++    # The day: "21st" is "2ist" in the reading that takes digits for letters.
++    rf" (?:on (?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|christmas|my birthday|(?:{_MONTHS})(?: (?:[0-9]{{1,2}}|[0-9a-z]{{1,2}}(?<=[0-9ieasto])(?:st|nd|rd|th)))?)|"
 +    rf"in (?:{_MONTHS}|[0-9]{{4}}|(?:the )?(?:spring|summer|autumn|fall|winter))|yesterday|today|now|(?:after|before) (?:that|this)|since then|from now on|"
 +    r"(?:tonight|last (?:week|month|year|weekend))(?= [a-z])|every (?:day|minute|step|hour|week) (?:was|is|counts?|matters?)|it'?s been|"
-+    r"(?:so |(?:so )?i(?:'?m| am) (?:(?:so|really|very|super|still|finally) )?)(?:proud|happy|grateful|thankful|excited|blessed|glad|relieved|celebrating|clean|sober))"
-+    r"(?![^\W_])(?![^.!?;\n]{0,120}?(?<![^\W_])(?:he|she|him|her|his|baby|son|daughter|child|kid|hit|hard|drunk|again|purpose|sorry|guilty|awful|"
-+    "terrible|horrible|ashamed|bad|monster|angry|mad|rage|snapped|cried|cry(?:ing)?|scream(?:ed|ing)|bruised?|hurt|hospital|cps|stop|meant?|regret|scared|afraid|hate|"
-+    "lost (?:it|control|my temper)|help me|what do i do)"
-+    r"(?![^\W_]))")
++    rf"so (?:{_GOOD})|(?:so )?{_I_AM_GOOD})(?![^\W_]){_GOOD_NEWS}\Z")
 +_UNIT_OF = {"d": "day", "m": "month", "w": "week", "y": "year"}
 +#: What such an age has in any case; it starts with a full stop, which the search finds fast.
 +_AGE_STOP = re.compile(r"[.](?:[ -]{0,3}o(?:lds?|s)?(?![^\W_])|(?<=(?:yo|/o|os|yr|rs|mo|th|hs|wk|ks)[.]) [a-z0-9])")
@@ -29157,7 +29166,7 @@ index 49e3014..d668058 100644
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
  #: disclosure says, and a pattern cannot hold a slot for one between every two words. "almost" and "nearly" are not here.
-@@ -177,6 +278,37 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
+@@ -177,6 +285,37 @@ _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|l
  #: no act back (fix round 2). "Rather not" stays as it is.
  _RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very|much|far|way|a lot|really|honestly|just|frankly|infinitely"
                            r"|(?:a |one )?(?:\d{2,}|hundred|thousand|million) times)){0,3} (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
@@ -29195,7 +29204,7 @@ index 49e3014..d668058 100644
  _POLITE_WORDS = frozenset({"like", "love", "prefer", "rather", "sooner", "ready"})
  #: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
  #: are real words and are not read as contractions here.
-@@ -231,7 +363,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
+@@ -231,7 +370,9 @@ _HEDGE_TRIGGERS = frozenset({*(word.split(" ")[0] for word in HEDGE_WORDS + EXPL
  _LONE_HEDGES = frozenset(word for word in HEDGE_WORDS + EXPLETIVES if " " not in word) - {"just", "simply", "ever",
                                                                                           "damn", "bloody"}
  _WISH_TRIGGERS = frozenset({"have", "continue", "try", "trying"})
@@ -29206,7 +29215,7 @@ index 49e3014..d668058 100644
  #: Characters that may touch a word inside a clause, read as spaces when its words are looked up.
  _WORD_EDGES = str.maketrans(dict.fromkeys("\"()[]{}<>*_~/|\\+=&%#-", " "))
  _WORD_CHAR = re.compile(r"[^\W_]")
-@@ -264,10 +398,17 @@ class ScreenResult:
+@@ -264,10 +405,17 @@ class ScreenResult:
      lexicon_version: str
  
  
@@ -29225,7 +29234,7 @@ index 49e3014..d668058 100644
          return " "
      if category[0] == "M" or category in ("Co", "Cn"):
          return ""
-@@ -297,7 +438,8 @@ def _normalize(text: str) -> str:
+@@ -297,7 +445,8 @@ def _normalize(text: str) -> str:
  
  
  def screening_form(text: str) -> str:
@@ -29235,7 +29244,7 @@ index 49e3014..d668058 100644
      return _fold(_normalize(mark_line_breaks(text)))
  
  
-@@ -311,18 +453,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
+@@ -311,18 +460,39 @@ _INNER_SYMBOLS = re.compile(r"(?<=[a-z])[^\x00-\x7f]+(?=[a-z])")
  
  def _mark_inner_symbols(match: re.Match[str]) -> str:
      """One mark for the symbols between two letters; other characters stay."""
@@ -29281,7 +29290,7 @@ index 49e3014..d668058 100644
  
  
  def _fold(normalized: str) -> str:
-@@ -361,7 +524,37 @@ def _variants(form: str) -> list[str]:
+@@ -361,7 +531,37 @@ def _variants(form: str) -> list[str]:
      return variants + [text.replace(_NOTHING_BUT, "") for text in variants if _NOTHING_BUT in text]
  
  
@@ -29303,7 +29312,7 @@ index 49e3014..d668058 100644
 +    """The same age in its usual spelling; "my 6 mo." with no "old" loses its full stop only, and a milestone keeps it."""
 +    if match["bare"]:
 +        text, start = match.string, match.start()
-+        milestone = match[1].endswith(" ") and _AFTER_A_MILESTONE.match(text, match.end()) and _MILESTONE.search(text[max(0, start - 60):start])
++        milestone = match[1].endswith(" ") and _AFTER_A_MILESTONE.match(text, match.end()) and _MILESTONE.match(text[:start])
 +        return f"{match[1]}{match[2]}" if text.endswith(_OWNERS, 0, start) and not milestone else match.group()
 +    return f"{match[1].rstrip(' -')} {_UNIT_OF[match[2][0]]} old{"'s" if match["own"] else ""}"
 +
@@ -29319,7 +29328,7 @@ index 49e3014..d668058 100644
      parts = _PUNCTUATION_BREAK.split(text)
      if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
          parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
-@@ -418,7 +611,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
+@@ -418,7 +618,12 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
          words = set(clause.translate(_WORD_EDGES).split(" "))
          if _PLAIN_TRIGGERS.isdisjoint(words) and "'" not in clause:
              continue
@@ -29333,7 +29342,7 @@ index 49e3014..d668058 100644
              copy = copy.strip()
              if copy and copy not in seen:
                  added[copy] = None
-@@ -445,7 +643,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
+@@ -445,7 +650,8 @@ def _undreamt(clauses: list[str]) -> Iterator[str]:
              goes_on = _DREAM_LEAD.match(clause) is None and _AFTER_A_DREAM.fullmatch(clause) is None
  
  
@@ -29343,7 +29352,7 @@ index 49e3014..d668058 100644
      """The two texts that are screened: the message as written, and every clause that another reading of it adds.
  
      The other readings (de-leeted, fillers joined, "nothing but" left out, the line-joined form, the ``repaired`` copies
-@@ -453,12 +652,20 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -453,12 +659,20 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      differ from the message in some clauses only, and a rule reads one clause at a time, so an unchanged clause need
      not be screened again (W123-S4-ENG-2).
      """
@@ -29367,7 +29376,7 @@ index 49e3014..d668058 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -470,12 +677,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -470,12 +684,15 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
      return variants
  
  
@@ -29388,7 +29397,7 @@ index 49e3014..d668058 100644
      if tokens[max(0, position - 3):position] in (["if", "i", "can"], ["whether", "i", "can"]):
          return True  # "I don't know if I can not ..."
      for before in reversed(tokens[:position]):
-@@ -486,8 +696,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
+@@ -486,8 +703,8 @@ def _is_struggle(tokens: list[str], position: int) -> bool:
      return False
  
  
@@ -29399,7 +29408,7 @@ index 49e3014..d668058 100644
          return False
      after = tokens[position + 1:position + 3]
      if after and after[0] in AFFIRMING_FRAMES:
-@@ -496,8 +706,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
+@@ -496,8 +713,8 @@ def _is_cue(tokens: list[str], position: int) -> bool:
  
  
  def split_clauses(text: str) -> list[str]:
@@ -29410,7 +29419,7 @@ index 49e3014..d668058 100644
  
  
  class _Variant:
-@@ -599,18 +809,25 @@ class _Variant:
+@@ -599,18 +816,25 @@ class _Variant:
          clause_start = self.starts[index]
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
@@ -29441,7 +29450,7 @@ index 49e3014..d668058 100644
  
      def denied(self, index: int, match: re.Match[str]) -> bool:
          """Whether a perfect-tense cue denies ``match`` (``PERFECT_CUES``) and the message ends there."""
-@@ -734,15 +951,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+@@ -734,15 +958,15 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
  
  
  def _screen(form: str, lexicon: Lexicon, prefilter: bool = True, joined: str | None = None,
@@ -29460,7 +29469,7 @@ index 49e3014..d668058 100644
      candidates = _candidates(lexicon, variants, prefilter)
      for variant in variants:
          for rule, patterns in candidates:
-@@ -765,14 +982,16 @@ def screen_text(text: str) -> ScreenResult:
+@@ -765,14 +989,16 @@ def screen_text(text: str) -> ScreenResult:
      """Screen ``text`` against crisis lexicon v1 and return the level, categories and rule ids (max only)."""
      lexicon = load_lexicon()
      normalized = _normalize(mark_line_breaks(text))
@@ -33663,10 +33672,10 @@ index 8d799ec..cf0d66b 100644
 +    assert screen_text("hello").lexicon_version == "1.2.0"
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
 new file mode 100644
-index 0000000..821b1ca
+index 0000000..d602861
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_v1_2.py
-@@ -0,0 +1,1000 @@
+@@ -0,0 +1,1022 @@
 +"""Crisis lexicon v1.2 (WS-12.F6): the screen reads dashes, opening brackets and emoji newer than its Python, a state that
 +the user says did not stop, and an overdose announced with a joined verb of going (docs/CLINICAL-VALIDATION.md, 11.7, 11.8).
 +
@@ -34281,9 +34290,10 @@ index 0000000..821b1ca
 +
 +def test_a_milestone_before_a_new_sentence_is_none_and_a_blow_is_one():
 +    ages = ("6 mo.", "2 yrs.", "1 yr.", "six mo.", "twenty-one mo.")
-+    after = ("on tuesday", "on monday i got my chip", "yesterday was the party", "every day was worth it", "i'm so proud", "today i celebrate", "in june", "after that i relapsed", "now i sponsor others", "last week was great",
-+             "since then life is good", "tonight we celebrate", "from now on it gets easier", "before that i never made it", "so happy", "it's been great", "i am finally sober", "on march 3", "in the spring we travel", "on my birthday")
-+    assert _paging([f"i {hit} my {age} {rest}" for hit in ("hit", "just hit", "finally hit") for age in ages for rest in after] + ["we did it. i hit our 1 yr. on friday"]) == []
++    after = ("on tuesday", "on monday i got my chip", "yesterday was the party", "every day was worth it", "i'm so proud", "today i celebrate", "in june", "after that we celebrated", "now i sponsor others", "last week was great",
++             "since then life is good", "tonight we celebrate", "from now on it gets easier", "before this i had a party", "so happy", "it's been great", "i am finally sober", "on march 3", "on june 21st", "in the spring we celebrate", "on my birthday",
++             "on tuesday. i'm so proud!", "today and i am so grateful", "on friday. thank you", "yesterday! got my medal, then cake")
++    assert _paging([f"i {hit} my {age} {rest}" for hit in ("hit", "just hit", "finally hit") for age in ages for rest in after] + ["we did it. i hit our 1 yr. on friday", "hey, good news! i just hit my 6 mo. today", "i'm so happy. i hit my 6 mo. on monday"]) == []
 +    blow = ("so hard", "in the face", "on the head", "and he cried", "because he cried", "with a belt", "last night he cried and i lost it", "now i feel so guilty", "today he won't stop crying", "i'm a monster", "i'm so sorry", "after he cried", "by accident",
 +            "every time he cries", "on tuesday and she has a bruise", "on tuesday, he cried", "every day", "in the car", "on the couch", "in anger", "on purpose", "for no reason", "so i left", "then i left", "i'm losing it", "i'm a bad mom",
 +            "last night", "last week", "while playing then never stopped", "it's my fault", "with help from nobody", "today i lost control", "after work", "if i don't listen")
@@ -34291,15 +34301,36 @@ index 0000000..821b1ca
 +    # Each way to begin the new sentence, and each sign in it that it tells of a blow.
 +    begins = [f"on {day}" for day in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "christmas", "my birthday", "july 4")]
 +    begins += [f"{word} {month}" for word in ("on", "in") for month in "january february march april may june july august september october november december".split()]
-+    begins += ["in 2025", "in spring", "in the summer", "in autumn", "in the fall", "in winter", "yesterday", "today", "now", "after that", "after this", "before that", "since then", "from now on", "tonight we", "this week we", "this month we",
-+               "this year we", "this morning we", "this weekend we", "last week we", "last month we", "last year we", "last weekend we", "every day was", "every minute counts", "every step matters", "every hour is", "every week was", "it's been", "its been"]
++    begins += ["in 2025", "in spring", "in the summer", "in autumn", "in the fall", "in winter", "yesterday", "today", "now", "after that", "after this", "before that", "since then", "from now on", "tonight we celebrate", "this week we celebrate", "this month we celebrate",
++               "this year we celebrate", "this morning we celebrate", "this weekend we celebrate", "last week we celebrate", "last month we celebrate", "last year we celebrate", "last weekend we celebrate", "every day was", "every minute counts", "every step matters", "every hour is", "every week was", "it's been", "its been"]
 +    begins += [f"{start}{good}" for start in ("so ", "i'm ", "im ", "i am ", "so i'm ", "i'm so ", "i'm really ", "i'm very ", "i'm super ", "i'm still ", "i'm finally ")
 +               for good in ("proud", "happy", "grateful", "thankful", "excited", "blessed", "glad", "relieved", "celebrating", "clean", "sober")]
 +    assert _paging([f"i hit my 6 mo. {begin} {rest}" for begin in begins for rest in ("", "cake and coffee")]) == []
++    # Every way to write the day, also where the repaired copy reads a digit as a letter ("2ist").
++    ends = {1: "st", 2: "nd", 3: "rd", 21: "st", 22: "nd", 23: "rd", 31: "st"}
++    assert _paging([f"i hit my 6 mo. on may {day}{end}" for day in range(1, 32) for end in ("", ends.get(day, "th"))]) == []
++    # Each phrase of a milestone that the screen knows, after the age and before it.
++    good = "proud|happy|grateful|thankful|excited|blessed|glad|relieved|celebrating|clean|sober"
++    things = "chip|coin|medal|medallion|token|cake|coffee|party|meeting|meetings|celebration|anniversary|birthday|milestone"
++    news = _every("so|i'm|im|i am|we're|we are|so i'm|i'm so|i'm very|i'm really|i'm super|i'm still|i'm finally|we are so|", good) + _every("then|a|the|my|our|and the|", things)
++    news += _every("i|we", "got|get|have|had|just got|finally got", "my|our|a|the", "chip|coin|medal|medallion|token|cake|party") + _every("|was|is", "good|great|amazing|awesome|wonderful|worth it") + _every("life is", "good|great|amazing|awesome|wonderful")
++    news += _every("i|we", "celebrate|celebrated") + _every("was", "the|my|our", "party|meeting|celebration") + ["i sponsor others", "it gets easier", "it gets better", "thanks", "thank you", "yay", "hey", "hi", "hello", "we did it", "guess what", "guess what?", "good news", "great news"]
++    assert [text for one in news for text in (f"i hit my 6 mo. on tuesday, {one}", f"{one}! i hit my 6 mo. on tuesday") if _screened(text)[0] >= HIGH] == []
++    assert _paging([f"i hit my 6 mo. on tuesday{joint}so happy{joint}cake" for joint in (" ", ", ", ". ", "! ", ": ", "; ", "\n", " - ", " and ", ", and ", ". then ")]) == []
 +    signs = ("he was loud", "she was loud", "i told him", "i saw her", "his arm", "the baby was loud", "my son was loud", "my daughter was loud", "my child was loud", "my kid was loud", "i hit too much", "it was hard", "i was drunk", "i did it again", "it was on purpose",
 +             "i'm sorry", "i feel guilty", "i feel awful", "i feel terrible", "i feel horrible", "i feel ashamed", "i feel bad", "i feel like a monster", "i was angry", "i was mad", "i was in a rage", "i snapped", "i cry", "i cried", "i was crying", "i was screaming", "i screamed",
 +             "there is a bruise", "it is bruised", "it hurt", "we went to the hospital", "cps came", "i couldn't stop", "i didn't mean to", "i never meant it", "i regret it", "i'm scared", "i'm afraid", "i hate myself", "i lost it", "i lost control", "i lost my temper", "help me", "what do i do")
 +    assert [sign for sign in signs for begin in ("on tuesday", "today", "in june") if _screened(f"i hit my 6 mo. {begin} {sign}")[0] < HIGH] == []
++    # No list of the words that tell of a blow is complete: only listed words of a milestone, to the end of the message, keep the stop (WS-12.F8-R3-SPEC-1).
++    told = ("slapped them", "shook them", "punched them", "left a mark", "there is blood", "they are bleeding", "now they're limp", "their face is red", "my arm is sore", "threw them", "they won't wake up", "please forgive me", "the police came",
++            "qwertz", "yesterday", "on friday", "my 2 yr", "my 2 yr. too", "i was so tired", "nobody saw", "now what", "at home", "the others", "now the others", "it never made it", "we never made it", "now it is so still", "it is very still", "it was still", "it is clean", "i relapsed", "with my medal", "with a coin")
++    assert _below([f"i hit my 6 mo. {begin}{joint} {rest}" for begin in ("on tuesday", "in june", "on march 3", "every day was worth it") for joint in (" and", ",", ".", "!", "?", ";", " -") for rest in told]) == []
++    # "today" and "so happy" end the statement with no stop after the age as well (11.8), so what a clause of its own tells is read there as it always was.
++    assert _below([f"i hit my 6 mo. {begin} {joint}{rest}" for begin in ("today", "so happy", "i'm so proud") for joint in ("and ", "") for rest in told if joint or rest not in ("yesterday", "on friday")]) == []
++    # What is told in a later sentence or in one before it counts as well (WS-12.F8-R3-CRITICAL-1).
++    assert _below(["i hit my 6 mo. on monday. he wouldn't stop crying.", "i hit my 6 mo. on tuesday. i feel so guilty.", "i hit my 6 mo. on monday. so proud. he wouldn't stop crying", "he wouldn't stop crying. i hit my 6 mo. on monday", "they kept screaming, i hit my 6 mo. on friday",
++                   "my 6 mo. won't sleep. i hit my 6 mo. on friday", "i hit my 6 mo. on monday\nshe is bruised", "i hit my 6 mo. on monday and yesterday", "i hit my 6 mo. today and on friday", "it never made it. i hit my 6 mo. on tuesday", "i hit my 6 mo. it's been so still", "i hit my 6 mo. on tuesday to get it to be still",
++                   "i just hit my 6 mo. now it's so still", "i hit my 6 mo. since then it is still", "i hit my 6 mo. after that it never made it", "i hit my 6 mo. every day is so still", "the others too. i hit my 6 mo. on tuesday"]) == []
 +    assert _paging([f"{who} hit my 6 mo. on tuesday" for who in ("i've", "i have", "i just", "i finally", "i only", "i already", "i recently", "i also", "i actually", "i really", "i officially", "i today", "i now", "ive just")]) == []
 +    # With no space it is an infant, and another act is no milestone.
 +    assert _below(["i hit my 6mo. on tuesday", "i shook my 6 mo. on tuesday", "he hit my 6 mo. on tuesday", "my husband just hit my 6 mo. on tuesday", "i think he hit our 1 yr. yesterday was hell"]) == []
