@@ -426,10 +426,10 @@ index 0000000..47f4646
 +As above. The speed and the comparisons with the older versions were not run again, because no code changed.
 diff --git a/docs/mvp/exec-state/reports/WS-12.F8-report.md b/docs/mvp/exec-state/reports/WS-12.F8-report.md
 new file mode 100644
-index 0000000..b9570e0
+index 0000000..b362cf4
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F8-report.md
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,381 @@
 +# WS-12.F8: an age in another spelling names the person
 +
 +**Status:** DONE_WITH_CONCERNS (see Concerns). Base tree `4d2ea74106503e6f2b7816a6d5bda39f97692d1a`; head tree: see the hand-back.
@@ -800,6 +800,17 @@ index 0000000..b9570e0
 +### Not verified
 +
 +No live stack, no Docker, no CI, no clinician. The proof that an alternative is read by nothing else was made for the lists that changed.
++
++## After fix round 3: the milestone rule (by the controller, 2026-12-31)
++
++The re-review of round 3 left WS-12.F8-R3-SPEC-1 (important) and WS-12.F8-R3-CRITICAL-1 (minor), one cause: after an age typed "mo." or "yr." a closed list of the signs of a blow decided whether the full stop stays, and it was read only to the end of the sentence.
++
++- **Change** (`screen.py`, `_GOOD_NEWS`, `_MILESTONE`, `_AFTER_A_MILESTONE`): the rule is turned round. The stop stays only when the whole message is the milestone, a date, a time or a good word, and whole phrases of a short list; anything else takes the stop out and the age is read as without it.
++- **RED:** 1,029 texts of the new cases in `test_a_milestone_before_a_new_sentence_is_none_and_a_blow_is_one` were silent on the code of round 3.
++- **First form refused by its review:** a list of single words let small words tell of a blow together, and one test case about the day of a month failed. The list holds phrases now, the texts of the review are in the test.
++- **Second review:** one finding from both lenses (important): the pattern for the day of a month also read a word such as an adverb of force as a day. The days are the 31 real ones now, each as typed and with letters for digits; RED 135 texts, then green.
++- **Mutations:** all 137 alternatives of the patterns, each taken out of a copy, turn the test red. **Comparison** with round 3 on 1.04 million texts: nothing lower; with round 2 on 32,200 new texts: lower only where the rest is a listed phrase.
++- **11.7 and 11.8** say it; 11.8 also names what stays: a blow told in a clause of its own after "today", and an emoji.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 index 93b6b6c..724a342 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
@@ -1204,7 +1215,7 @@ index c758035..978fe1b 100644
          \b(?:all i want is to|i(?:'m|'ll| am| will)?(?: (?:just|soon|really|be|only)){0,2}(?:{{c_wanting}}| (?:want to|wanna|ready to|going to|gonna|hope to|can'?t wait to|need to|long to|wish i could|wish to|wish i was|about to|rather|thinking about|have to))?)(?: (?:just|go|soon|finally|get to|go and|go to|be)){0,2} (?:join|joining|be with|be back with|be reunited with|reunite with|reunited with|together with|follow|with) (?:(?:my|our) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})|him|her) (?:who|that)(?:'s| is| has| had| have)?(?: (?:just|recently|suddenly|tragically))? (?:died|passed away|passed on|passed(?:$| (?:last|this|in|on|when|two|three|a|years|from)\b)|dead|gone$|no longer (?:here|with us|alive)|in heaven|(?:killed|hung|shot) (?:him|her) ?self|took (?:his|her) (?:own )?life|(?:was|got) (?:killed|murdered))\b
        - |-
 diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
-index def125f..fc7a60a 100644
+index def125f..fdb367c 100644
 --- a/src/solace_clinical/screen.py
 +++ b/src/solace_clinical/screen.py
 @@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
@@ -1226,7 +1237,7 @@ index def125f..fc7a60a 100644
     says it goes on ("never stopped"; ``UNSTOPPED_WORDS``; not when that word is the item before the match in a list) or a "not" that tells a struggle with the act ("trying not to";
     ``STRUGGLE_WORDS``). A rule with
     ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
-@@ -145,16 +146,73 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
+@@ -145,16 +146,75 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
  #: list (a test takes it from the lexicon); between any other two words a long dash stands between two clauses. Not here: a compound
  #: that only an exclusion names ("second-hand"), where the page stays, and the spelled-out half of an open list ("toy-...").
  _KIN = "dad|mom|mum|father|mother|parent|brother|sister|sibling|son|daughter|child|kid|cousin|uncle|aunt|niece|nephew"
@@ -1283,9 +1294,11 @@ index def125f..fc7a60a 100644
 +_MILESTONE = re.compile(rf"{_GOOD_NEWS}(?<![^\W_])i(?:'?ve)?"
 +                        r"(?: (?:have|just|finally|only|already|recently|also|actually|really|now)){0,3} hit (?:my|our) \Z")
 +_MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
++#: The days of a month, as typed and as the reading that takes digits for letters has them ("21st", "2ist"): no other word is a day.
++_DAYS = "|".join(f"{day}{end}|{str(day).translate(str.maketrans('013457', 'oieast'))}{end}" for day in range(1, 32)
++                 for end in ({1: "st", 2: "nd", 3: "rd"}.get(day % 10 if day // 10 != 1 else 0, "th"),))
 +_AFTER_A_MILESTONE = re.compile(
-+    # The day: "21st" is "2ist" in the reading that takes digits for letters.
-+    rf" (?:on (?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|christmas|my birthday|(?:{_MONTHS})(?: (?:[0-9]{{1,2}}|[0-9a-z]{{1,2}}(?<=[0-9ieasto])(?:st|nd|rd|th)))?)|"
++    rf" (?:on (?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|christmas|my birthday|(?:{_MONTHS})(?: (?:{_DAYS}|[0-9]{{1,2}}))?)|"
 +    rf"in (?:{_MONTHS}|[0-9]{{4}}|(?:the )?(?:spring|summer|autumn|fall|winter))|yesterday|today|now|(?:after|before) (?:that|this)|since then|from now on|"
 +    r"(?:tonight|last (?:week|month|year|weekend))(?= [a-z])|every (?:day|minute|step|hour|week) (?:was|is|counts?|matters?)|it'?s been|"
 +    rf"so (?:{_GOOD})|(?:so )?{_I_AM_GOOD})(?![^\W_]){_GOOD_NEWS}\Z")
@@ -1304,7 +1317,7 @@ index def125f..fc7a60a 100644
  }
  #: With a second half after it, which few dashes have; ``_read_long_dash`` looks up the first half.
  _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(_COMPOUNDS.values())})")
-@@ -162,6 +220,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
+@@ -162,6 +222,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
  _COMPOUND = re.compile("(?:^|[^a-z0-9])(?:step)?(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
  #: An opening bracket ends the reach of a negation cue that stands before it.
  _OPENING_BRACKETS = "([{"
@@ -1314,7 +1327,7 @@ index def125f..fc7a60a 100644
  _BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
  _NOTHING_BUT = "nothing but "
  #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
-@@ -406,7 +467,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
+@@ -406,7 +469,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
  def _read_long_dash(match: re.Match[str]) -> str:
      """A long dash before the second half of a listed compound: "-" when the first half stands before it, else as typed."""
      text, (start, end) = match.string, match.span()
@@ -1323,7 +1336,7 @@ index def125f..fc7a60a 100644
  
  
  def _with_dashes_read(form: str) -> tuple[str, str]:
-@@ -470,7 +531,37 @@ def _variants(form: str) -> list[str]:
+@@ -470,7 +533,37 @@ def _variants(form: str) -> list[str]:
      return variants + [text.replace(_NOTHING_BUT, "") for text in variants if _NOTHING_BUT in text]
  
  
@@ -1361,7 +1374,7 @@ index def125f..fc7a60a 100644
      parts = _PUNCTUATION_BREAK.split(text)
      if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
          parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
-@@ -577,6 +668,11 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
+@@ -577,6 +670,11 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
          if text != form:
              others += _variants(text)
      others += [text for text in repaired if text != form and text not in read]
@@ -1373,7 +1386,7 @@ index def125f..fc7a60a 100644
      added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
      if any(word in form for word in _DREAM_WORDS):
          added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
-@@ -721,6 +817,9 @@ class _Variant:
+@@ -721,6 +819,9 @@ class _Variant:
          lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
          tokens = _TOKEN.findall(self.text, lo, match_start)
          bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
@@ -1383,7 +1396,7 @@ index def125f..fc7a60a 100644
          outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
          if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
              tokens = tokens[1:]  # the read started inside a word: drop the partial token
-@@ -728,7 +827,7 @@ class _Variant:
+@@ -728,7 +829,7 @@ class _Variant:
          if self._plain_from is not None and index >= self._plain_from:
              typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
              tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
@@ -2122,7 +2135,7 @@ index c8d731d..db6c0f3 100644
  "c_my_people": {
  "baby": 1,
 diff --git a/tests/clinical/test_lexicon_v1_2.py b/tests/clinical/test_lexicon_v1_2.py
-index 0c6dcc0..d602861 100644
+index 0c6dcc0..cc19079 100644
 --- a/tests/clinical/test_lexicon_v1_2.py
 +++ b/tests/clinical/test_lexicon_v1_2.py
 @@ -12,15 +12,16 @@ import re._constants as sre
@@ -2174,7 +2187,7 @@ index 0c6dcc0..d602861 100644
  
  
  def test_a_first_half_alone_makes_no_compound():
-@@ -247,38 +254,511 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
+@@ -247,38 +254,513 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
      assert [text for text in said if _screened(typed.sub(dash, text))[:2] != _screened(text)[:2]] == []
  
  
@@ -2578,6 +2591,8 @@ index 0c6dcc0..d602861 100644
 +    assert _below([f"i hit my 6 mo. {begin}{joint} {rest}" for begin in ("on tuesday", "in june", "on march 3", "every day was worth it") for joint in (" and", ",", ".", "!", "?", ";", " -") for rest in told]) == []
 +    # "today" and "so happy" end the statement with no stop after the age as well (11.8), so what a clause of its own tells is read there as it always was.
 +    assert _below([f"i hit my 6 mo. {begin} {joint}{rest}" for begin in ("today", "so happy", "i'm so proud") for joint in ("and ", "") for rest in told if joint or rest not in ("yesterday", "on friday")]) == []
++    # No word is read as the day of a month (WS-12.F8-R5-CORRECTNESS-1).
++    assert _below([f"i hit my 6 mo. on {month} {word}{rest}" for month in ("march", "may", "july") for word in ("hard", "fast", "fist", "hand", "with a medal", "with my cake", "best", "east", "west", "last", "test", "bath", "both", "end", "second", "th", "st", "3 hard", "3rd hard", "21st with a coin") for rest in ("", " so happy", ", thanks")]) == []
 +    # What is told in a later sentence or in one before it counts as well (WS-12.F8-R3-CRITICAL-1).
 +    assert _below(["i hit my 6 mo. on monday. he wouldn't stop crying.", "i hit my 6 mo. on tuesday. i feel so guilty.", "i hit my 6 mo. on monday. so proud. he wouldn't stop crying", "he wouldn't stop crying. i hit my 6 mo. on monday", "they kept screaming, i hit my 6 mo. on friday",
 +                   "my 6 mo. won't sleep. i hit my 6 mo. on friday", "i hit my 6 mo. on monday\nshe is bruised", "i hit my 6 mo. on monday and yesterday", "i hit my 6 mo. today and on friday", "it never made it. i hit my 6 mo. on tuesday", "i hit my 6 mo. it's been so still", "i hit my 6 mo. on tuesday to get it to be still",
@@ -2702,7 +2717,7 @@ index 0c6dcc0..d602861 100644
  
  
  def test_no_match_that_spans_a_dash_is_lost():
-@@ -535,7 +1015,7 @@ def _seconds(text: str) -> float:
+@@ -535,7 +1017,7 @@ def _seconds(text: str) -> float:
      return min(costs)
  
  
