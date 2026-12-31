@@ -1082,10 +1082,10 @@ def test_the_results_in_the_release_folder_are_no_file_of_the_release(tmp_path, 
     """The host writes them into the folder it tests, and tests/build scans every file there that git does not ignore."""
     folder = tmp_path / "release"
     folder.mkdir()
-    (folder / "code.py").write_text("x = 1\n", encoding="utf-8")
+    (folder / "release.txt").write_text("a file of the release\n", encoding="utf-8")  # no module: a suite may import it from here
     listing = "import subprocess\ndef test_listing():\n    listed = subprocess.run(['git', '-C', %r, 'ls-files', '-co', " \
               "'--exclude-standard'], capture_output=True, text=True, check=True).stdout.split()\n" \
-              "    assert listed == ['code.py']\n" % str(folder)
+              "    assert listed == ['release.txt']\n" % str(folder)
     suites = [tmp_path / "test_first.py", tmp_path / "test_second.py"]  # the second one runs beside the first one's report
     for suite in suites:
         suite.write_text(listing, encoding="utf-8")
