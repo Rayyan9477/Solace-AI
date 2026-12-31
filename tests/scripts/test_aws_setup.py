@@ -255,7 +255,8 @@ def test_a_line_that_is_no_setting_is_named_too(world, text):
     assert "line 2" in world.text and "Traceback" not in world.text
 
 
-@pytest.mark.parametrize("value", ["AKIA" + "A" * 16, "AGE-SECRET-" + "KEY-1" + "Q" * 58, "-----BEGIN " + "PRIVATE KEY-----"])
+@pytest.mark.parametrize("value", ["AKIA" + "A" * 16, "AGE-SECRET-" + "KEY-1" + "Q" * 58, "-----BEGIN " + "PRIVATE KEY-----"],
+                         ids=["aws", "age", "pem"])  # a report must not hold what the secret scan looks for
 def test_a_value_that_looks_like_a_secret_is_refused_and_never_shown(world, value):
     world.settings(alert_relay_user=value)
     assert world.tool("stack", "host") == 3

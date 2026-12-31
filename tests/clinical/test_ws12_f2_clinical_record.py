@@ -929,13 +929,16 @@ def test_ws_12_f7_the_record_says_that_the_classifier_reads_one_message():
 def test_ws_12_f7_the_banner_and_the_sign_off_name_the_version_of_the_lexicon():
     version = LEXICON_VERSION.rsplit(".", 1)[0]
     assert f"version {version} of" in DOC.split("\n## 1.")[0]
-    assert "ages in words above ten" in _asks(f"Version {version}: whether medicine or therapy")
+    asked = _asks(f"Version {version}: whether medicine or therapy")
+    assert "an age with a half" in asked and "an age after the word for the person" in asked  # what WS-12.F8 left open
+    assert "ages in the plural" not in asked and "ages in words" not in asked and "the ampersand" not in asked  # and what it closed
 
 
 @pytest.mark.parametrize("sentence", [
     "Since version 1.2 a dash is read both ways as well: as a clause break, and as typed inside the clause.",
+    "a short age typed with full stops or as 16-y-o (16 y.o., sixteen y.o., 16 yr. old, 16 yr.-old, 16 y/o.) is also read in",
     "every symbol character, emoji included (also one that this Python does not know yet), becomes a space",
-    "with no \"and\", no opening bracket and no new first-person subject",
+    "with no \"and\", no \"&\" or \"+\" that stands for it, no opening bracket and no new first-person subject",
     "since version 1.2 no cue counts before one of these, nor before a form of stop or quit, also with one word between",
     "and the cue counts. \"&\" and \"+\" are \"and\" there, and the slash of \"w/\" joins no list.",
     "each with its dashes read both ways",

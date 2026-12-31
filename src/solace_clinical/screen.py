@@ -18,14 +18,15 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
    copy of each reading is repaired (``normalize.repaired_form``: stretched, masked, spaced-out, quoted, glued and
    misspelled words of closed lists; fix batch 4, items 10 and 36). A clause that opens as a told dream is also read
    without its opening when a later clause goes on after it (``_undreamt``; closing round 1), and a clause with a verb of
-   going joined to an act ("go home and ...") also without that verb (``_JOINED_GOING``; WS-12.F6).
+   going joined to an act ("go home and ...") also without that verb (``_JOINED_GOING``; WS-12.F6). A short age typed with full stops ("16 y.o.") is
+   also read without them (``_STOPPED_AGE``; WS-12.F8).
 3. Each variant is split into clauses on ``. ! ? ; :`` and line breaks, commas, `` - `` and the words ``but``,
    ``however``, ``though``, ``although`` and ``yet``.
 4. A pattern runs only on the clauses that hold one of its literal anchors (a match lies in one clause and contains an
    anchor, so no match is lost). A match counts unless the rule's
    ``negation_policy`` is ``clause`` and a negation cue sits within the three tokens immediately before the match in
-   the same clause, with no ``and``, first-person subject (``i``, ``i'm`` ...) or opening bracket between the cue and the
-   match; a cue followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is one before a word that
+   the same clause, with no ``and``, first-person subject (``i``, ``i'm`` ...), opening bracket or ``&`` or ``+`` for "and"
+   (``_AND_SIGN``) between the cue and the match; a cue followed by an affirming word ("no joke", "no lie", "not kidding") is not a cue, nor is one before a word that
    says it goes on ("never stopped"; ``UNSTOPPED_WORDS``; not when that word is the item before the match in a list) or a "not" that tells a struggle with the act ("trying not to";
    ``STRUGGLE_WORDS``). A rule with
    ``requires_first_person`` counts only when its clause has a first-person token. A match does not count when the
@@ -145,16 +146,75 @@ _ENDING_DASH = re.compile(rf"[ {_DASH}](?:(?<= )(?!- [^{_DASH}])[{_DASH}]|(?<! )
 #: list (a test takes it from the lexicon); between any other two words a long dash stands between two clauses. Not here: a compound
 #: that only an exclusion names ("second-hand"), where the page stays, and the spelled-out half of an open list ("toy-...").
 _KIN = "dad|mom|mum|father|mother|parent|brother|sister|sibling|son|daughter|child|kid|cousin|uncle|aunt|niece|nephew"
-#: An age: one digit or two, or a number in words up to ten, as the lexicon writes them. A higher number in words is no compound: no
-#: rule reads "sixteen-year-old ...", so a hyphen there would lose the act that is told after the dash.
+#: An age: one digit or two, or a number in words up to ten.
 _AGE = "(?:[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)"
-_AGE_UNIT = "(?:years?|yrs?|months?|mths?|mos?|weeks?|wks?)"
+_AGE_UNIT = "(?:years?|yrs?|months?|mn?ths?|mos?|weeks?|wks?)"
+#: The other ages of the lexicon (WS-12.F8): numbers in words up to ninety-nine, days, and the letters of the units. Only a whole age is a
+#: compound there, up to its "old": "one", a dash, "day ..." and "sixteen", a dash, "years later ..." are two clauses.
+_ONES = "(?:one|two|three|four|five|six|seven|eight|nine)"
+_TENS = "(?:(?:twen|thir|fou?r|fif|six|seven|eigh|nine)ty)"
+_ANY_WORD_AGE = f"(?:{_ONES}|{_TENS}|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)"
+_ANY_AGE = f"(?:[0-9]{{1,2}}|{_ANY_WORD_AGE})"
+_ANY_UNIT = f"(?:{_AGE_UNIT}|days?|[dmwy])"
+_AGE_O = "(?:y/?|[dm]/)os?"
+#: A short age typed with full stops ("16 y.o.", "6 m.o.", "sixteen y.o.", "16 yr. old"): one more reading holds it in its usual spelling
+#: (WS-12.F8; "16 year old"), so that no stop ends a clause there and every rule and exclusion reads it as it always did. In the reading as
+#: typed the first stop cuts the age, and what is left of it gets a "^" ("my 16 y^"), a sign that no screening
+#: form holds: with it the age names nobody (``c_child``), but for the lists that read "6 mo" at the end of a clause before (``c_infant``). Both hold for the first ``MAX_UNCUT_AGES`` ages of a text, because each costs
+#: the reading of its clause again; a later age is read as typed (11.8 of the clinical record).
+MAX_UNCUT_AGES: int = 8
+#: A stop after the short form ("my 16 y/o. at chess", "my 6 mo. son") belongs to it as well. What follows goes on with what was said before the
+#: age, so the reading as typed is cut there too and an act that is taken back after the age stays taken back: after "yo" but for a word that
+#: starts a sentence, and after "yr" or "mo" with no "old" before the person, a word that ``c_child`` reads after them, or a goal.
+_STARTS = "i|he|she|it|we|they|you|my|his|her|the|this|that|there|what|how|why|please|help|now|then|so|and|yes|no|not"
+_AFTER_A_BARE_AGE = (
+    r"(?:(?:little|baby|older|younger|big|step|twin) )?(?:step ?|grand|god)?(?:son|daughter|brother|sister|sibling|nephew|niece|cousin|child|kid|baby|boy|girl)|"
+    "and|or|who|when|while|if|because|until|till|with|by|in|on|at|off|to|for|from|during|after|before|again|last|today|tonight|yesterday|every|all|"
+    "is|was|has|had|will|might|may|could|(?:is|has|wo|ca|does|did)n'?t|keeps?|wants?|wanted|says?|said|told|took|swallowed|drank|ate|got|tried|threatened|"
+    "threatens|stopped|needs?|overdosed|hits?|cuts?|hurts?|eats?|sleep|alone|down|into|accidentally|playfully|jokingly|died|than|against|"
+    "record|best|goals?|marks?|times?|streak|target|milestone|anniversary|plan|contract|lease|deal|debt|review")
+_OWNERS = ("my ", "our ", "his ", "her ", "their ", "the ")
+_STOPPED_AGE = re.compile(
+    rf"(?<![^\W_])([0-9]{{1,2}}[ -]?|{_ANY_WORD_AGE}(?:(?<=ty)[ -]{_ONES})?[ -])(yrs?|mn?ths?|mos?|wks?|[dmwy])(?:"
+    # The repair takes a stop inside the age out, and the apostrophe of an "'s" after it.
+    r"(?: ?[.][ -]{0,3}|[ -])o(?:[.]?s(?![^\W_])|(?![^\W_])[.]?(?P<own> s(?![^\W_]))?)| ?[.][ -]{0,3}old(?=s?(?![^\W_]))|"
+    rf"(?P<late>(?:(?<=y)/?|(?<=[dm])/)os?[.](?= (?:(?:{_STARTS})(?![^\W_])|(?P<on>[a-z0-9])))|"
+    rf"(?P<bare>(?<=[a-z]{{2}})[.](?= (?:(?P<on_bare>{_AFTER_A_BARE_AGE})(?![^\W_])|[a-z0-9])))))")
+#: "I hit my 6 mo." is a milestone, and what the user tells next can be a sentence of its own ("on tuesday i got my chip", "i'm so proud"):
+#: then the stop stays. It does so only in a message of nothing else: a date, a time or a good word after the age, and before and after that
+#: only the whole phrases of ``_GOOD_NEWS``. With any other word the stop is left out and the age is read as without it, because no list of
+#: the words that tell of a blow is complete. The list holds phrases and no single small words, which together can tell of a blow as well
+#: ("now it is so still"); nobody but the user is in it, and no second day or age.
+_GOOD = "proud|happy|grateful|thankful|excited|blessed|glad|relieved|celebrating|clean|sober"
+_I_AM_GOOD = rf"(?:i(?:'?m| am)|we(?:'?re| are)) (?:(?:so|really|very|super|still|finally) )?(?:{_GOOD})"
+_CHIP = "chip|coin|medal|medallion|token|cake|party"
+_GOOD_NEWS = (
+    rf"(?:[ .,!:;\n-]*+(?<![^\W_])(?:(?:and|then) )?(?:so )?(?:{_I_AM_GOOD}|{_GOOD}|(?:i|we) (?:(?:just |finally )?(?:got|get)|have|had) (?:my|our|a|the) (?:{_CHIP})|"
+    rf"(?:(?:my|our|a|the) )?(?:{_CHIP}|coffee|meetings?|celebration|anniversary|birthday|milestone)|was (?:the|my|our) (?:party|meeting|celebration)|"
+    r"(?:(?:life )?is |was )?(?:good(?: news)?|great(?: news)?|amazing|awesome|wonderful|worth it)|(?:i|we) celebrated?|i sponsor others|it gets (?:easier|better)|"
+    r"thanks|thank you|yay|hey|hi|hello|we did it|guess what[?]?)(?![^\W_]))*+[ .,!:;\n-]*+")
+_MILESTONE = re.compile(rf"{_GOOD_NEWS}(?<![^\W_])i(?:'?ve)?"
+                        r"(?: (?:have|just|finally|only|already|recently|also|actually|really|now)){0,3} hit (?:my|our) \Z")
+_MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+#: The days of a month, as typed and as the reading that takes digits for letters has them ("21st", "2ist"): no other word is a day.
+_DAYS = "|".join(f"{day}{end}|{str(day).translate(str.maketrans('013457', 'oieast'))}{end}" for day in range(1, 32)
+                 for end in ({1: "st", 2: "nd", 3: "rd"}.get(day % 10 if day // 10 != 1 else 0, "th"),))
+_AFTER_A_MILESTONE = re.compile(
+    rf" (?:on (?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|christmas|my birthday|(?:{_MONTHS})(?: (?:{_DAYS}|[0-9]{{1,2}}))?)|"
+    rf"in (?:{_MONTHS}|[0-9]{{4}}|(?:the )?(?:spring|summer|autumn|fall|winter))|yesterday|today|now|(?:after|before) (?:that|this)|since then|from now on|"
+    r"(?:tonight|last (?:week|month|year|weekend))(?= [a-z])|every (?:day|minute|step|hour|week) (?:was|is|counts?|matters?)|it'?s been|"
+    rf"so (?:{_GOOD})|(?:so )?{_I_AM_GOOD})(?![^\W_]){_GOOD_NEWS}\Z")
+_UNIT_OF = {"d": "day", "m": "month", "w": "week", "y": "year"}
+#: What such an age has in any case; it starts with a full stop, which the search finds fast.
+_AGE_STOP = re.compile(r"[.](?:[ -]{0,3}o(?:lds?|s)?(?![^\W_])|(?<=(?:yo|/o|os|yr|rs|mo|th|hs|wk|ks)[.]) [a-z0-9])")
 _COMPOUNDS = {
     "self": "harm|hurt|injur|mutilat|inflict|delet|defen[cs]|destruct|kill|cut|abus|hat|loath|doubt|esteem|care|immolat", "ov[ae]r": "dos",
     "od": "ed|ing", "un": "aliv", "co": "work|codamol", "good": "bye", "pain": "free(?![a-z])", "head": "on(?![a-z])",
     "anti": "depressant|freeze|histamine|psychotic", "beta": "blocker", "weed": "killer", "next": "door", "in": "law",
     f"(?:{_KIN})s?": rf"in[ {_DASH}]+law", "ex": "husband|wife|boyfriend|girlfriend|partner|bf|gf", "step": f"grand|{_KIN}",
-    _AGE: rf"(?:{_AGE_UNIT}|y/?os?)(?![a-z])", f"(?:[0-9]{{1,2}})?{_AGE_UNIT}": "old",  # also "16yr" before "old"
+    _AGE: rf"(?:{_AGE_UNIT}|{_AGE_O})(?![a-z])", f"(?:[0-9]{{1,2}})?{_AGE_UNIT}": "old",  # also "16yr" before "old"
+    _ANY_AGE: rf"(?:{_ANY_UNIT}/?[ {_DASH}]*old|{_AGE_O}(?![a-z]))", _TENS: rf"{_ONES}[ {_DASH}]+{_ANY_UNIT}[ {_DASH}]*old",
+    rf"{_ANY_AGE}[ {_DASH}]*(?:days?|[dmwy])": "old",
 }
 #: With a second half after it, which few dashes have; ``_read_long_dash`` looks up the first half.
 _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(_COMPOUNDS.values())})")
@@ -162,6 +222,9 @@ _INNER_LONG_DASH = re.compile(rf"[{_DASH}](?<=[a-z0-9].)[{_DASH}]*+(?={'|'.join(
 _COMPOUND = re.compile("(?:^|[^a-z0-9])(?:step)?(?:" + "|".join(f"{first}\n(?:{second})" for first, second in _COMPOUNDS.items()) + ")")
 #: An opening bracket ends the reach of a negation cue that stands before it.
 _OPENING_BRACKETS = "([{"
+#: So do "&" and "+" that stand for "and" ("not ok & ..."; WS-12.F8). No joint: "&" between single letters (r&b), "+" after a number or
+#: at the end of a word (18+, lgbtq+).
+_AND_SIGN = re.compile(r"&(?!(?<=\b[a-z]&)[a-z]\b)|(?<= )[+](?! ?[0-9])|(?<=[a-z])[+](?=[a-z])")
 _BRACKETS_END = str.maketrans(dict.fromkeys(_OPENING_BRACKETS, " - "))
 _NOTHING_BUT = "nothing but "
 #: Hedge and intensifier adverbs left out of the plain copy of a clause (fix batch 1): they never change what a
@@ -406,7 +469,7 @@ def _mark_inner_symbols(match: re.Match[str]) -> str:
 def _read_long_dash(match: re.Match[str]) -> str:
     """A long dash before the second half of a listed compound: "-" when the first half stands before it, else as typed."""
     text, (start, end) = match.string, match.span()
-    return "-" if _COMPOUND.search(f"{text[max(0, start - 13):start]}\n{text[end:end + 10]}") else match.group()
+    return "-" if _COMPOUND.search(f"{text[max(0, start - 24):start]}\n{text[end:end + 24]}") else match.group()
 
 
 def _with_dashes_read(form: str) -> tuple[str, str]:
@@ -470,7 +533,37 @@ def _variants(form: str) -> list[str]:
     return variants + [text.replace(_NOTHING_BUT, "") for text in variants if _NOTHING_BUT in text]
 
 
+def _has_stopped_age(text: str) -> bool:
+    if ("." in text and _AGE_STOP.search(text)) or "y-o" in text:  # the hyphen: "16-y-o"
+        return _STOPPED_AGE.search(text) is not None
+    return False
+
+
+def _cut_age(match: re.Match[str]) -> str:
+    """An age with full stops as it was typed, marked where its first stop cuts it. A stop after the age may end a sentence, so it
+    cuts only after "my 16 yo." and before a word that goes on: "ill for 3 wks. in fact ..." is left as it is."""
+    if match["late"] and not ((match["on"] or match["on_bare"]) and match.string.endswith(_OWNERS, 0, match.start())):
+        return match.group()
+    return f"{match[1]}{match[2]}^{match.string[match.end(2):match.end()]}"
+
+
+def _uncut_age(match: re.Match[str]) -> str:
+    """The same age in its usual spelling; "my 6 mo." with no "old" loses its full stop only, and a milestone keeps it."""
+    if match["bare"]:
+        text, start = match.string, match.start()
+        milestone = match[1].endswith(" ") and _AFTER_A_MILESTONE.match(text, match.end()) and _MILESTONE.match(text[:start])
+        return f"{match[1]}{match[2]}" if text.endswith(_OWNERS, 0, start) and not milestone else match.group()
+    return f"{match[1].rstrip(' -')} {_UNIT_OF[match[2][0]]} old{"'s" if match["own"] else ""}"
+
+
+def _uncut_ages(match: re.Match[str]) -> str:
+    """The same in a message with "4 y.o.s": its repaired copy says "4 y o s", as it does for "4 y.o.'s"."""
+    return _uncut_age(match).replace("'s", "")
+
+
 def _clauses(text: str) -> list[str]:
+    if _has_stopped_age(text):
+        text = _STOPPED_AGE.sub(_cut_age, text, MAX_UNCUT_AGES)
     parts = _PUNCTUATION_BREAK.split(text)
     if "but" in text or "however" in text or "though" in text or "yet" in text:  # "although" holds "though"
         parts = [piece for part in parts for piece in _WORD_BREAK.split(part)]
@@ -577,6 +670,11 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
         if text != form:
             others += _variants(text)
     others += [text for text in repaired if text != form and text not in read]
+    if any(map(_has_stopped_age, dict.fromkeys((form, *read)))):  # a line break may stand inside the age
+        # With more ages than are read so, the other copies would cost as much again and say the same.
+        texts = (form, *others) if len(_STOPPED_AGE.findall(form)) <= MAX_UNCUT_AGES else (form,)
+        uncut = _uncut_ages if ".o.s" in form else _uncut_age
+        others += [aged for text in texts if (aged := _STOPPED_AGE.sub(uncut, text, MAX_UNCUT_AGES)) != text]
     added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
     if any(word in form for word in _DREAM_WORDS):
         added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
@@ -721,6 +819,9 @@ class _Variant:
         lo = max(clause_start, match_start - _NEGATION_LOOKBACK)
         tokens = _TOKEN.findall(self.text, lo, match_start)
         bracket = max(self.text.rfind(sign, lo, match_start) for sign in _OPENING_BRACKETS)
+        if "&" in self.text or "+" in self.text:
+            signs = (sign.start() for sign in _AND_SIGN.finditer(self.text, lo, match_start + 2))  # with the two letters after the last one
+            bracket = max(itertools.chain((bracket,), (sign for sign in signs if sign < match_start)))
         outside = 0 if bracket == -1 else len(_TOKEN.findall(self.text, lo, bracket))
         if tokens and lo > clause_start and _WORD_CHAR.match(self.text, lo - 1) and _WORD_CHAR.match(self.text, lo):
             tokens = tokens[1:]  # the read started inside a word: drop the partial token
@@ -728,7 +829,7 @@ class _Variant:
         if self._plain_from is not None and index >= self._plain_from:
             typed = [not (token in _SPELLED_AUXILIARIES and before in _SPELLED_SUBJECTS) for before, token in zip(["", *tokens], tokens)]
             tokens, outside = list(itertools.compress(tokens, typed)), sum(typed[:outside])
-        # A cue before an opening bracket does not reach a match after it; what stands there can still tell a struggle.
+        # A cue before an opening bracket or a sign for "and" does not reach a match after it; what stands there can still tell a struggle.
         start = max(outside, len(tokens) - NEGATION_WINDOW)
         for position in range(len(tokens) - 1, start - 1, -1):
             if tokens[position] in NEGATION_SCOPE_BREAKS:

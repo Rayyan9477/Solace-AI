@@ -1001,6 +1001,13 @@ async def test_ws14_f7_make_user_has_an_operator_admit_the_address_first_in_stri
     assert ran == ([(command, f"{user.email}\n", 0)] if profile == "strict" else [])
 
 
+async def test_make_user_takes_an_address_that_was_admitted_before(monkeypatch):
+    """One admission starts a program in a container (seconds); a suite with a thousand users admits them all at once."""
+    monkeypatch.setattr(e2e, "_compose", lambda *_, **__: pytest.fail("a second admission"))
+    user = await e2e.make_user(_AccountStack(profile="strict"), verified=False, consents=False, admitted="user-1@test.invalid")
+    assert user.email == "user-1@test.invalid"
+
+
 def test_ws14_f7_an_address_that_cannot_be_admitted_stops_the_test_without_naming_it(monkeypatch):
     monkeypatch.setattr(e2e, "_compose", lambda *_, **__: subprocess.CompletedProcess([], 2, "", "admissions: line 1 is bad"))
     with pytest.raises(RuntimeError, match="scripts.admissions exited 2") as failed:

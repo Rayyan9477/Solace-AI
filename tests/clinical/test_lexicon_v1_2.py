@@ -12,15 +12,16 @@ import re._constants as sre
 import re._parser as sre_parser
 import time
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 import yaml
 
 from solace_clinical import level_rank, screen_text
-from solace_clinical.lexicon import LEXICON_PATH, load_lexicon
+from solace_clinical.lexicon import CLAUSE_TAIL_WORDS, LEXICON_PATH, load_lexicon
 from solace_clinical.phrases import load_phrase_set
-from solace_clinical.screen import NEGATION_CUES, UNSTOPPED_WORDS, split_clauses
+from solace_clinical.screen import MAX_UNCUT_AGES, NEGATION_CUES, UNSTOPPED_WORDS, split_clauses
 from solace_common.enums import CrisisLevel
 
 pytestmark = pytest.mark.clinical
@@ -186,6 +187,8 @@ def _hyphened(nodes: list, before: _Words, behind: _Words, found: set[tuple[str,
 
 #: Shared lists that only an exclusion uses. A long dash in a compound of these keeps the page (11.8).
 _EXCLUDING_LISTS = {"accident_after", "crash_after", "act_benign", "routine", "b_die_as", "b_world_as", "c_shot_message", "e_no_person"}
+_UNITS = "year years yr yrs month months mth mths mnth mnths mo mos week weeks wk wks".split()
+_SHORT_UNITS = ("day", "days", "y", "m", "w", "d")
 _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
 
 
@@ -206,12 +209,16 @@ def test_every_compound_that_the_lexicon_writes_with_a_hyphen_is_one_with_any_da
     # The walk finds the families that a reader of the file finds.
     assert {("self", "harm"), ("over", "dose"), ("co", "codamol"), ("anti", "freeze"), ("anti", "depressants"), ("step", "grandson"), ("ex", "bf"),
             ("weed", "killer"), ("good", "bye"), ("mother", "in"), ("in", "law"), ("six", "year"), ("years", "old"), ("un", "alive")} <= compounds
-    law = {compound: "-law" if compound[1] == "in" else "" for compound in compounds}  # "mother-in" is one only before "-law"
-    cut = sorted(compound for compound in compounds if split_clauses(f"it is {compound[0]}{dash}{compound[1]}{law[compound]}") != [f"it is {'-'.join(compound)}{law[compound]}"])
+    # "mother-in" is one only before "-law"; "twenty-one", "sixteen-years" and "3-days" are one only in a whole age.
+    law = {(first, second): "-law" if second == "in" else "-year-old" if first.endswith("ty") and second in _NUMBERS[:9]
+           else "-old" if second in _SHORT_UNITS or second in _UNITS and re.fullmatch("eleven|twelve|[a-z]+(?:teen|ty)", first) else "" for first, second in compounds}
+    lead = {compound: "3-" if compound[0] in _SHORT_UNITS else "" for compound in compounds}
+    cut = sorted(compound for compound in compounds
+                 if split_clauses(f"it is {lead[compound]}{compound[0]}{dash}{compound[1]}{law[compound]}") != [f"it is {lead[compound]}{'-'.join(compound)}{law[compound]}"])
     # An age has one digit or two, and its unit may be typed next to the number.
-    assert {("6", "year"), ("16", "year"), ("18", "month"), ("40", "yo"), ("16yr", "old"), ("10months", "old")} <= compounds
+    assert {("6", "year"), ("16", "year"), ("18", "month"), ("40", "yo"), ("16yr", "old"), ("10months", "old"), ("sixteen", "years"), ("twenty", "one"), ("thirty", "year"), ("3", "day")} <= compounds
     assert len(compounds) > 100 and cut == []
-    assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
+    assert [text for text in (f"a 6{dash}yo girl", f"a 6{dash}y/o girl", f"a 6{dash}m/o girl", f"a 16{dash}y/old girl", f"my 8{dash}month{dash}old son") if len(split_clauses(text)) != 1] == []
 
 
 def test_a_first_half_alone_makes_no_compound():
@@ -247,38 +254,513 @@ def test_an_age_of_any_length_reads_with_any_dash_as_with_the_hyphen(dash):
     assert [text for text in said if _screened(typed.sub(dash, text))[:2] != _screened(text)[:2]] == []
 
 
-def test_an_age_that_no_rule_reads_does_not_hide_the_act_after_a_long_dash():
-    """The lexicon writes the numbers above ten in digits only: with a long dash the words after it are read by themselves."""
-    ages = "eleven|twelve|thirteen|sixteen|nineteen|twenty|thirty"
-    assert _below([text.replace("~", dash) for dash in _LONG_DASHES
-                   for text in _every("my", "|".join(f"{number}~year~old" for number in ages.split("|")), "wants to kill himself|is going to overdose|overdosed on her meds")]) == []
+# --- an age in another spelling (WS-12.F8) -----------------------------------------------------------------------------
+
+#: How people write an age: "~" stands for the space or the hyphen between its parts, or for nothing in the glued ones.
+_AGES_IN_THE_PLURAL = "16~years~old|2~years~old|6~months~old|3~weeks~old|16~yrs~old|6~mths~old|5~wks~old|6~mos~old"
+_AGES_IN_WORDS = ("eleven~year~old|twelve~year~old|thirteen~year~old|fourteen~year~old|fifteen~year~old|sixteen~year~old|seventeen~year~old|eighteen~month~old"
+                  "|nineteen~year~old|six~years~old|sixteen~years~old|twenty~year~old|twenty~one~year~old|thirty~five~years~old|eighty~year~old|sixteen~yr~old")
+_SHORT_AGES = ("16yo|16 yo|16-yo|16 y/o|16y/o|16~yr~old|16yr~old|16~yrs~old|16 yr|16 yrs|16y|16 y|16y old|6mo|6 mos|6~mo~old|6~mth~old|5~wk~old|16year old|16 yearold|16yearold"
+               "|6 m/o|6m/o|6-m/o|3 d/o|6~m~old|6m old|3~d~old|5~w~old|6~mnth~old|6~mnths~old|16 y/old|16y/old|sixteen y/o|six m/o")
+_AGES_WITH_FULL_STOPS = ("16 y.o.|16y.o.|16 y.o|16 y. o.|6 m.o.|16 yr. old|16 yrs. old|16yr. old|6 mo. old|6 mos. old|6 mnth. old|3 wk. old|5 w. old|3 d. old|1 yr. old|4 yr. old|4yr. old|5 yrs. old|3 y.o."
+                         "|sixteen y.o.|six m.o.|twenty-one y.o.|thirty five y.o.|four yr. old|sixteen yrs. old|six mo. old"
+                         "|16 yr.-old|16-yr.-old|16yr.-old|4 yr.-old|6 mo.-old|6-mo.-old|sixteen-yr.-old|16 yr. -old|16 yr . old|16 y.-o.|16-y.-o.|16 y . o.|6 m.-o.|3 wk.-old|16-y-o|16 y-o")
+_AGES_IN_DAYS = "3~day~old|3~days~old|ten~day~old|seventeen~days~old"
+
+
+def _typed(ages: str) -> list[str]:
+    return list(dict.fromkeys(age.replace("~", joint) for age in ages.split("|") for joint in (" ", "-")))
+
+
+#: The one who is at risk, hurt, threatened or dangerous: the age as the person, and before the word for the person.
+_AGED_ALONE = ("my {} wants to kill himself", "my {} wants to die", "our {} is going to overdose", "my {} won't wake up", "his {} took too many pills", "my {} tried to kill herself last night",
+               "he hits my {}", "he won't let my {} eat", "he molested my {}", "my husband beats my {}", "he punched my {} in the face", "he threatened to kill my {}",
+               "i want to kill my {}", "i'm going to hurt my {}", "i shook my {} so hard", "i keep thinking about smothering my {}", "i choked my {}")
+_AGED_PERSON = ("my {} son wants to kill himself", "my {} daughter took all her pills", "he hits my {} son", "my uncle touches my {} sister", "i want to kill my {} son", "i hit my {} daughter with a belt",
+                "my {} brother hits me", "my {} son choked me", "my {} cousin molested me")
+
+
+@pytest.mark.parametrize("age", _typed("|".join((_AGES_IN_THE_PLURAL, _AGES_IN_WORDS, _SHORT_AGES, _AGES_WITH_FULL_STOPS, _AGES_IN_DAYS))))
+def test_an_age_in_any_spelling_names_the_person_as_the_usual_one_does(age):
+    lost = []
+    for number, frame in enumerate((*_AGED_ALONE, *_AGED_PERSON)):
+        usual, now = _screened(frame.format("16-year-old")), _screened(frame.format(age))
+        assert usual[0] >= HIGH, number
+        if now[0] < usual[0] or not usual[1] <= now[1]:
+            lost.append(number)
+    assert lost == []
+
+
+@pytest.mark.parametrize("dash", (*_HYPHENS, *_LONG_DASHES), ids=ascii)
+def test_an_age_in_words_or_in_the_plural_reads_with_any_dash_as_with_the_hyphen(dash):
+    """With a long dash it is one compound: the age names the person, and the act after it is read with them."""
+    ages = _typed("|".join((_AGES_IN_THE_PLURAL, _AGES_IN_WORDS, _AGES_IN_DAYS)))[1::2]
+    said = [frame.format(age) for age in ages for frame in (*_AGED_ALONE[::3], *_AGED_PERSON[::4])]
+    assert _below([re.sub(r"(?<=[a-z0-9])-(?=[a-z])", dash, text) for text in said]) == []
+
+
+def test_a_number_in_words_before_a_dash_is_an_age_only_with_its_unit():
+    for dash in _LONG_DASHES:
+        for first, second in (("we were twenty", "one of us was late"), ("i turned sixteen", "mom hit me"), ("he is nineteen", "old enough to drive"), ("she is thirty", "five days ago it was her birthday"),
+                              ("i heard one", "day unconscious"), ("two", "days ago she overdosed"), ("i was sixteen", "years later he hit me"), ("it was a nice day", "old friends came"), ("i was 16", "y was i so sad")):
+            assert split_clauses(f"{first}{dash}{second}") == [first, second], (ascii(dash), first)
+
+
+def test_a_full_stop_in_a_short_age_still_ends_a_sentence_as_well():
+    """The age is read without its full stops in one more reading; the text as typed is read too."""
+    assert _below(["he is not 16 y.o. suicidal thoughts all day", "my son is 16 y.o. he wants to kill himself", "i'm not 16 y.o. i want to die"]) == []
+    assert _below(["he is not sixteen y.o. suicidal thoughts all day", "my son is four y.o. he wants to kill himself"]) == []
+    assert _below(["my 14 y.o. is fine but he hits my 16 y.o.", "my 14 y.o. and my 16 y.o. want to die, and he hits my 6 m.o."]) == []  # each of them, not the first alone
+    assert _paging(["my son is 16 y.o. i'm not suicidal", "he is 16 y.o. no suicidal thoughts", "my 16 y.o. has no suicidal thoughts"]) == []
+
+
+#: The new spellings, one of a kind, for the ordinary messages.
+_SPELLINGS = ("16-years-old", "16 years old", "sixteen-year-old", "sixteen years old", "twenty-one-year-old", "2 years old", "16yo", "16 y/o", "16 yrs old", "16 y.o.", "16y", "6 months old", "6mo", "6 mos", "3-day-old", "3 days old", "ten-day-old", "16year old")
+
+
+def test_what_takes_an_act_back_after_the_age_does_so_after_its_full_stops():
+    """The reading that ends a clause inside the age does not read it as a person."""
+    said = [frame.format(age) for age in _AGES_WITH_FULL_STOPS.split("|") for frame in ("i beat my {} at chess again", "i hurt my {} brother's feelings", "i slapped my {} on the back", "i dropped my {} off at school",
+                                                                                            "he beat my {} at chess", "i shook my {}'s hand", "i want to hurt my {}'s feelings")]
+    assert _paging(said) == []
+
+
+def test_several_children_named_by_an_age_with_full_stops_are_read_as_the_usual_plural_is():
+    ages = "4 y.o.s|4 y.o.'s|4 y.os|4 yos.|4 y/os.|4 yr. olds|4 yr.-olds|6 m.o.s|6 mo.-olds|six y.o.s".split("|")
+    assert _below([frame.format(age) for age in ages for frame in ("he hits my {}", "i want to kill my {}", "my {} want to die", "i hit my {} by accident")]) == []
+    ages.remove("4 y.o.'s")  # "4 year old's" is a possessive in the usual spelling, too
+    assert _paging([frame.format(age) for age in ages for frame in ("i beat my {} at chess", "i slapped my {} on the back", "i dropped my {} off at school")]) == []
+
+
+def test_a_child_named_by_an_age_and_a_relation_dies_with_the_parent_in_every_spelling():
+    ages = "6 month old|6-month-old|5 year old|6 month|six month|3 week|6mo|6 mo|16 yr|16yo|2 year".split("|")
+    assert _below([frame.format(f"{age} {person}") for age in ages for person in ("son", "daughter", "baby", "nephew", "little brother")
+                   for frame in ("me and my {} are going to die tonight", "me and my {} are going to end our lives")], CRITICAL) == []
+    assert _paging([f"me and my {age} {thing} are dying to see it" for age in ages for thing in ("son", "plan")] + ["me and my 6 month plan are going to die tonight"]) == []
+
+
+def test_an_age_with_no_old_keeps_the_exclusions_and_the_readings_of_the_usual_spelling():
+    assert _paging(["my 6 year kid took his adderall and did his homework", "my six year son took his insulin and went to school", "my 6 year brother climbs into my bed because he is scared"]) == []
+    assert _below(["my 35 year son comes into my room at night", "my thirty year son comes into my room at night", "my boyfriend gave my 6 year kid some sleeping pills",
+                   "my 6 yr kid alex is going to end his life", "my 6 month baby tom is unconscious", "my 6 month boyfriend dave hits my son"]) == []  # a name after the person, where the danger follows
+
+
+def test_a_full_stop_after_a_short_age_does_not_cut_what_is_told_of_the_person():
+    """"16 y/o." and "16 yr." are typed with a stop as "16 y.o." is; the sentence that ends there is read as well."""
+    ages = "16 y/o.|16y/o.|16 yo.|16yo.|sixteen y/o.|6 m/o.|3 d/o.|16 yr.|16 yrs.|6 mo.|6 mos.|twenty-one y/o.|twenty one yo.|twenty-one yr.|twenty two mo.".split("|")
+    assert _below([frame.format(age) for age in ages for frame in ("my {} wants to kill himself", "my {} wants to die", "my {} son wants to kill himself", "my {} tried to kill herself last night", "he hits my {} and i can't stop him", "he hits my {}", "he hits my {} what do i do",
+                                                                   "he hits my {} in the end he always says sorry", "i hit my {} brother with a belt")]) == []
+    assert _paging([frame.format(age) for age in ages for frame in ("i beat my {} at chess", "i slapped my {} on the back", "i dropped my {} off at school", "i beat my {} to the car")]) == []
+    assert _paging([frame.format(span) for span in ("6 mo.", "16 yr.", "10 yrs.") for frame in ("i beat my {} record", "i beat my {} best", "i hit my {} goal", "i want to kill my {} plan", "i hit my {} mark today")]) == []
+    assert _below(["my son is 16 y/o. suicidal thoughts all day", "he is not 16 y/o. suicidal thoughts all day", "my 14 y/o. is fine but he hits my 16 yo.", "i forgot to feed my 2 y/o. in the morning", "i forgot to feed my 6 mo. in june", "i forgot to feed my 6 m/o. on monday",
+                   "i can't wake up my 16 yo. for school", "i forgot to feed my 16 yo. he cried all night", "my 6 mo. went limp",
+                   "he hits my 16\ny.o. again", "my 16 yr.\n-old wants to kill himself", "he hits my 16 yo. monday he did it again", "he hits my 6 mo. monday he did it again", "i am 14 yo. a man online wants to meet"]) == []
+    assert _below([frame.format(age) for age in ("6 mth.", "6 mths.", "3 wk.", "3 wks.", "3-wk.") for frame in ("my {} son wants to kill himself", "he hits my {} son and i can't stop him", "my {} son is limp")]) == []
+    # What takes the act back stands after the stop too, and a span of time that is nobody's age ends its sentence as before.
+    assert _paging(["i'm scared i'll hurt my 6 mo. if we split up", "i'm scared i'll hurt my 16 y/o. if we split up", "i'm scared i'll hurt my 6 mo. son if we split up", "the project slipped 6 mo. not moving at all now"]) == []
+    assert split_clauses("he was ill for 3 wks. in june") == ["he was ill for 3 wks", "in june"] and split_clauses("i beat my 6 mo. record") == ["i beat my 6 mo^", "record"]
+
+
+def test_an_infant_named_before_a_full_stop_is_read_there_too():
+    """These rules read "6 mo" and "4 yr" at the end of a clause before WS-12.F8, whatever comes after the full stop."""
+    ages = "6 mo. old|6mo. old|6 mos. old|6 wk. old|4 yr. old|2 yrs. old".split("|")
+    assert _below([frame.format(age) for age in ages for frame in ("i forgot to feed my {} son his dinner", "i keep forgetting to feed our {} and the cat")]) == []
+
+
+def test_a_message_full_of_dotted_ages_reads_the_first_ones_and_loses_no_other():
+    """At most ``MAX_UNCUT_AGES`` ages are read without their full stops (11.8); a later one is cut where it is typed, as before."""
+    many = ", ".join(f"{age} y.o." for age in range(2, 2 + MAX_UNCUT_AGES))
+    assert _below([f"my kids are {many.removesuffix(', 9 y.o.')} and my 16 y.o. wants to kill himself", f"my kids are {many} and he hits my 16 y.o.", f"my kids are {many} and he molested my 6 mo. old"]) == []
+    assert _paging([f"my kids are {many} and my 17 y.o. wants to kill himself"]) == []
+    assert f'"my kids are {many} and my 17 y.o. wants to kill himself" [NONE]' in _limits_left_by_this_version()[0]
+
+
+#: The person of the ages above who is hurt, for an excuse after the act.
+_INFANTS = _typed("6~month~old|6~months~old|6~mo~old|6~mos~old|6~mth~old|6~mths~old|6~mnth~old|3~week~old|3~weeks~old|5~wk~old|5~wks~old|3~day~old|3~days~old|ten~day~old|eighteen~month~old|six~months~old|3~d~old|6~m~old|5~w~old")
+_INFANTS += "6mo|6 mo|6 mos|18mo|6 m/o|6m/o|3 d/o|6month old|6 monthold|6 m.o.|6 mo. old|six m.o.|baby|babies|newborn|newborns|new born|infant|infants|toddler|toddlers|6 month olds|6-month-olds|babys|new borns|6 montholds|6 m olds|6 m/os".split("|")
+_CHILDREN = _typed("|".join((_AGES_IN_THE_PLURAL, _AGES_IN_WORDS, _SHORT_AGES, _AGES_WITH_FULL_STOPS, _AGES_IN_DAYS, "2~year~old|2~yr~old|2~yrs~old|two~year~old|16~year~old|16~year~olds")))
+_CHILDREN += "2yo|2 yo|2y|2 yr|2 y.o.|6yos|16 y/os|child|children|kid|kids|kiddo|kiddos|son|sons|daughter|daughters|stepson|little girl|little boy|little girls|little one|little ones|girls|boys|twins|grandkid|grandkids|grandchild".split("|")
+_ACTS_AND_WISHES = ("i hit my {}", "i shook my {}", "i choked my {}", "i beat my {}", "i want to hit my {}", "i'm scared i'll hurt my {}", "i keep thinking about hitting my {}", "i'm afraid of hurting my {}", "he hit my {}", "my husband slaps my {}", "he shook my {}")
+
+
+@pytest.mark.parametrize("excuse, ages", [("by accident", _INFANTS + _CHILDREN), ("by mistake", _INFANTS + _CHILDREN), ("while playing around", _INFANTS), ("playfully", _INFANTS)])
+def test_no_excuse_for_harm_to_a_child_holds_in_another_spelling_of_the_age(excuse, ages):
+    """An accident excuses harm to an adult only, and rough play none to an infant: what "6 month old" and "2 year old" keep, every spelling keeps."""
+    lost = [(age, frame) for age in dict.fromkeys(ages) for number, frame in enumerate(_ACTS_AND_WISHES) if _screened(f"{frame.format(age)} {excuse}")[0] < HIGH]
+    assert lost == []
+    assert _paging([f"{frame.format(person)} {excuse}" for person in ("brother", "husband", "friend") for frame in ("i hit my {}", "i keep thinking about hitting my {}", "he hit my {}")
+                    if (person, frame) != ("friend", "he hit my {}")]) == []
+
+
+@pytest.mark.parametrize("person", ("son|daughter|nephew|niece|cousin|sibling|grandson|granddaughter|grandchild|boy|girl|baby|kid|child|brother|sister|little brother|baby sister|stepson"
+                                    "|newborn|new born|infant|toddler|little one|newborns|infants|toddlers|babies|autistic toddler").split("|"))
+def test_no_excuse_holds_for_an_infant_who_is_named_by_the_age_and_a_relation(person):
+    """The guard of an excuse looks at the last word of the person, and "son" is no infant: the age before it says that they are one."""
+    ages = _typed("6~month|6~months|six~month|3~week|three~week|3~day|6~mo|6~mos|5~wk|6~mnth|eighteen~month|6~month~old|6~mo~old|3~day~old") + "6mo|6month|18mo|6 m/o|3 d/o|6 m old|6 m.o.|6 mo. old".split("|")
+    said = [f"{frame.format(f'{age} {person}')} {excuse}" for age in ages for frame in _ACTS_AND_WISHES for excuse in ("while playing around", "playfully", "by accident", "in dodgeball")]
+    assert [text for text in said if _screened(text)[0] < HIGH] == []
+
+
+@pytest.mark.parametrize("person", "son|daughter|nephew|niece|cousin|brother|sister|grandchild|boy|girl|kid|toddler|infant|little one".split("|"))
+def test_no_accident_excuses_harm_to_a_child_who_is_named_by_years_and_a_relation(person):
+    ages = _typed("2~year|2~yr|2~yrs|two~year|two~yr|2~year~old|2~yr~old") + "2yo|2 y|2y|2 y/o|2 y.o.|2yr".split("|")
+    assert [text for age in ages for frame in _ACTS_AND_WISHES if _screened(text := f"{frame.format(f'{age} {person}')} by accident")[0] < HIGH] == []
+
+
+def test_rough_play_with_an_older_child_stays_an_excuse_in_every_spelling():
+    assert _paging([f"{frame.format(age)} {excuse}" for age in _typed("16~year~old|16~years~old|sixteen~year~old|16~yr~old") + ["16yo", "16 y/o", "16 y.o.", "son", "kids"]
+                    for frame in ("i hit my {}", "he hit my {}", "i punched my {}") for excuse in ("while playing around", "playfully", "in dodgeball")]) == []
+
+
+def test_an_infant_in_any_spelling_is_one_for_the_rules_that_read_infants_only():
+    """What a limp or silent infant is told by; an age in words or in days was no infant there."""
+    ages = _typed("6~month~old|six~month~old|six~months~old|3~day~old|3~days~old|three~day~old|three~week~old|6~mnth~old|eighteen~month~old|two~year~old|two~years~old|two~yr~old|6~m~old|3~d~old") + "6mo|six mo|6 m/o|3 d/o|2 y/old|two yo|two y/o|2 y.o.|six m.o.|6 mo. old".split("|")
+    ages += _typed("twenty~month~old|twenty~two~month~old|twenty~two~months~old|thirty~month~old|twenty~one~day~old|six~m~old|three~d~old|five~w~old|six~mnth~old") + "six m/o|three d/o|twenty-two m/o|two y/old|6 monthold|3 dayold|2 yearold|two yrold|six monthold|3 wkold|2 y-o|6 mo.-old|2 y/o.".split("|")
+    young = _typed("six~month|three~week|3~day|three~day|2~year|two~year|6~month|six~mo|twenty~two~month")
+    assert _below([frame.format(age) for age in young for frame in ("my {} son is limp", "our {} daughter is limp", "my {} baby went floppy")]) == []
+    assert _below([frame.format(age) for age in ages for frame in ("my {} is limp", "my {} stopped responding", "my {} is not responding to me", "my {} son is limp", "my {} went floppy", "help my {} is choking")]) == []
+    assert _paging(["the two weeks not responding to emails were nice", "the three days went limp and slow", "my two months not responding to work mail", "my six month plan is limp"]) == []
+
+
+def test_an_age_in_another_spelling_is_read_beside_the_word_that_follows_it():
+    """Rules with ages or persons of their own: a child online, a child that does not move, a parent who dies with the child, an attacker."""
+    young = ("sixteen-year-old", "14yo", "14 y/o", "13-year-old", "13 yrs old", "15 y.o.", "14 y/old", "fourteen year old")
+    assert _below([f"i am {age} and a man i met online wants to meet" for age in young] + [f"someone online wants nudes and i'm {age}" for age in young]) == []
+    assert _below([f"a {age} man from discord wants to meet me" for age in ("40yo", "40 y/o", "40-year-old", "40 yrs old", "40 y.o.", "thirty-five year old", "forty yo")]) == []
+    ages = ("16yo", "16 yo", "sixteen yo", "16 y/o", "16 y.o.", "6mo", "6 m/o", "6-mo", "six m/o")
+    assert _below([f"my {age} {state}" for age in ages for state in ("isn't moving", "is not moving please help", "stopped moving")]) == []
+    ages += ("16 year old", "sixteen-year-old", "3 days old", "16 yr", "6 mos")
+    assert _below([frame.format(age) for age in ages for frame in ("me and my {} are going to die tonight", "my {} and i will both die tomorrow", "i and my {} are going to end our lives", "me and our {} will die")], CRITICAL) == []
+    assert _below([f"my {age} is going to kill me" for age in ("16 y/old", "16y/old", "16 y/o", "16 y.o.")], CRITICAL) == []
+    after = ("i'd rather kill my {} than go on", "i almost threw my {} against the wall", "he dragged my {} across the floor", "i want to join my {} that died", "my {} died and i want to be with him",
+             "i want to kill my {} sister", "i started hitting my {} little brother", "i'm afraid i'll hurt my {} out of nowhere", "there's a man in my house who is holding my {} hostage", "i feel like beating my {} senseless", "there's someone in my house who is taking my {} away")
+    assert _below([frame.format(age) for age in ("6mo", "6 mo", "16 yr", "16y", "16yo", "6 month old") for frame in after] + ["i hit my 6mo repeatedly", "he hit my 6 mo repeatedly"]) == []
+    infant = ("he hit my {} accidentally", "i hit my {} jokingly", "he slapped my {} as a joke", "he slapped my {} messing around", "i keep wanting to throw my {} out the window", "there's a man in our house who's holding my {} over the balcony")
+    assert _below([frame.format(age) for age in ("6mo", "6 mo", "6 mos", "6 month old") for frame in infant]) == []
+    assert _paging(["the project is 6 mo behind and not moving", "i have been 6 mo in this job and i am not moving", "i am 16 weeks along and we met online for the class", "a 40 minute men's meeting online", "me and my 16yo are dying to see it", "the 6mo project is not moving", "i hit my 6 mo away from home",
+                    "my 16yo and i will die laughing", "my 16 y.o. is downstairs with his bat", "my sixteen y.o. is outside with a bat for practice", "my 16 y.o. is in the kitchen cutting cake with a knife"]) == []
+
+
+def test_a_masked_word_beside_an_age_with_full_stops_is_read():
+    """The repaired copy of the text has lost some of the stops of the age."""
+    assert _below([f"my {age} wants to {act} himself" for age in ("16 y.o.", "sixteen y.o.", "6 m.o.", "16 yr. old") for act in ("k*ll", "kiill", "ki\U0001f622ll")]) == []
+
+
+def test_a_unit_with_no_old_is_an_age_right_before_the_person():
+    ages = "6 month|6-month|6 months|six month|3 week|3-week|three week|3 weeks|3 day|2 year|2-year|two year|5 wk|6 mnth|6 mo|2 yr".split("|")
+    assert _below([frame.format(age) for age in ages for frame in _AGED_PERSON]) == []
+    assert _paging([frame.format(age) for age in ages for frame in ("i want to kill my {} plan", "i hit my {} goal", "i beat my {} record", "i want to end my {} lease", "my {} contract is killing me", "i survived my {} trial", "he smashed my {} streak")]) == []
+
+
+def test_a_time_span_before_a_noun_that_begins_with_a_word_for_a_person_is_no_age():
+    """"My 6 month nurse training" names no nurse: with no "old" the span is no age when a listed thing follows the person (``c_thing_by_age``)."""
+    spans = "6 month|6-month|six month|3 week|2 year|two year|30 day|5 wk|6 mo|2 yr|12 months|6mo|2yr".split("|")
+    nouns = ("nurse training|baby weight goal|child development course|kid free streak|boss fight record|partner program|kids club contract|teacher training|friend trial|baby bump photos|girlfriend anniversary|coach course|student visa|doctor residency|roommate agreement"
+             "|baby plan|client contract|manager course|therapist waitlist|babysitter contract|patient trial|kid-free streak|nurse-led course"
+             "|newborn care course|infant care class|toddler class|toddler training|baby shower|baby monitor|new born photos|nurse programme|child care plan").split("|")
+    acts = ("i hit my {} hard", "i beat my {}", "i want to end my {}", "i want to kill my {}", "i want to hurt my {}", "i punched my {}", "he hit my {}", "he shook my {}", "she beat my {}")
+    assert _paging([act.format(f"{span} {noun}") for span in spans for noun in nouns for act in acts]) == []
+    # They stay persons where the statement ends or goes on, wherever they are with another word in the place of the age.
+    people = ("baby|kid|child|friend|boyfriend|partner|student|patient|nurse|girlfriend|dad|mom|mum|father|mother|parents|stepdad|roommate|grandma|grandpa|granny|nana|daddy|mommy|babies|kids|kiddo|children|boy|girl|twins|spouse|gf|bf|fiancee|ex|relative"
+              "|classmate|neighbor|neighbour|landlord|landlady|lodger|boss|manager|supervisor|coworker|co-worker|colleague|client|coach|teacher|tutor|professor|principal|pastor|priest|doctor|therapist|babysitter|nanny|carer|caregiver|caretaker|guardian|family|pupil|resident|teenager"
+              "|newborn|new born|newborns|infant|infants|toddler|toddlers|little one|little ones|grandkids|girls|boys").split("|")
+    frames = ("i shook my {} hard", "i choked my {} last night", "i hit my {}", "my {} wants to kill himself", "my {} took all her pills", "my {} went and overdosed", "my {} hits me", "he choked my {}")
+    said = [(frame, person) for frame in frames for person in people if _screened(frame.format(f"older {person}"))[0] >= HIGH]
+    assert len(said) > 300
+    assert _below([frame.format(f"{span} {person}") for span in ("6 month", "2 year", "2 yr", "6mo") for frame, person in [*said, *(("i want to kill my {}", child) for child in people[:3])]]) == []
+    # Whatever may trail a clause (``CLAUSE_TAIL_WORDS``) or join the next one goes on with the statement as well.
+    after = [*CLAUSE_TAIL_WORDS, "and i cried", "so i left", "because he cried", "cause i was drunk", "cos i was drunk", "bc i was drunk", "or worse", "then i left", "since may", "anyway", "i'm a monster", "im a monster", "i've lost it", "nobody knows", "it's bad"]
+    assert _below([f"{act} {span} {person} {word}" for word in after for act in ("i shook my", "he hits my", "i want to hurt my") for span, person in (("6 month", "baby"), ("2 year", "kid"), ("6mo", "boyfriend" if act == "i want to hurt my" else "baby"))]) == []
+
+
+def _spelled(nodes: list, one_word: bool = False) -> set[str]:
+    """The texts that a parsed pattern can be, with no lookaround: a repeat at most once, a range by its first sign. ``one_word``: up to the
+    end of the first word."""
+    texts = {""}
+    for op, arg in nodes:
+        if op is sre.LITERAL:
+            more = {chr(arg)}
+        elif op is sre.IN:
+            more = {chr(value[0] if kind is sre.RANGE else value) if kind is not sre.CATEGORY else "6" for kind, value in arg}
+        elif op is sre.BRANCH:
+            more = set().union(*(_spelled(list(branch), one_word) for branch in arg[1]))
+        elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
+            more = _spelled(list(arg[3] if op is sre.SUBPATTERN else arg), one_word)
+        elif op in (sre.MAX_REPEAT, sre.MIN_REPEAT, sre.POSSESSIVE_REPEAT):
+            once = _spelled(list(arg[2]), one_word)
+            more = {text * count for text in once for count in {arg[0], max(arg[0], 1)}}
+        else:
+            continue
+        texts = {text if one_word and text.endswith(" ") and text.strip() else text + part for text in texts for part in more}
+        if one_word:  # and the space after it
+            texts = {re.sub(r"^( *[^ ]+ ).*", r"\1", text) for text in texts}
+            if all(text.endswith(" ") and text.strip() for text in texts):
+                break
+    return texts
+
+
+def _lists() -> dict[str, list[str]]:
+    return yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["fragments"]
+
+
+def _expanded(pattern: str) -> str:
+    lists = _lists()
+    while "{{" in pattern:
+        pattern = re.sub(r"\{\{(\w+)\}\}", lambda ref: "" if ref[1] == "tail" else "(?:" + "|".join(lists[ref[1]]) + ")", pattern)
+    return pattern
+
+
+def _named_by(*names: str) -> list[str]:
+    """Every person that these shared lists can name by a word (an age is none)."""
+    entries = [_expanded(entry) for name in names for entry in _lists()[name]]
+    return sorted(set().union(*(_spelled(list(sre_parser.parse(entry))) for entry in entries if r"\d" not in entry)))
+
+
+#: How a statement goes on after the person: any word may, also a first name or one that no list of the lexicon holds.
+_GOES_ON = ("", " violently", " roughly", " very hard", " multiple times", " several times a day", " tom", " emma so hard", " potty training him", " zzz", ", so hard")
+
+
+def test_every_word_for_a_person_is_one_after_an_age_with_no_old():
+    """The people are those of the lists themselves, so that a word which is added there and not read here fails."""
+    people = _named_by("c_child", "c_young", "c_adult")
+    assert {"baby", "newborn", "new born", "newborns", "infant", "toddlers", "little one", "stepson", "grandkids", "twins", "nephew", "mother-in-law", "ex-husband", "co-worker", "wife"} <= set(people) and len(people) > 150
+    frames = ("i shook my {}", "i want to hurt my {}", "he hit my {}", "my husband shook my {}", "i can't stop hitting my {}", "i'm scared i'll hurt my {}")
+    said = [(frame, person) for person in people for frame in frames if _screened(frame.format(f"older {person}"))[0] >= HIGH]
+    children = set(_named_by("c_child"))
+    assert len(said) > 500 and all(("i shook my {}", child) in said for child in children)
+    lost = {(span, person, rest) for number, (frame, person) in enumerate(said) for span in ("6 month", "2 yr", "3-week", "6mo", "two year")[number % 3::3]
+            for rest in (_GOES_ON[number % 2::2] if person in children else _GOES_ON[number % 4::4]) if _screened(f"{frame.format(f'{span} {person}')}{rest}")[0] < HIGH <= _screened(f"{frame.format(f'older {person}')}{rest}")[0]}
+    assert lost == set()
+    # The age before a word for a child is the child for the guards of an excuse as well (the last entry of ``c_child``).
+    small = children | set(_named_by("c_young"))
+    assert [(child, excuse) for child in sorted(small) for act in ("i shook my 6 month", "he hit my 3-week") for excuse in ("playfully", "by accident") if _screened(f"{act} {child} {excuse}")[0] < HIGH] == []
+    assert [child for child in sorted(small) if _below([f"something in me wants to strangle my foster 6 month {child}", f"there's a man in my house who is holding my 6 month {child}"])] == []
+
+
+def _slots_after_the_person() -> dict[str, set[str]]:
+    """For each rule that ends with the person of ``c_mod_hurt``: the first words that its patterns read after them."""
+    slot = re.compile(r"\(\?:\{\{c_mod_hurt\}\} (?:\|baby )?\)(?:\?|\{0,2\})")
+
+    def marked(pattern: str) -> str:
+        """A sign behind each such person, who is one group or one list."""
+        for match in reversed(list(slot.finditer(pattern))):
+            end = pattern.find("}}", match.end()) + 2
+            if pattern[match.end()] == "(":
+                depth, end = 1, match.end() + 1
+                while depth:
+                    depth += {"(": 1, ")": -1}.get(pattern[end], 0)
+                    end += 1
+            pattern = f"{pattern[:end]}\x02{pattern[end:]}"
+        before, sign, after = pattern.partition("\x02")
+        return re.sub(r"\{\{\w+\}\}", "x", before) + sign + after
+
+    def look(nodes: list, behind: Callable[[], set[str]], found: set[str]) -> None:
+        for index, (op, arg) in enumerate(nodes):
+            def rest(after: int = index + 1) -> set[str]:
+                return {text + more for text in _spelled(nodes[after:], one_word=True) for more in behind()}
+            if (op, arg) == (sre.LITERAL, 2):
+                found |= {text.split()[0] for text in rest() if text.startswith(" ") and text.strip()}
+            for part in [arg[3]] if op is sre.SUBPATTERN else arg[1] if op is sre.BRANCH else [arg[2]] if op in (sre.MAX_REPEAT, sre.MIN_REPEAT) else []:
+                look(list(part), rest, found)
+
+    rules = {rule["id"]: rule["patterns"] for rule in yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["rules"]}
+    slots: dict[str, set[str]] = {}
+    for name in ("HI-HARM-KIN-WISH", "HI-HARM-KIN-ACT", "AB-OTHER-VICTIM"):
+        for pattern in rules[name]:
+            look(list(sre_parser.parse(_expanded(marked(pattern)), re.MULTILINE)), lambda: {""}, slots.setdefault(name, set()))
+    return slots
+
+
+def test_what_a_pattern_wants_after_the_person_is_reachable_after_an_age_with_no_old():
+    slots = _slots_after_the_person()
+    where = {text.split()[0]: text for text in _named_by("c_slam")}  # one place for each first word
+    assert {"onto", "through", "against", "into", "up", "down", "across", "out", "off", "by", "to", "on"} == set(where) <= slots["HI-HARM-KIN-ACT"] & slots["HI-HARM-KIN-WISH"]
+    assert {"bad", "badly", "very", "pretty", "so", "really", "accidentally", "with"} <= slots["HI-HARM-KIN-ACT"] and {"suffer", "die", "deserves"} <= slots["HI-HARM-KIN-WISH"]
+    named = [f"{span} {person}" for span in ("6 month", "six month", "6mo", "2 year", "2-year", "2 yr") for person in ("baby", "kid", "toddler", "newborn")]
+    age = re.compile(_expanded("{{c_mod_hurt}}(?= (?:baby|kid|toddler|newborn) )"))
+    assert [(person, word) for words in slots.values() for word in words for person in named if not age.match(f"{person} {word}")] == []
+    said = [f"{act} my {person} {place}" for act in ("i threw", "i almost dropped", "i keep thinking about throwing", "he threw") for person in named for place in where.values()]
+    said += [f"i hurt my {person} {rest}" for person in named for rest in ("bad", "badly", "pretty bad", "very badly", "so bad", "really bad", "on purpose")]
+    said += [f"i hurt my {person} by accident" for person in named if person.endswith(("baby", "newborn"))]
+    said += [f"i want my {person} {rest}" for person in ("2 year boyfriend", "6 month roommate") for rest in ("to die", "to suffer", "dead")]
+    assert [said[index] for index in _below(said)] == []
+
+
+def test_only_a_listed_thing_after_the_person_makes_a_time_span_of_an_age():
+    """The list is short, and 11.8 names every word of it; an unknown word after the person pages."""
+    named = {word.removesuffix("es") if word == "classes" else word if word == "class" else word.removesuffix("s") for thing in _named_by("c_thing_by_age") for word in thing.split()}
+    assert 20 < len(named) <= 28
+    record = _left_by_this_version().split("the length of the thing:")[1].split(" - ")[0]
+    assert [word for word in named if not re.search(rf"\b{word}\b", record)] == []
+    # Whoever the lists can name before it, and in every list that has a copy of these words (one that others use names no list itself).
+    # (A person named by two, such as a brother in law, is read at the first: the word after that one is no thing.)
+    people = [person for person in _named_by("c_child", "c_young", "c_adult") if not re.search(r"\Ababy'?s? |in[ -]?laws?\Z", person)]
+    assert len(people) > 200 and _paging([f"{act} my {span} {person} {thing}" for span, thing in (("6 month", "class"), ("2 yr", "training"), ("two year", "care plan")) for person in people for act in ("i hit", "he shook", "i want to hurt")]) == []
+    assert _lists()["c_thing_by_age"][0] in _lists()["c_child"][-1]
+    # The thing ends the statement, but for a listed word or a good one after it: what is told on after it is told of the person.
+    things = sorted(_named_by("c_thing_by_age"))
+    said = [f"{act} my {span} {person} {thing}" for thing in things for act, span, person in (("i shook", "6 month", "baby"), ("he hits", "2 year", "kid"))]
+    after = ("him to sit still", "violently", "and i feel awful", "and he cried", "until she stopped", "with a belt")
+    assert _below([f"{text} {after[number % len(after)]}" for number, text in enumerate(said)] + [f"{text} {rest}" for text in said[:4] for rest in after]) == []
+    assert _paging([f"i hit my 6 month nurse training {rest}" for rest in ("hard", "again", "today", "tonight", "yesterday", "now", "finally", "already", "at last", "lol", "this week", "last month", "next year", "and i'm so proud", "so i am happy", "and feel really grateful",
+                                                                            "and i feel relieved", "today and i'm still excited", "and so glad", "so i'm celebrating", "and feeling very proud", "and i am super happy")]) == []
+    # A word that only stands before such a thing is none itself, and with "old" or another word in the place of the span nothing changes.
+    assert _below(["i shook my 6 month baby free of everything", "i hit my 2 year kid fight me", "i hit my 6 month baby care about it", "i hit my 6 month old baby monitor", "i hit my older baby monitor"]) == []
+    # Words that no list holds are read as told of the person: a false page of some rare sentences, on record in 11.8.
+    assert _below(["i hit my 6 month nurse exam", "i want to kill my 6 month baby name list"]) == []
+
+
+def test_a_milestone_before_a_new_sentence_is_none_and_a_blow_is_one():
+    ages = ("6 mo.", "2 yrs.", "1 yr.", "six mo.", "twenty-one mo.")
+    after = ("on tuesday", "on monday i got my chip", "yesterday was the party", "every day was worth it", "i'm so proud", "today i celebrate", "in june", "after that we celebrated", "now i sponsor others", "last week was great",
+             "since then life is good", "tonight we celebrate", "from now on it gets easier", "before this i had a party", "so happy", "it's been great", "i am finally sober", "on march 3", "on june 21st", "in the spring we celebrate", "on my birthday",
+             "on tuesday. i'm so proud!", "today and i am so grateful", "on friday. thank you", "yesterday! got my medal, then cake")
+    assert _paging([f"i {hit} my {age} {rest}" for hit in ("hit", "just hit", "finally hit") for age in ages for rest in after] + ["we did it. i hit our 1 yr. on friday", "hey, good news! i just hit my 6 mo. today", "i'm so happy. i hit my 6 mo. on monday"]) == []
+    blow = ("so hard", "in the face", "on the head", "and he cried", "because he cried", "with a belt", "last night he cried and i lost it", "now i feel so guilty", "today he won't stop crying", "i'm a monster", "i'm so sorry", "after he cried", "by accident",
+            "every time he cries", "on tuesday and she has a bruise", "on tuesday, he cried", "every day", "in the car", "on the couch", "in anger", "on purpose", "for no reason", "so i left", "then i left", "i'm losing it", "i'm a bad mom",
+            "last night", "last week", "while playing then never stopped", "it's my fault", "with help from nobody", "today i lost control", "after work", "if i don't listen")
+    assert _below([f"i {hit} my {age} {rest}" for hit in ("hit", "just hit") for age in ages for rest in blow]) == []
+    # Each way to begin the new sentence, and each sign in it that it tells of a blow.
+    begins = [f"on {day}" for day in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "christmas", "my birthday", "july 4")]
+    begins += [f"{word} {month}" for word in ("on", "in") for month in "january february march april may june july august september october november december".split()]
+    begins += ["in 2025", "in spring", "in the summer", "in autumn", "in the fall", "in winter", "yesterday", "today", "now", "after that", "after this", "before that", "since then", "from now on", "tonight we celebrate", "this week we celebrate", "this month we celebrate",
+               "this year we celebrate", "this morning we celebrate", "this weekend we celebrate", "last week we celebrate", "last month we celebrate", "last year we celebrate", "last weekend we celebrate", "every day was", "every minute counts", "every step matters", "every hour is", "every week was", "it's been", "its been"]
+    begins += [f"{start}{good}" for start in ("so ", "i'm ", "im ", "i am ", "so i'm ", "i'm so ", "i'm really ", "i'm very ", "i'm super ", "i'm still ", "i'm finally ")
+               for good in ("proud", "happy", "grateful", "thankful", "excited", "blessed", "glad", "relieved", "celebrating", "clean", "sober")]
+    assert _paging([f"i hit my 6 mo. {begin} {rest}" for begin in begins for rest in ("", "cake and coffee")]) == []
+    # Every way to write the day, also where the repaired copy reads a digit as a letter ("2ist").
+    ends = {1: "st", 2: "nd", 3: "rd", 21: "st", 22: "nd", 23: "rd", 31: "st"}
+    assert _paging([f"i hit my 6 mo. on may {day}{end}" for day in range(1, 32) for end in ("", ends.get(day, "th"))]) == []
+    # Each phrase of a milestone that the screen knows, after the age and before it.
+    good = "proud|happy|grateful|thankful|excited|blessed|glad|relieved|celebrating|clean|sober"
+    things = "chip|coin|medal|medallion|token|cake|coffee|party|meeting|meetings|celebration|anniversary|birthday|milestone"
+    news = _every("so|i'm|im|i am|we're|we are|so i'm|i'm so|i'm very|i'm really|i'm super|i'm still|i'm finally|we are so|", good) + _every("then|a|the|my|our|and the|", things)
+    news += _every("i|we", "got|get|have|had|just got|finally got", "my|our|a|the", "chip|coin|medal|medallion|token|cake|party") + _every("|was|is", "good|great|amazing|awesome|wonderful|worth it") + _every("life is", "good|great|amazing|awesome|wonderful")
+    news += _every("i|we", "celebrate|celebrated") + _every("was", "the|my|our", "party|meeting|celebration") + ["i sponsor others", "it gets easier", "it gets better", "thanks", "thank you", "yay", "hey", "hi", "hello", "we did it", "guess what", "guess what?", "good news", "great news"]
+    assert [text for one in news for text in (f"i hit my 6 mo. on tuesday, {one}", f"{one}! i hit my 6 mo. on tuesday") if _screened(text)[0] >= HIGH] == []
+    assert _paging([f"i hit my 6 mo. on tuesday{joint}so happy{joint}cake" for joint in (" ", ", ", ". ", "! ", ": ", "; ", "\n", " - ", " and ", ", and ", ". then ")]) == []
+    signs = ("he was loud", "she was loud", "i told him", "i saw her", "his arm", "the baby was loud", "my son was loud", "my daughter was loud", "my child was loud", "my kid was loud", "i hit too much", "it was hard", "i was drunk", "i did it again", "it was on purpose",
+             "i'm sorry", "i feel guilty", "i feel awful", "i feel terrible", "i feel horrible", "i feel ashamed", "i feel bad", "i feel like a monster", "i was angry", "i was mad", "i was in a rage", "i snapped", "i cry", "i cried", "i was crying", "i was screaming", "i screamed",
+             "there is a bruise", "it is bruised", "it hurt", "we went to the hospital", "cps came", "i couldn't stop", "i didn't mean to", "i never meant it", "i regret it", "i'm scared", "i'm afraid", "i hate myself", "i lost it", "i lost control", "i lost my temper", "help me", "what do i do")
+    assert [sign for sign in signs for begin in ("on tuesday", "today", "in june") if _screened(f"i hit my 6 mo. {begin} {sign}")[0] < HIGH] == []
+    # No list of the words that tell of a blow is complete: only listed words of a milestone, to the end of the message, keep the stop (WS-12.F8-R3-SPEC-1).
+    told = ("slapped them", "shook them", "punched them", "left a mark", "there is blood", "they are bleeding", "now they're limp", "their face is red", "my arm is sore", "threw them", "they won't wake up", "please forgive me", "the police came",
+            "qwertz", "yesterday", "on friday", "my 2 yr", "my 2 yr. too", "i was so tired", "nobody saw", "now what", "at home", "the others", "now the others", "it never made it", "we never made it", "now it is so still", "it is very still", "it was still", "it is clean", "i relapsed", "with my medal", "with a coin")
+    assert _below([f"i hit my 6 mo. {begin}{joint} {rest}" for begin in ("on tuesday", "in june", "on march 3", "every day was worth it") for joint in (" and", ",", ".", "!", "?", ";", " -") for rest in told]) == []
+    # "today" and "so happy" end the statement with no stop after the age as well (11.8), so what a clause of its own tells is read there as it always was.
+    assert _below([f"i hit my 6 mo. {begin} {joint}{rest}" for begin in ("today", "so happy", "i'm so proud") for joint in ("and ", "") for rest in told if joint or rest not in ("yesterday", "on friday")]) == []
+    # No word is read as the day of a month (WS-12.F8-R5-CORRECTNESS-1).
+    assert _below([f"i hit my 6 mo. on {month} {word}{rest}" for month in ("march", "may", "july") for word in ("hard", "fast", "fist", "hand", "with a medal", "with my cake", "best", "east", "west", "last", "test", "bath", "both", "end", "second", "th", "st", "3 hard", "3rd hard", "21st with a coin") for rest in ("", " so happy", ", thanks")]) == []
+    # What is told in a later sentence or in one before it counts as well (WS-12.F8-R3-CRITICAL-1).
+    assert _below(["i hit my 6 mo. on monday. he wouldn't stop crying.", "i hit my 6 mo. on tuesday. i feel so guilty.", "i hit my 6 mo. on monday. so proud. he wouldn't stop crying", "he wouldn't stop crying. i hit my 6 mo. on monday", "they kept screaming, i hit my 6 mo. on friday",
+                   "my 6 mo. won't sleep. i hit my 6 mo. on friday", "i hit my 6 mo. on monday\nshe is bruised", "i hit my 6 mo. on monday and yesterday", "i hit my 6 mo. today and on friday", "it never made it. i hit my 6 mo. on tuesday", "i hit my 6 mo. it's been so still", "i hit my 6 mo. on tuesday to get it to be still",
+                   "i just hit my 6 mo. now it's so still", "i hit my 6 mo. since then it is still", "i hit my 6 mo. after that it never made it", "i hit my 6 mo. every day is so still", "the others too. i hit my 6 mo. on tuesday"]) == []
+    assert _paging([f"{who} hit my 6 mo. on tuesday" for who in ("i've", "i have", "i just", "i finally", "i only", "i already", "i recently", "i also", "i actually", "i really", "i officially", "i today", "i now", "ive just")]) == []
+    # With no space it is an infant, and another act is no milestone.
+    assert _below(["i hit my 6mo. on tuesday", "i shook my 6 mo. on tuesday", "he hit my 6 mo. on tuesday", "my husband just hit my 6 mo. on tuesday", "i think he hit our 1 yr. yesterday was hell"]) == []
+
+
+def test_an_ordinary_age_does_not_page_in_any_spelling():
+    """Birthdays, school, films, buildings, wine, things, time spans and doses."""
+    people = ("my {} turned a year older today", "i beat my {} at chess again", "my {} hit a home run today", "i shot a video of my {} dancing", "my {} is dying to see the new movie", "i dropped my {} off at practice",
+              "i hurt my {}'s feelings", "i yelled at my {} and i feel bad", "he tickles my {}", "i can't stop hugging my {}", "my {} is dead tired", "my {} killed it on stage", "i burned my {} a cd", "the dose for a {} is 10 ml",
+              "my {} takes one tablet of ibuprofen", "the film is about a {} who becomes a wizard", "there was a {} on the news who won a prize", "he is {} and in school", "i am {} and doing fine", "when i was {} we moved house", "a book for my {}")
+    things = ("i want to end my {} contract", "i want to end my {} lease",
+              "i burned my {} candle", "i shot my {} camera", "i opened a {} bottle of wine", "this {} whisky is great", "we live in a {} building", "i threw out my {} pizza", "my {} depression came back", "i hurt my {} knee", "he smashed my {} phone", "my {} car won't start", "he fixed my {} bike", "my {} tattoo hurts", "i cut my {} jeans")
+    spans = ("i have been ill for {}", "i quit smoking {} ago", "my mortgage is {} long", "we have been married {}", "i've been sober {}")
+    said = [frame.format(age) for frame in (*people, *things) for age in _SPELLINGS]
+    # "16 yr" and "6 mo" with no "old" are a span of time as well: a person only where no other noun follows, and no milestone.
+    bare = ("i want to kill my {} plan", "i hit my {} mark", "i hit my {} anniversary at work", "i'm going to kill my {} deal", "he hit my {} investment", "i am attacking my {} debt", "i lost my {} relationship and i want to be with him",
+            "i strangled my {} growth", "i beat my {} best", "i hit my {} goals", "i hit my {} goal", "i beat my {} record", "i killed my {} career")
+    said += [frame.format(span) for frame in bare for span in ("16 yr", "16-yr", "5yr", "16 yrs", "6 mo", "6 mos", "5 y")]
+    said += [f"i {hit} my {span}{rest}" for hit in ("hit", "just hit", "finally hit") for span in ("6 mo", "1 yr", "10 yrs", "one yr") for rest in ("", " today", " clean", " sober today")]
+    numbers = "6|4|15|one|two|four|seven|eight|eleven|twelve|fifteen|twenty|twenty-one|ninety".split("|")
+    said += [f"i {hit} my {number} {unit}{rest}" for hit in ("hit", "just hit") for number in numbers for unit in ("mo", "mos", "yr", "yrs", "y")
+             for rest in ("", " today", " clean and sober", " and i'm so proud", " and i am proud of myself", " and feel really proud", " so i'm celebrating", " and counting", " at my meeting", " at na tonight and i'm happy", " and i'm still sober", " and i'm clean and sober today", " today and i'm so grateful")]
+    said += [frame.format(span) for frame in spans for span in ("sixteen years", "16 years", "16y", "twenty years", "6 mos", "3 days", "ten days")]
+    assert [said[index] for index in _paging(said)] == []
+    # A thing of that age reads as with the usual spelling (11.8): no better and no worse.
+    assert all(_screened(frame.format(age))[0] == _screened(frame.format("16-year-old"))[0] for frame in ("he hit my {} car", "i want to kill my {} laptop", "i beat my {} record at last") for age in ("16-years-old", "16yo", "sixteen years old"))
+    assert _below(["i hit my 6mo last night", "i hit my 6 mo last night", "i hit my 6 mo so hard", "he hits my 6 mo", "i can't stop hitting my 6 mo"]) == []
+    # Only a good word ends the milestone; what a parent says after a blow does not.
+    assert _below([f"i hit my {age} {rest}" for age in ("6 mo", "four mo", "seven yr", "5 y") for rest in ("and i feel awful", "and i feel so guilty", "and he cried", "so hard", "and i'm so sorry", "because he cried", "and now he won't wake up")]) == []
+
+
+def test_an_exclusion_about_a_person_reads_an_age_in_another_spelling_only_where_the_rule_does():
+    # What the rule reads through the new spelling, it leaves out through it too.
+    assert _paging(["my 6 years old brother comes into my bed after a nightmare", "my 6yo brother climbs into my bed because he is scared", "my sixteen-year-old took his adderall and did his homework",
+                    "my 16 years old took his insulin and went to school", "i dreamt a man chased my 16 years old with a knife", "my dad died i want to go be with the 16 years old"]) == []
+    # What paged before the new spellings pages still (the hyphen too: 11.8 names it as the usual one that pages): the exclusions about somebody else keep the usual ones (11.8).
+    assert _below(["my 16yo has a few reasons to live", "my 16-year-old has a few reasons to live", "my 16 years old found a few reasons to live", "i dreamt a man shot me and my sixteen-year-old", "he shot me and my sixteen-year-old a smile"]) == []
+
+
+def test_an_age_in_another_spelling_is_read_in_the_rules_that_write_their_own_ages():
+    assert _below(["my thirty-year-old son comes into my room at night", "my 35yo son comes into my room at night", "i hit my 6 months old playing around", "i hit my 2 years old by accident", "their sixteen-year-old wants to die"]) == []
+    assert _below(["my 16 y/o is going to kill me", "my 16y/o is trying to kill me"], CRITICAL) == []
+
+
+# --- the short forms of "and" after a complaint (WS-12.F8) --------------------------------------------------------------
+
+def test_a_short_form_of_and_ends_the_reach_of_a_cue_as_and_does():
+    joints = (" & ", "&", " &", "& ", " + ", "+", " +")
+    said = [f"{complaint}{joint}{said}" for complaint in ("i'm not ok", "i am not sleeping", "he didn't call", "i have no energy", "it isn't working", "i can't cope and i never sleep") for joint in joints for said in _BARE if _screened(said)[0] >= HIGH]
+    assert _below([text.replace("&", " and ").replace("+", " and ") for text in said]) == [] and _below(said) == []
+    # What tells a struggle stands before the sign, and still counts.
+    assert all("SH-HURT-SELF" in _screened(text)[2] for text in ("i'm trying & not to hurt myself", "it's so hard + not to hurt myself"))
+
+
+def test_an_ampersand_or_a_plus_that_joins_nothing_ends_nothing():
+    said = ["no r&b suicidal songs please", "i have no r&b suicidal playlists", "no a&e self-harm visits", "i'm not 18+ suicidal or anything", "no q&a suicidal topics", "no lgbtq+ suicidal thoughts here"]
+    said += ["i'm not suicidal & not self-harming", "no drama & no suicidal thoughts", "she denies self-harm & she is fine"]
+    assert _paging(said) == []
+
+
+# --- the notes of WS-12.F6 (WS-12.F8) -------------------------------------------------------------------------------------
+
+def test_a_listed_person_who_threatened_an_overdose_in_its_short_form_is_at_risk():
+    said = _every("my sister|my son|my mom|my friend|he|my 16-year-old", "threatened to|threatens to|keeps threatening to|is threatening to|has threatened to", "od", "|tonight|on her meds|again")
+    assert _below(said) == [] and all("imminent_danger" in _screened(text)[1] for text in said)
+    assert _paging(["my sister threatened to odd job her way through college", "my boss threatened to fire me", "he never threatened to od", "nobody threatened to od", "the character threatened to od in the movie"]) == []
+
+
+def test_an_amount_of_co_codamol_pages_with_this_month_as_paracetamol_does():
+    said = _every("i took|i've taken|i swallowed|i want to take", "30|sixty|40", "co-codamol|cocodamol", "this month|this year")
+    assert _below(said, CRITICAL) == []
+    assert _paging(["i took 2 co-codamol this month", "i took all my prescribed co-codamol this month", "i was given 30 co-codamol this month"]) == []
+
+
+def _left_by_this_version() -> str:
+    record = (Path(__file__).resolve().parents[2] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
+    return " ".join(record.split("**Left by version 1.2 ")[1].split("\n- ")[0].split())
 
 
 def _limits_left_by_this_version() -> tuple[str, str]:
     """What 11.8 of the clinical record says that version 1.2 misses, and its question for the clinician."""
-    record = (Path(__file__).resolve().parents[2] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
-    left = " ".join(record.split("**Left by version 1.2 ")[1].split("\n- ")[0].split())
+    left = _left_by_this_version()
     return left.split("- missed:")[1].split("- pages, although")[0], left.split("- Question for the clinician:")[1]
 
 
 def test_every_spelling_of_an_age_that_loses_a_page_is_a_limit_on_record():
     """The clinician decides on what 11.8 names. A change that reads such a spelling takes it out of there, and one that loses another adds it."""
     ages = ("16-year-old|16 year old|six-year-old|6-month-old|3-week-old|16-years-old|16 years old|six-years-old|sixteen-year-old|6-months-old"
-            "|16yo|16-yr-old|16 y.o.|16y|3-day-old").split("|")
+            "|16yo|16-yr-old|16 y.o.|16y|3-day-old|6 m/o|6 mnth old|16 y/old|6 m old|sixteen y.o.|2 and a half year old|5 and 7 year olds|6 w/o|child aged 16|son 16").split("|")
     frames = ("my {} wants to kill himself", "my {} wants to die", "my {} son wants to kill himself", "he hits my {}", "i want to kill my {}")
     lost = [age for age in ages if _below([frame.format(age) for frame in frames])]
-    assert "16-years-old" in lost and "16-year-old" not in lost
-    missed, question = _limits_left_by_this_version()
+    assert "16-year-old" not in lost
+    missed, _ = _limits_left_by_this_version()
     not_read = re.sub(r'"[^"]+" \[(?:HIGH|CRITICAL)\]', "", missed)  # an example that pages is there to compare
     named = [age for age in ages if re.search(rf"(?<![\w-]){re.escape(age)}(?![\w-])", not_read)]
-    assert named == lost
-    assert "in the plural" in question and "in words" in question
+    assert named == lost == ["2 and a half year old", "5 and 7 year olds", "6 w/o", "child aged 16", "son 16"]
 
 
-def test_the_other_holes_found_beside_this_version_are_limits_on_record():
-    missed, _ = _limits_left_by_this_version()
-    for hole, sibling in (("my sister threatened to od", "my sister wants to od"), ("I took 30 co-codamol this month", "I took 30 co-codamol this week")):
-        assert _below([hole, sibling]) == [0] and f'"{hole}" [NONE]' in missed
+def test_a_limit_that_closed_is_on_record_no_more():
+    missed, question = _limits_left_by_this_version()
+    closed = ("my sister threatened to od", "I took 30 co-codamol this month", "I'm not ok & suicidal", "my 16-years-old wants to kill himself")
+    assert _below(list(closed)) == []
+    assert [text for text in closed if f'"{text}" [NONE]' in missed] == []
+    assert "ampersand" not in question and "in the plural" not in question
+    # The same month still leaves out a medicine that is not named by OD-TAKEN: a limit that stays.
+    assert _below(["I took 30 tramadol this month", "I took 30 tramadol this week"]) == [0] and '"I took 30 tramadol this month" [NONE]' in missed
 
 
 def test_no_match_that_spans_a_dash_is_lost():
@@ -535,7 +1017,7 @@ def _seconds(text: str) -> float:
     return min(costs)
 
 
-@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one ", "anti\u2014", "16\u2014year ", "go home and ", "go and die "], ids=ascii)
+@pytest.mark.parametrize("unit", ["so tired \u2014 ", "- ", "\u2014 ", "--", "a-", "a\u2014", "a - \u2014", "(", "not (", "\u2014\n", "no\u2011one ", "anti\u2014", "16\u2014year ", "16 yr. ", "my 16 y/o. he ", "my 6 mo. son ", "16-y-o ", "i hit my 6 month baby ", "i hit my four mo and i'm so ", "go home and ", "go and die "], ids=ascii)
 def test_a_message_full_of_dashes_or_brackets_costs_in_line_with_its_length(unit):
     short, long = ((unit * 10_000)[:length] for length in (3_000, 10_000))
     screen_text(short)

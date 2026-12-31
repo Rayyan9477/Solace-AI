@@ -115,6 +115,8 @@ _CRISIS_ALERTS = "/api/v1/notifications/crisis-alerts"
 # make it look down for a moment.
 CRISIS_ALERT_OUTAGE_FACTOR = 5
 _OUTAGE_AFTER_SECONDS = 5.0
+# Redis tells the end of a minute in whole seconds, so two answers about the same minute can differ by this much.
+_SAME_MINUTE_SECONDS = 2.0
 # Browsers ask for the CORS rules of these routes before a call. A caller gets this many answers a minute at once and the
 # others late: refusing them would keep a clinician at the same address out.
 PREFLIGHTS_PER_MINUTE = 60
@@ -306,13 +308,23 @@ class _CountedHere:
                                reset_at=datetime.now(UTC) + timedelta(seconds=ends - now), policy_name=_policy_name(str(route)))
 
     def answered(self, route: str | None, identifier: str, result: Any) -> None:
-        """Take over the minute of Redis, and its refusal: other processes count there too."""
+        """Take over the minute of Redis, and its refusal: other processes count there too.
+
+        The minute here can end up to a second after that of Redis. A request in that second gets the answer of the next
+        minute, which has a count of its own: with the old one the count would run on from minute to minute.
+        """
         self._failing_since = None
         minute = self._minutes.get((route, identifier))
-        if minute is not None:
-            left = (result.reset_at - datetime.now(UTC)).total_seconds()
-            count = minute[1] if result.allowed else self._limits[str(route)]
-            self._minutes[route, identifier] = time.monotonic() + left, count
+        if minute is None:
+            return
+        ends, count = time.monotonic() + (result.reset_at - datetime.now(UTC)).total_seconds(), minute[1]
+        if not result.allowed:
+            count = self._limits[str(route)]
+        elif result.policy_name != _policy_name(str(route)):
+            return  # the general limit has less left: its minute and its count are not those of the route
+        elif ends > minute[0] + _SAME_MINUTE_SECONDS:
+            count = result.limit - result.remaining
+        self._minutes[route, identifier] = ends, count
 
     def not_answered(self, route: str | None, identifier: str) -> None:
         if self._failing_since is None:

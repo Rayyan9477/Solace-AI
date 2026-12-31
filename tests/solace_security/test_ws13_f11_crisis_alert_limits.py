@@ -63,6 +63,23 @@ class _Clock:
         return self.now
 
 
+class _MinuteRedis:
+    """A Redis whose keys end: a minute after the first count, on ``clock``, and TTL in whole seconds as the real one."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self._clock, self._keys = clock, {}
+
+    async def eval(self, _script, _keys, key, window):
+        ends, count = self._keys.get(key, (0.0, 0))
+        if ends <= self._clock.now:
+            ends, count = self._clock.now + window, 0
+        self._keys[key] = ends, count + 1
+        return count + 1
+
+    async def ttl(self, key):
+        return int(self._keys[key][0] - self._clock.now + 0.5)
+
+
 @pytest.fixture
 def clock(monkeypatch) -> _Clock:
     """The clock of the limiter: it stands still until a test moves it."""
@@ -185,6 +202,40 @@ def test_a_refusal_of_redis_holds_until_its_minute_ends_without_another_call(mon
     assert _codes(client, LINK, 5) == [429] * 5 and redis.asked == 2
     monkeypatch.setattr(rate_limit, "time", SimpleNamespace(monotonic=lambda: now + 50))  # its minute had 42 s left
     assert _codes(client, LINK, 5) == [429] * 5 and redis.asked == 4
+
+
+@pytest.mark.parametrize("path,limit", [(LINK, 60), (f"{ALERTS}/7/resolve", 60), ("/api/v1/auth/login", 20)])
+def test_steady_callers_under_the_limit_are_never_refused(clock, path, limit):
+    """The count ran on from minute to minute when requests came at the turn of one: a clinic whose sign-ins stayed under the
+    limit was refused after some minutes (seen in the live phrase recall: 500 sign-ins in three minutes, 500 a minute allowed)."""
+    client = _client(redis_client=_MinuteRedis(clock), public_paths=())
+    codes, pause = [], 2 * 60 / (limit * 0.9)
+    for _ in range(10 * limit):  # two at a time, as a page asks
+        codes += _codes(client, path, 1, "POST")
+        clock.now += 0.7
+        codes += _codes(client, path, 1, "POST")
+        clock.now += pause - 0.7
+    assert codes.count(200) == len(codes), f"the first refusal came after {codes.index(429)} requests"
+
+
+def test_a_new_minute_of_redis_has_the_full_limit_and_no_more(clock):
+    client = _client(redis_client=_MinuteRedis(clock))
+    assert _codes(client, LINK, 50) == [200] * 50
+    clock.now += 59.8
+    assert _codes(client, LINK, 5) == [200] * 5
+    clock.now += 0.4
+    assert _codes(client, LINK, 61) == [200] * 60 + [429]
+
+
+def test_the_minute_of_the_general_limit_is_not_that_of_the_route(clock):
+    """The answer of the limiter is that of the limit with the least left, and the general one has a minute of its own."""
+    client = _client(redis_client=_MinuteRedis(clock), public_paths=())
+    _codes(client, EMAIL, 1)
+    clock.now += 50
+    assert _codes(client, LINK, 1) == [200]
+    clock.now += 11
+    _codes(client, EMAIL, 990)
+    assert _codes(client, LINK, 11) == [200] * 10 + [429]  # 1000 in all
 
 
 def test_an_outage_closes_the_sign_in_and_uses_up_nobody_s_limit():

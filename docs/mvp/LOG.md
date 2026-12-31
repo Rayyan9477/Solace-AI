@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-31 (02:45 UTC): WS-12.F8 finished; final increment `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) with the release-gate fixes and `8030752`; two-run rehearsal next
+- WS-12.F8 (ages in the crisis word list; last of 22 lanes) finished after three fix rounds; the controller closed the last finding (milestone rule in `src/solace_clinical/screen.py`) with two reviews of its own; all findings closed. Joined into `w4fix` with the texts of WS-12.F7 hand-off 1 and the WS-12.F8 hand-offs.
+- Lands as one increment, commit `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) (about 02:45 UTC), with the six release-gate fixes and the rate-limit fix `8030752`. Nothing in `wip/` or `pending/` is left to land.
+- Checks on the joined tree: clinical 5,789 (two tests updated to the new texts, then green); property file 6,491 in 1 h 27; safety 2,369; orchestrator screen 1,210; diagnosis screen 2,071; notification 441; memory 1,305; solace_security 5,657; solace_testing 1,385; scripts 707; bootstrap 835; release gate 220; build green except the known worktree-only case. Live crisis parts: strict 31 of 31, dev 31 of 31; phrase recall strict passed; dev running at writing.
+- Lessons: image build tests need `tools/cloud/images/activate.sh`; a closed list must hold whole phrases, not single words; a mutation check must clear the cache of the test's own helper.
+- Next: a complete two-run rehearsal of the release gate on `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) (about 9 to 11 hours), then `TIMEOUT_HOURS` if needed, clean-up, the final word to the owner.
+- Follow-ups, not part of the program: digits in a hyphenated age; a child online who writes the age with an article; an age with a half; two ages that share a unit; an age after the word for the person.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-30 (08:05 UTC): final round landed (`d105c7c`); WS-12.F8 running; first release-gate rehearsal complete, fixes in `w4fix` not landed
 - HEAD `15aad84`. The final round landed as `d105c7c` (01:28 UTC): 21 of 22 fix lanes. WS-12.F8 (ages in other spellings in the crisis word list) is the last lane; its first review asked for changes (2 important, both about how short ages are read); fix round 1 runs since 05:29 UTC (`wf_fd27dda8-662`, worktree `ws12f8`, patch `wip/WS-12.F8.patch`).
 - Release-gate rehearsal, run 1 of `d105c7c` (local Docker, no AWS): complete in 5.6 hours of tests (e2e 2 h 50, deploy 1 h 02). Its faults were in the gate and its tests; six fixes are in `w4fix` (`f7237a5`, `83707e4`, `ed2912e`, `d82cdd7`, `ab374f9`, `7426997`), NOT landed yet.

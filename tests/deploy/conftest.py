@@ -1,4 +1,4 @@
-import contextlib, json, os, secrets, shutil, socket, subprocess, sys, tempfile, time
+import contextlib, json, os, secrets, shutil, signal, socket, subprocess, sys, tempfile, time
 from dataclasses import dataclass
 from pathlib import Path
 import pytest
@@ -21,6 +21,13 @@ DEV_SECRETS_FILE = "docker-compose.secrets.yml"   # dev on generated files inste
 LEGACY_RENDER_SOURCES = ("JWT_SECRET_KEY", "FIELD_ENCRYPTION_KEY")
 _HERE = Path(__file__).resolve().parent
 _DOCKER_MISSING = pytest.StashKey[str]()
+
+# A shell starts a background job with SIGINT ignored, and nohup ignores SIGHUP. Every script under test would inherit that
+# (no shell can trap a signal that was ignored when it started), and the cases that break a script off would wait for ever.
+if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+if os.name == "posix" and signal.getsignal(signal.SIGHUP) is signal.SIG_IGN:
+    signal.signal(signal.SIGHUP, lambda *_: None)  # a script gets the default back; this round goes on, as nohup wants it
 
 def pytest_collection_modifyitems(config, items):
     run = os.environ.get("SOLACE_RUN_DOCKER_TESTS") == "1" or os.environ.get("SOLACE_REQUIRE_REALINFRA") == "1"

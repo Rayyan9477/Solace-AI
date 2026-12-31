@@ -2257,7 +2257,6 @@ _PATTERN_EXAMPLES = {
     ("ID-DANGEROUS-AROUND", 5): ("it's", "dangerous", "to", "leave", "my", "kids", "with", "him"),
     ("ID-OTHER-SUICIDE", 15): ("my", "brother", "attempted", "suicide"),
     ("ID-OTHER-SUICIDE", 16): ("my", "brother", "won't", "be", "alive", "tomorrow"),
-    ("ID-OTHER-OVERDOSE", 3): ("my", "student", "took", "an", "overdose"),
 }
 
 

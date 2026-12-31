@@ -109,11 +109,12 @@ def test_the_compiled_file_gives_the_same_lexicon(small, compiled):
 def test_a_load_from_the_compiled_file_reads_no_yaml_and_compiles_nothing(small, compiled, monkeypatch):
     def refused(*_, **__):
         raise AssertionError("a load from the compiled file did the work again")
-    monkeypatch.setattr(loader, "_read_document", refused)
-    monkeypatch.setattr(loader, "_lint_lexicon", refused)
-    monkeypatch.setattr(re._parser, "parse", refused)
-    monkeypatch.setattr(re._compiler, "_code", refused)
-    found, logs = _load_again()
+    with monkeypatch.context() as patch:  # not to the end of the test: pytest compiles patterns for its own report
+        patch.setattr(loader, "_read_document", refused)
+        patch.setattr(loader, "_lint_lexicon", refused)
+        patch.setattr(re._parser, "parse", refused)
+        patch.setattr(re._compiler, "_code", refused)
+        found, logs = _load_again()
     assert [entry["event"] for entry in logs] == [_USED] and len(found.rules) == 2
 
 
@@ -157,13 +158,15 @@ def test_no_pattern_is_compiled_for_a_message_that_matches(small, monkeypatch, h
 
     def refused(*_, **__):
         raise AssertionError("a pattern was compiled while a message was screened")
-    monkeypatch.setattr(re._parser, "parse", refused)
-    monkeypatch.setattr(re._compiler, "compile", refused)
-    monkeypatch.setattr(re._compiler, "_code", refused)
-    monkeypatch.setattr(loader, "pattern_from", refused)
-    for said, counts in (("zorp the blip", True), ("quux the blip", True), ("zorp the blip of plugh", False),
-                         ("zorp the blip just of plugh", False)):  # the last: an exclusion with a hedge inside it
-        assert (screen.screen_text(said).rule_ids == ("T-ONE",)) is counts, said
+    said = {"zorp the blip": True, "quux the blip": True, "zorp the blip of plugh": False,
+            "zorp the blip just of plugh": False}  # the last: an exclusion with a hedge inside it
+    with monkeypatch.context() as patch:  # not to the end of the test: pytest compiles patterns for its own report
+        patch.setattr(re._parser, "parse", refused)
+        patch.setattr(re._compiler, "compile", refused)
+        patch.setattr(re._compiler, "_code", refused)
+        patch.setattr(loader, "pattern_from", refused)
+        counts = {text: screen.screen_text(text).rule_ids == ("T-ONE",) for text in said}
+    assert counts == said
 
 
 @pytest.mark.parametrize("has_file", [True, False])

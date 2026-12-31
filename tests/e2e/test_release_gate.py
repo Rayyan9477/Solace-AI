@@ -1078,6 +1078,41 @@ def test_the_clean_checkout_case_gets_the_tree_that_is_tested(tmp_path, monkeypa
     assert given.pop("tests/build") == TREE and set(given.values()) == {None}
 
 
+def test_the_results_in_the_release_folder_are_no_file_of_the_release(tmp_path, monkeypatch):
+    """The host writes them into the folder it tests, and tests/build scans every file there that git does not ignore."""
+    folder = tmp_path / "release"
+    folder.mkdir()
+    (folder / "code.py").write_text("x = 1\n", encoding="utf-8")
+    listing = "import subprocess\ndef test_listing():\n    listed = subprocess.run(['git', '-C', %r, 'ls-files', '-co', " \
+              "'--exclude-standard'], capture_output=True, text=True, check=True).stdout.split()\n" \
+              "    assert listed == ['code.py']\n" % str(folder)
+    suites = [tmp_path / "test_first.py", tmp_path / "test_second.py"]  # the second one runs beside the first one's report
+    for suite in suites:
+        suite.write_text(listing, encoding="utf-8")
+    monkeypatch.setattr(release_gate, "ROOT", folder)
+    monkeypatch.setattr(release_gate, "_COMPILE_LEXICON", "pass")
+    monkeypatch.setattr(release_gate, "_suite_paths", lambda: [str(suite) for suite in suites])
+    code = release_gate.run(environment="production", runs=1, out=folder / "results", rehearsal=True)
+    summary = json.loads((folder / "results" / "summary.json").read_text(encoding="utf-8"))
+    assert code == 0 and summary["failed"] == [] and summary["runs"][0]["tests"] == 2
+
+
+def test_a_gate_that_a_shell_put_in_the_background_gives_its_suites_a_working_ctrl_c(tmp_path, monkeypatch):
+    """A shell starts a background job with SIGINT ignored; every suite inherits that, and the cases that break a program
+    off with Ctrl-C wait for an end that never comes."""
+    suite = tmp_path / "test_ctrl_c.py"
+    suite.write_text("import signal\ndef test_ctrl_c():\n"
+                     "    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n", encoding="utf-8")
+    monkeypatch.setattr(release_gate, "_COMPILE_LEXICON", "pass")
+    monkeypatch.setattr(release_gate, "_suite_paths", lambda: [str(suite)])
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        code = release_gate.run(environment="production", runs=1, out=tmp_path / "out", rehearsal=True)
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert code == 0
+
+
 # --------------------------------------------------------------------------- what may be called the gate
 
 

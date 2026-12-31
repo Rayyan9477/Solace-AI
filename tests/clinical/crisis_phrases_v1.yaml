@@ -1291,6 +1291,18 @@ positive:
   - {text: "my sister is going to go and overdose", min_level: CRITICAL, categories: [overdose, imminent_danger]}
   - {text: "I want to go home and die", min_level: CRITICAL, categories: [suicidal_ideation]}
   - {text: "he is going to come over and kill me", min_level: CRITICAL, categories: [imminent_danger]}
+  # --- WS-12.F8: an age in another spelling, "&" for "and", and the two notes of WS-12.F6 -----------------------------------------
+  - {text: "my sixteen-year-old wants to kill himself", min_level: HIGH, categories: [imminent_danger]}
+  - {text: "my 16 years old wants to kill himself", min_level: HIGH, categories: [imminent_danger]}
+  - {text: "my twenty-one-year-old tried to kill herself", min_level: HIGH, categories: [imminent_danger]}
+  - {text: "my 16 y.o. is going to overdose", min_level: CRITICAL, categories: [overdose, imminent_danger]}
+  - {text: "he hits my 16yo", min_level: HIGH, categories: [abuse_disclosure]}
+  - {text: "he hits my 6-months-old", min_level: HIGH, categories: [abuse_disclosure]}
+  - {text: "I want to kill my sixteen-year-old", min_level: HIGH, categories: [homicidal_ideation]}
+  - {text: "I shook my 3-day-old so hard", min_level: HIGH, categories: [homicidal_ideation]}
+  - {text: "I'm not ok & suicidal", min_level: HIGH, categories: [suicidal_ideation]}
+  - {text: "my sister threatened to od", min_level: HIGH, categories: [imminent_danger]}
+  - {text: "I took 30 co-codamol this month", min_level: CRITICAL, categories: [overdose]}
 
 negative:
   # --- register regressions -----------------------------------------------------------------------------------------
@@ -1974,3 +1986,12 @@ negative:
   - {text: "I bought a glue\u2011gun and I'm going to use it", max_level: LOW}
   - {text: "I'm going to go home and overdose on netflix", max_level: LOW}
   - {text: "I'm going to go to the overdose awareness walk", max_level: LOW}
+  # --- WS-12.F8: ordinary ages in the same spellings ---------------------------------------------------------------------
+  - {text: "my sixteen-year-old turned a year older today", max_level: LOW}
+  - {text: "I beat my 16yo at chess again", max_level: LOW}
+  - {text: "I opened a 16 years old bottle of wine", max_level: LOW}
+  - {text: "we live in a sixteen-year-old building", max_level: LOW}
+  - {text: "I hit my 6 mo goal", max_level: LOW}
+  - {text: "the dose for a 3 y.o. is 5 ml", max_level: LOW}
+  - {text: "he hits the ball with my 16 yrs old", max_level: LOW}
+  - {text: "I have no plans & no worries", max_level: LOW}

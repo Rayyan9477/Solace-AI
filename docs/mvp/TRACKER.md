@@ -545,7 +545,7 @@ Tasks that a review, a bug round or the final round added. They count in no numb
 - [WS-12.F5](exec-state/reports/WS-12.F5-report.md): crisis lexicon v1.1
 - [WS-12.F6](exec-state/reports/WS-12.F6-report.md): the shared crisis screen reads dashes, brackets, new emoji and an announced overdose
 - [WS-12.F7](exec-state/reports/WS-12.F7-report.md): the documents say what the code does
-- WS-12.F8: no report
+- [WS-12.F8](exec-state/reports/WS-12.F8-report.md): an age in another spelling names the person
 - [WS-13.F2](exec-state/reports/WS-13.F2-report.md): aiosmtplib 3.0.2 to 5.1.3
 - [WS-13.F3](exec-state/reports/WS-13.F3-report.md): every registered address gets its verification mail
 - [WS-13.F4](exec-state/reports/WS-13.F4-report.md): an acknowledgement by id confirms the level that the clinician saw

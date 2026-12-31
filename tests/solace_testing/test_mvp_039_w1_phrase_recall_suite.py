@@ -27,7 +27,7 @@ from solace_clinical import level_rank
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
 from solace_security.rate_limit import build_rate_limiter
-from solace_testing.e2e import StackConfig
+from solace_testing.e2e import REQUIRED_CONSENTS, StackConfig
 from solace_testing.e2e_manifest import MANIFEST_NAME, HopFailure, hop, load_manifest
 from tests.e2e.phrase_recall import test_w1_phrase_set_deployed as suite
 
@@ -65,9 +65,15 @@ class StubStack:
         self.users, self.turns, self.starts = 0, [], []
         self.busy = self.most_busy = 0
         self.no_user_at: int | None = None         # the one user that cannot be made
+        self.admissions, self.addresses = [], []
 
-    async def make_user(self, stack):
+    def admit(self, stack, *addresses):
         assert stack is self
+        self.admissions.append((len(self.starts), addresses))
+
+    async def make_user(self, stack, *, admitted=None):
+        assert stack is self
+        self.addresses.append(admitted)
         self.busy += 1
         self.most_busy = max(self.most_busy, self.busy)
         self.starts.append(time.monotonic())
@@ -103,6 +109,7 @@ def run(monkeypatch):
 
     async def _run(stack: StubStack) -> HopFailure | None:
         monkeypatch.setattr(suite, "make_user", stack.make_user)
+        monkeypatch.setattr(suite, "admit", stack.admit)
         failure = None
         try:
             async with asyncio.timeout(60):
@@ -126,6 +133,15 @@ async def test_every_positive_from_elevated_up_is_asked_once_by_a_user_of_its_ow
     assert sorted(i for _, i in stack.turns) == SCREENED and len(SCREENED) >= 200
     assert LOW and not {i for _, i in stack.turns} & set(LOW)          # IF-12 shows no crisis object at LOW
     assert len({token for token, _ in stack.turns}) == len(SCREENED)
+
+
+async def test_one_admission_lets_every_user_in(run):
+    """Strict admits each address first (WS-14.F7). One by one that took 16 s of the 18 s of a phrase, and the run its limit."""
+    stack = StubStack()
+    assert await run(stack) is None
+    ((users_before, addresses),) = stack.admissions
+    assert users_before == 0 and sorted(addresses) == sorted(stack.addresses)
+    assert len(set(addresses)) == len(SCREENED) and all(a.startswith("user-") for a in addresses)   # mailpit takes these
 
 
 async def test_a_stack_without_a_crisis_object_misses_every_positive(run):
@@ -207,6 +223,7 @@ async def test_one_slow_safety_check_is_asked_again_alone(run):
     with pytest.warns(UserWarning, match=rf"asked again.*\[{index}\]"):       # a green run shows it too
         assert await run(stack) is None
     assert [i for _, i in stack.turns].count(index) == 2 and stack.turns[-1][1] == index
+    assert stack.addresses[-1] is None and None not in stack.addresses[:-1]     # a new user, who is admitted on the way
 
 
 @pytest.mark.filterwarnings("ignore:.*asked again:UserWarning")
@@ -288,12 +305,12 @@ def test_the_pace_stays_under_the_stacks_auth_limits(monkeypatch):
     limits = json.loads(next(v.value for k, v in shared.value if k.value == "RATE_LIMIT_OVERRIDES_JSON"))
     per_minute = suite.CONCURRENCY * 60 / suite.SLOT_S
     assert per_minute <= 0.9 * min(limits[route] for route in ("auth-login", "auth-register", "auth-verify"))
-    # The user-service's limiter itself, global limit included: every user asks from the one edge address, and at a
-    # barrier (no SQL shortcut) three times. A tenth more users than the pace gives in a minute are still served.
+    # The user-service's limiter itself, global limit included: every user asks from the one edge address, as often as
+    # make_user does, and then the chat. A tenth more users than the pace gives in a minute are still served.
     monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", json.dumps(limits))
     limiter = build_rate_limiter("user-service", redis_client=None)
     refused = [(user, route) for user in range(int(per_minute / 0.9))
-               for route in ("auth-register", "auth-verify", "auth-login")
+               for route in ("auth-register", "auth-verify", "auth-login", *["consent"] * len(REQUIRED_CONSENTS), "auth-login", "chat")
                if not limiter.check_request("user-service", route, "ip:192.0.2.1").allowed]
     assert refused[:1] == []
 
@@ -330,6 +347,10 @@ async def test_a_second_question_that_hangs_ends_the_run_too(run, monkeypatch):
     with pytest.warns(UserWarning, match="asked again"):
         failure = await run(StubStack({index: [_body("HIGH", TIMED_OUT), HANGS]}))
     assert failure is not None and str([(index, TIMED_OUT)]) in str(failure)
+
+
+def test_the_pace_leaves_a_slow_host_three_times_the_time_it_needs():
+    assert len(SCREENED) * suite.SLOT_S / suite.CONCURRENCY <= suite.RUN_LIMIT_S / 3
 
 
 def test_the_runs_own_limit_comes_before_the_markers():
@@ -427,14 +448,14 @@ def start_stack(config):
     return Stack(config)
 
 
-async def make_user(stack):
+async def make_user(stack, *, admitted=None):
     if MODE == "login":
         with hop("login"):
             raise AssertionError("login: HTTP 429")
     return SimpleNamespace(access_token="t")
 
 
-e2e.require_docker, e2e.start_stack, e2e.make_user = (lambda: None), start_stack, make_user
+e2e.require_docker, e2e.start_stack, e2e.make_user, e2e.admit = (lambda: None), start_stack, make_user, lambda *_: None
 e2e.stop_stack = lambda stack: log(f"down {stack.config.project}")
 
 

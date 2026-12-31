@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -628,9 +629,14 @@ def run(*, environment: str, runs: int = GATE_RUNS, out: Path, upload_to: str | 
         print(f"the gate failed: no repository for the release folder ({_code(error)})")
         return FAILED
     out.mkdir(parents=True, exist_ok=True)
+    # on the host the results lie in the folder under test: no test that lists or scans the release may see them
+    (out / ".gitignore").write_text("*\n", encoding="utf-8")
     (out / "summary.json").unlink(missing_ok=True)
     # without the compiled lexicon every process that screens spends some 20 s on it (WS-12.F4)
     subprocess.run([sys.executable, "-c", _COMPILE_LEXICON], env={**base, **steps[0].env}, cwd=str(ROOT))
+    # a shell starts a background job with SIGINT ignored, and the suites that send Ctrl-C would inherit that
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     totals = [{"run": n, **dict.fromkeys((*_COUNTED, "unexcused"), 0)} for n in range(1, runs + 1)]
     first: dict[str, Report] = {}
     failed = []

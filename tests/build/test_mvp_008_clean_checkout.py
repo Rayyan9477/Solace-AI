@@ -219,6 +219,27 @@ def test_mvp_008_r6_out_inside_the_repository_is_refused(tmp_path: Path) -> None
     assert clean_checkout.resolve_out(str(tmp_path / "x"), "abcdef0123") == (tmp_path / "x").resolve()
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_mvp_008_r6_the_default_folder_is_outside_the_repository_on_every_platform(platform: str) -> None:
+    """The gate host is a Linux machine: there a Windows path is a relative one, inside the release folder."""
+    sys.path.insert(0, str(ROOT))
+    from scripts.ci import clean_checkout
+
+    root = clean_checkout.default_root(platform)
+    if platform == "win32":
+        assert str(root) == r"D:\tmp\mvp-exec\clean-checkout"
+        return
+    assert root.is_absolute()  # on this machine, which can be a Windows one
+    assert ROOT.resolve() not in (root / "abcdef0").resolve().parents
+
+
+def test_mvp_008_r6_the_tool_takes_a_usable_folder_by_itself() -> None:
+    sys.path.insert(0, str(ROOT))
+    from scripts.ci import clean_checkout
+
+    assert clean_checkout.resolve_out(None, "abcdef0123").name == "abcdef0"
+
+
 def test_mvp_008_r8_tags_are_per_tree_and_builds_record_the_image_id() -> None:
     sys.path.insert(0, str(ROOT))
     from scripts.ci import clean_checkout

@@ -5,7 +5,8 @@
 
 D-17: nothing is committed, so the checkout is ``git archive --format=tar <tree>`` of a checkpoint tree (read-only
 for the repository, byte-identical to the tree: autocrlf is switched off), extracted into
-``D:\\tmp\\mvp-exec\\clean-checkout\\<tree7>`` (or ``--out``, never inside this repository). The images and probe
+``D:\\tmp\\mvp-exec\\clean-checkout\\<tree7>``, away from Windows ``mvp-exec/clean-checkout/<tree7>`` in the folder for
+temporary files (or ``--out``, never inside this repository). The images and probe
 modules come from the export's own scripts/ci/images.py (this tool's registry only when the tree has none). Every
 image is built from that directory with ``build_images.build_command`` and ``--iidfile``, then probed by importing
 its modules inside the image, addressed by image id. Exit 0 only when every expected step ran and succeeded; a
@@ -39,9 +40,15 @@ from scripts.ci.build_images import build_command, image_ref  # noqa: E402
 from scripts.ci.images import IMAGES, Image, probe_env  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_ROOT = Path(r"D:\tmp\mvp-exec\clean-checkout")
 MARKER = ".clean-checkout-export"
 TAIL_LINES = 25
+
+
+def default_root(platform: str = sys.platform) -> Path:
+    """Where exports go without ``--out``. Away from Windows its path would be a relative one, inside the repository."""
+    if platform == "win32":
+        return Path(r"D:\tmp\mvp-exec\clean-checkout")
+    return Path(tempfile.gettempdir()).resolve() / "mvp-exec" / "clean-checkout"
 
 
 @dataclass(frozen=True)
@@ -124,7 +131,7 @@ def has_git_context(path: Path) -> bool:
 
 
 def resolve_out(out: str | None, tree: str) -> Path:
-    path = (Path(out) if out else DEFAULT_ROOT / tree[:7]).resolve()
+    path = (Path(out) if out else default_root() / tree[:7]).resolve()
     repo = REPO.resolve()
     if path == repo or repo in path.parents:
         raise SystemExit(f"refusing --out {path}: it is inside the repository ({repo})")
@@ -289,7 +296,7 @@ def run(tree: str, out: Path, tag: str, compose: bool, tests: bool, remove_image
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tree", required=True, help="tree id (or any tree-ish) to export with git archive")
-    parser.add_argument("--out", help=f"export directory outside the repository (default {DEFAULT_ROOT}\\<tree7>)")
+    parser.add_argument("--out", help=f"export directory outside the repository (default {default_root() / '<tree7>'})")
     parser.add_argument("--tag", help="image tag (default clean-<tree7>-<random>)")
     parser.add_argument("--compose", action="store_true", help="also run `docker compose -f docker-compose.yml build`")
     parser.add_argument("--tests", action="store_true", help="also run tests/build in the export (private git context)")

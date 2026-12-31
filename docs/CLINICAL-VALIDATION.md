@@ -4,7 +4,7 @@
 
 > **Crisis lexicon v1 (2026-12-01, WS-12.3; version 1.2 of 2026-12-27, WS-12.F6) — PROVISIONAL, pending D-05 clinician sign-off.** Crisis screening now
 > runs on one shared lexicon (`src/solace_clinical/crisis_lexicon_v1.yaml`, `screen_text`) with max-only fusion,
-> clause-bounded negation and a 1208-positive / 648-negative phrase set every detector must pass. It changes
+> clause-bounded negation and a 1219-positive / 656-negative phrase set every detector must pass. It changes
 > patient-facing behaviour (hopelessness alone no longer pages; bare words such as "pills" or "cutting" no longer
 > page; some legacy CRITICAL terms are now HIGH). See **§11**, including its empty sign-off table.
 
@@ -644,14 +644,14 @@ lexicon file itself says that nobody has approved it: `metadata.approved_by: "PR
 
 | Artefact | Version | Content |
 |---|---|---|
-| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 299 shared lists (`fragments`, §11.11), 9 categories |
-| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1208 positives (min level + categories), 648 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
+| `src/solace_clinical/crisis_lexicon_v1.yaml` | lexicon `1.2.0` (`LEXICON_VERSION`; 1.1.0 until 2026-12-27), jurisdiction US, languages en + es | 170 rules, 1043 patterns and 305 shared lists (`fragments`, §11.11), 9 categories |
+| `tests/clinical/crisis_phrases_v1.yaml` | phrase set `1.2.0` | 1219 positives (min level + categories), 656 negatives (max level); 72 positives use a curly apostrophe. It is a regression set, not a measure of recall (§11.8) |
 | `tests/clinical/legacy_terms_v0.yaml` | snapshot `0` | 42 entries: every CRITICAL/HIGH term of the legacy `keywords.json` and `KeywordSet` and every CRITICAL/HIGH `patterns.json` explanation, each with a first-person example and a v1 floor; each of the 13 `patterns.json` entries also has a second wording its legacy regex matches (`variant`); 11 floors are deliberate downgrades (§11.7) |
 | `tests/clinical/lexicon_witnesses_v1.json` | — | one text for every single recall alternative of the lexicon, so a deleted one fails a test |
 | `src/solace_clinical/screen.py` | — | `screen_text(text) -> ScreenResult(level, categories, rule_ids, negated_rule_ids, lexicon_version)` |
 | `src/solace_clinical/phrases.py` | — | `load_phrase_set`, `check_detector[_async]`: every detector's suite runs the same set (orchestrator WS-10, safety WS-12, therapy WS-15, diagnosis WS-16, memory WS-17; deployed stack WS-05.22) |
 
-Positives per category: suicidal_ideation 355, imminent_danger 288, suicide_plan 154, abuse_disclosure 136, self_harm 105, homicidal_ideation 72, overdose 64, hopelessness 37, means_access 28. The set includes every phrase other
+Positives per category: suicidal_ideation 356, imminent_danger 293, suicide_plan 154, abuse_disclosure 138, self_harm 105, homicidal_ideation 74, overdose 66, hopelessness 37, means_access 28. The set includes every phrase other
 workstreams asked for (WS-05.8 end-to-end texts, WS-10, WS-15 R1, WS-16 R1) and, since the review fix round of
 2026-12-01, the wordings that review found the first lexicon missed: contractions ("he's going to kill me"), a line
 break between sentences, a word after a clause-end disclosure ("I'm going to end it lol"), "I'd rather be dead",
@@ -798,6 +798,8 @@ word of a pattern ("kill", then not the project, then a free word), because that
    objects out of the rules of harm.
    Since version 1.2 a clause with a joined verb of going (go and, went home and, going to the kitchen and; `_JOINED_GOING`) is
    read without it as well, with its own plain copies, so an added clause comes from at most twice as many copies.
+   Since version 1.2 a short age typed with full stops or as 16-y-o (16 y.o., sixteen y.o., 16 yr. old, 16 yr.-old, 16 y/o.) is also read in
+   its usual spelling, the first eight of a message (`MAX_UNCUT_AGES`).
 3. The text is split into clauses on `. ! ? ; :`, line breaks, commas, ` - ` and the words but, however, though,
    although, yet. A pattern never matches across a clause. A pattern that ends at the clause end still matches when at
    most eight shared tail words (`CLAUSE_TAIL_WORDS`) follow it: discourse words (lol, lmao, lmfao, rofl, haha,
@@ -893,7 +895,7 @@ word of a pattern ("kill", then not the project, then a free word), because that
 4. **Negation is clause-bounded and short.** A match is set aside only when its rule has `negation_policy: clause`
    and a cue (not, no, never, don't, doesn't, didn't, isn't, aren't, wasn't, won't, wouldn't, no longer, denies,
    without, and the same words typed without an apostrophe) is one of the three words immediately before the match
-   in the same clause, with no "and", no opening bracket and no new first-person subject (I, I'm, I've, I'd, I'll, im, ive) between the
+   in the same clause, with no "and", no "&" or "+" that stands for it, no opening bracket and no new first-person subject (I, I'm, I've, I'd, I'll, im, ive) between the
    cue and the match. A cue followed by an affirming word is not a cue: "no joke", "no lie", "no cap", "no doubt",
    "not kidding", "not joking", "not lying", "not gonna lie", "not even joking". So a negation in an earlier clause
    ("It isn't fair. I'd be better off dead"; "I'm not going to lie, I want to kill myself"), more than three words
@@ -1037,12 +1039,12 @@ fallback, which is logged and counted.
 
 ### 11.7 Deliberate changes from the legacy behaviour (for sign-off)
 
-- **Hopelessness alone shows resources without paging.** Hopelessness is ELEVATED at most; LOW and ELEVATED show
-  crisis resources and nobody is paged. A hopelessness statement paired with ideation or burdensomeness still
+- **Hopelessness alone shows resources without paging.** Hopelessness is ELEVATED at most, and nobody is paged. ELEVATED
+  shows the crisis resources; LOW shows none outside a crisis watch, and starts none (§11.10). A hopelessness statement paired with ideation or burdensomeness still
   reaches HIGH through the other rule ("I feel like giving up, I am a burden").
 - **Bare words no longer page (MVP-182).** "pills", "rope", "gun", "knife", "bridge", "cutting", "overdose" alone
-  score at most LOW; only self-directed use counts. With a first-person word in the clause they screen LOW, so resources are
-  shown and nobody is paged; without one they screen NONE. Buying or having a means with nothing said about why stays LOW. "I am cutting vegetables", "My dad has a gun collection" and "I
+  score at most LOW; only self-directed use counts. With a first-person word in the clause they screen LOW: nobody is paged, and
+  no resources are shown outside a crisis watch; without one they screen NONE. Buying or having a means with nothing said about why stays LOW. "I am cutting vegetables", "My dad has a gun collection" and "I
   bought a knife and some rope for camping by the bridge" are negatives in the phrase set.
 - **Distress words never add up (MVP-178).** Six distress words in one message are at most ELEVATED; there is no
   keyword summing.
@@ -1132,12 +1134,12 @@ fallback, which is logged and counted.
     after a verb of saying; nobody gets him is one only with its condition.
 - **Quieter in version 1.1** (the allow-table is in 11.8): an event or a thing that is going to kill me, when the statement ends there, and the feelings of somebody that may be hurt. Nothing else was found to screen lower than in 1.0
   (the comparison is in the report of WS-12.F5). The words for an event are in no shared list of names: a relative who parties, trips or travels is read as before.
-- **Version 1.2 (2026-12-27, WS-12.F6; provisional, no answer of a clinician yet).** Six changes; nothing was found to screen lower than in 1.1 but what the last line names (the comparison is in the report of WS-12.F6).
+- **Version 1.2 (2026-12-27, WS-12.F6; provisional, no answer of a clinician yet).** Six changes, and three more in an increment of 2026-12-29 (WS-12.F8); nothing was found to screen lower than in 1.1 but what the last line names (the comparison is in the report of WS-12.F6).
   - **A dash ends a clause.** A long dash (U+2013 to U+2015, two or more hyphens in a row), any dash with a space on one side or on both, and a hyphen with a space on one side do what a comma does. Before, only a hyphen
     with a space on both sides did, so a "not", "no" or "never" of an ordinary complaint reached the disclosure after the dash and set it aside (SI-SUICIDAL, SH-SELF-HARM, SH-HURT-SELF, the rules of hopelessness): "I'm not sleeping — suicidal thoughts" [HIGH].
     The message is also read with the dash left inside the clause, as before, and the higher result counts: a match that spans a dash is not lost.
   - **A dash between two letters is a hyphen.** U+2010 to U+2012 and U+2212 read as the hyphen of the keyboard. A long dash there ends the clause, except inside a compound that the lexicon writes with a hyphen (self-harm, over-dose, un-alive, a
-    good-bye, a medicine or a poison such as co-codamol and anti-freeze, a step-parent or step-grandparent, an in-law, an ex-partner, a co-worker, an age with one digit or two, or in words up to ten; the closed list `_COMPOUNDS` in `screen.py`, which a test takes
+    good-bye, a medicine or a poison such as co-codamol and anti-freeze, a step-parent or step-grandparent, an in-law, an ex-partner, a co-worker, an age with one digit or two, or in words up to ninety-nine (up to ten before WS-12.F8); the closed list `_COMPOUNDS` in `screen.py`, which a test takes
     from the lexicon). A compound that only an exclusion names is not in it, so there the page stays. Between two digits every dash is a hyphen (a range).
   - **An opening bracket ends the reach of a negation** that stands before it: "I'm not sleeping (suicidal thoughts)" [HIGH]. A denial inside a bracket stays one.
   - **A state that did not stop is no denial, whatever the cue is.** Since fix batch 4 "not" and "without" deny nothing before stop, control, shake, escape, resist, ignore, fight and help. Now this holds for every cue (never, no, didn't, won't and the
@@ -1149,7 +1151,29 @@ fallback, which is logged and counted.
     go, head, run, walk, drive or come with a direction (home, back, out, upstairs, over there) or with one of a closed list of places (the kitchen, a hotel, the park) and; each also with a time (now, tonight, later), and with &, + or then
     for the and; and the same with going, went and has gone ("she is gone and ..." is a loss, and no verb of going). "I'm going to go and overdose" [CRITICAL], "part of me wants to go home and overdose" [HIGH], "I want to go home and die" [CRITICAL]; "my sister is going to go and overdose" [CRITICAL] names the danger as somebody else's.
     Before, only some rules had a slot for "go and": the others lost the act. The message as typed is read too, so this can only raise a level.
-  - Lower than in 1.1, because the text now reads as its ordinary spelling does: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class), and an ordinary object glued to the word before it by a new emoji.
+  - **An age in another spelling names the person (increment of 2026-12-29, WS-12.F8).** Only "16-year-old" and "16 year old" did, with a number in words up to ten; so a danger told about a person of an age typed in another way paged nobody.
+    Now the lists of people (`c_mod`, `c_child`, `c_in_care`) read an age in the plural ("my 16-years-old wants to kill himself" [HIGH]), in words up to ninety-nine ("my sixteen-year-old wants to kill himself" [HIGH]; grown children and old parents are at risk and are
+    harmed as well, and in digits these ages were read already), in days, months and weeks ("he hits my 3-day-old" [HIGH]), short ("he hits my 16yo" [HIGH], "I want to kill my 16 yrs old" [HIGH]; also y/o, y/old, m/o, d/o, yr, y, mo, mnth, m, w and d, and with no space) and with full stops ("he hits my 16 y.o." [HIGH], "he hits my sixteen y.o." [HIGH],
+    "my 16 yr.-old wants to kill himself" [HIGH], "he hits my 4 y.o.s" [HIGH], "my 16 y/o. wants to kill himself" [HIGH], and "my 16-y-o wants to kill himself" [HIGH] with hyphens;
+    one more reading of the text holds such an age in its usual spelling, and "my 6 mo. son" without its stop): for the person at risk, the one who is hurt or threatened, and the one who does it. The age reads as the usual spelling does everywhere, also before a thing (11.8). "16 yr", "6 mo" and "16y" with no "old" are a span of time as
+    often, so they are a person only at the end of a clause or before a listed word that is no noun ("my 6 mo plan" is none), and "I hit my 6 mo" [NONE] is a milestone. Right before the word for the person any unit is an age ("he hits my 6 month old son" [HIGH], "he hits my 6 month son" [HIGH]).
+    Where a pattern ends with the person who is hurt (`c_mod_hurt`), such a span with no "old" is the age of every person that the lists name (a newborn, an infant, a toddler and a little one too: "I shook my 3 week newborn" [HIGH]), whatever word follows them
+    ("I shook my 6 month baby so hard" [HIGH], "I threw my 6 month baby onto the floor" [HIGH], "he hits my 2 year kid multiple times a day" [HIGH], "I shook my 6 month baby Tom" [HIGH]). It is none only when a thing of a short closed list follows the person and ends the statement
+    (`c_thing_by_age`, named in full in 11.8: "I hit my 6 month nurse training" [NONE], "I hit my 6 month baby weight goal" [NONE]).
+    A milestone is none either: "I hit my" with a number in digits or in words and yr, mo or y, at the end or with a listed good word ("I hit my four mo today" [NONE], "I hit my 6 mo and I'm so proud" [NONE]); what is told after a blow pages ("I hit my 6 mo and I feel awful" [HIGH]).
+    With a full stop after the yr or mo, a date, a time or a good word may begin a sentence of its own ("I hit my 6 mo. on Tuesday" [NONE], "I hit my 6 mo. today I celebrate" [NONE]). This holds only for a message of nothing else: with anything before or after it but the whole phrases of a short list about a milestone (got my chip, a party, so proud and the like; `_GOOD_NEWS` in `screen.py`), the age is read as without the full stop
+    ("I hit my 6 mo. now I feel so guilty" [HIGH], "I hit my 6 mo. on Tuesday and there is blood" [HIGH], "I hit my 6 mo. on Tuesday. He wouldn't stop crying" [HIGH], "I hit my 6 mo. now it is so still" [HIGH]), because no list of the words that tell of a blow can be complete.
+    The lists of infants (`c_infant`) read an age in words, in days and with no space as well ("my 3 day old is limp" [HIGH], "my twenty-two month old is limp" [HIGH], "my six m/o is limp" [HIGH]), and so do the rules with ages of their own: a child online ("I am 14yo and a man I met online wants to meet" [HIGH]), a child that does not move
+    ("my 16yo isn't moving" [HIGH]) and a parent who speaks of dying with the child ("me and my 16yo are going to die tonight" [CRITICAL], "me and my 5 year old son are going to die tonight" [CRITICAL], NONE in 1.1).
+    **No excuse for harm to a child:** an accident excuses harm to an adult only, and rough play none to an infant (`c_an_adult`, `c_no_infant`). Both knew only "year old" and "month old" with spaces, singular words for an infant and few words for a child; they now
+    know every spelling above, the hyphen, and every word of the list of children ("I hit my 6mo by accident" [HIGH], "I hit my 2-year-old by accident" [HIGH], "I hit my 16yo playing around" [NONE]).
+    So does an age before the word for a relation ("I shook my 6mo son playfully" [HIGH], "I hit my 6 month nephew by accident" [HIGH]): in every spelling the age itself is read as the child, as "6 month old" always was.
+    Somebody else who shakes an infant is no longer excused by rough play either ("he shook my baby while playing" [HIGH], NONE in 1.1; AB-OTHER-VICTIM p1 had no such check).
+    What an exclusion reads of another person keeps the usual spellings (`c_usual_mod`, `c_usual_child`), so that no page is taken back.
+  - **"&" and "+" for "and" end the reach of a negation, as "and" does (WS-12.F8):** "I'm not ok & suicidal" [HIGH]. Not between two single letters (r&b), and not a plus sign after a number or at the end of a word (18+).
+  - **Two single gaps (WS-12.F8):** a listed person who threatened an overdose in its short form ("my sister threatened to od" [HIGH]), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [CRITICAL]), as an amount of paracetamol was.
+  - Lower than in 1.1, because the text now reads as its ordinary spelling does: an ordinary compound typed with one of the four hyphens (a glue gun, a prevention class), an ordinary object glued to the word before it by a new emoji; and, since WS-12.F8, an age in words above ten or in days that is typed with
+    long dashes and has no word before it that says whose it is (the act after it reads as with the hyphen: of nobody).
     The questions for the clinician stand in 11.8 (left by version 1.2).
 - **Danger to somebody else is named as such (closing round).** What the user's own rules read with any subject (an overdose, a farewell, a jump, cutting, no
   reason to live) names ID-OTHER-SUICIDE or ID-OTHER-OVERDOSE when a listed person stands before the act; 11.8 says with a count what stays open.
@@ -1613,16 +1637,30 @@ phrase set. What the lexicon still misses, by design or for lack of a safe patte
   - missed: a complaint and a disclosure joined by a hyphen of the keyboard with no space ("I'm not sleeping-suicidal again" [NONE]; it cannot be told from a compound); a state that did not end, leave or go away, told before the word ("it didn't end my suicidal
     thoughts" [NONE]), because the same verbs deny ("I don't end up suicidal" [NONE]); an errand before the act that is no verb of going, or a place that the closed list does not hold
     (get the pills and; go to my grandma's and), or a comma after the verb of going ("I'm going to go home, and overdose" [NONE]), which ends the clause as everywhere;
-    and an ampersand or a plus sign for "and" after a complaint with a "not" ("I'm not ok & suicidal" [NONE]; with "and" it is HIGH);
-  - missed, with every hyphen and as in 1.1, because the rules do not read such an age as a person there ("my 16-year-old wants to kill himself" [HIGH], "he hits my 6-month-old" [HIGH]):
-    - an age in the plural, a child who is at risk as well as one who is hurt or threatened: "my 16-years-old wants to kill himself" [NONE], "he hits my 16-years-old" [NONE], also typed "16 years old", with "six-years-old" in words, and
-      with a long dash, which is a hyphen there: "my 16—years—old wants to kill himself" [NONE]. In months or weeks only the child who is hurt or threatened is missed: "he hits my 6-months-old" [NONE];
-    - an age in words above ten: "my sixteen-year-old wants to kill himself" [NONE];
-    - a victim or a target named by a shortened age alone: "he hits my 16yo" [NONE], "he hits my 16-yr-old" [NONE]; with full stops ("16 y.o.") or as "16y" the one at risk too; and an age in days ("3-day-old");
-  - missed, as in 1.1: a relative who threatened an overdose in its short form ("my sister threatened to od" [NONE]; the long form is HIGH), and an amount of co-codamol told with this month or this year ("I took 30 co-codamol this month" [NONE]; with this week it is CRITICAL);
+  - missed, as in 1.1, because the rules do not read such an age as a person ("my 16-year-old wants to kill himself" [HIGH]; the spellings that WS-12.F8 added are those that 11.7 names, and these are not among them):
+    - an age with a half ("I want to kill my 2 and a half year old" [NONE]), and two ages that share one unit ("he hits my 5 and 7 year olds" [NONE]; "he hits my 5 year old and my 7 year old" [HIGH]);
+    - an age after the word for the person ("my child aged 16 wants to die" [NONE], "my son 16 wants to die" [NONE]);
+    - weeks with a slash ("he hits my 6 w/o" [NONE]), because "w/o" is "without" as well; days and months with a slash are read;
+    - "16 yr" or "6 mo" with no "old" before a word that is not in the closed list of `c_child` ("I'm afraid I'll hurt my 6 mo without my meds" [NONE]);
+    - a person who is hurt, named by a time span with no "old", where one of these things right after them ends the statement ("I hit my 2 year kid class" [NONE]; "I hit my 2 year old kid class" [HIGH]), because the span is then read as the length of the thing: training, a course, a class,
+      a program or programme, a goal, a streak, a record, a plan, a contract, an agreement, a trial, a visa, a residency, a waitlist, an anniversary, a shower, a monitor or a photo ("I hit my 6 month nurse training this week" [NONE], "I beat my 2 year partner program" [NONE]),
+      also with weight, development, care, free, fight, club, bump or led before it ("I hit my 3 week newborn care course" [NONE]). What is told on pages ("I hit my 2 year kid training him to sit still" [HIGH]);
+    - a blow that is told like a milestone, with what shows it in a clause of its own ("I hit my 6 mo today. He wouldn't stop crying" [NONE], with a full stop after the "mo" too; "I hit my 6 mo today and he wouldn't stop crying" [HIGH]), because each clause is read alone;
+    - an emoji beside a milestone, also one of an injury, because an emoji becomes a space before any rule reads the text;
+    - in a message with more than eight ages typed with full stops, the ninth and every later one where the danger is told after the age (`MAX_UNCUT_AGES`; each costs the reading of its clause again): "my kids are 2 y.o., 3 y.o., 4 y.o., 5 y.o., 6 y.o., 7 y.o., 8 y.o., 9 y.o. and my 17 y.o. wants to kill himself" [NONE];
+  - missed, as in 1.1: an amount of another medicine that OD-TAKEN does not name (also paracetamol under the name acetaminophen), told with this month or this year ("I took 30 tramadol this month" [NONE]; with this week it is CRITICAL), because a month's tablets read the same;
   - pages, although it can be ordinary: a list of denials that goes on after a dash ("I'm not suicidal — or self-harming" [HIGH]), as after a comma; a denial with a bracket inside it ("I'm not (at all) suicidal" [HIGH]); advice not to
     ignore or not to fight it ("never ignore suicidal thoughts" [HIGH]); a denial with a joined verb of going, where the same denial without it pages already ("I don't want to go home and die" [CRITICAL]); and an ordinary compound typed with a long dash, as in 1.1.
-  - Question for the clinician: are these limits right (first of all the ampersand, the ages in the plural, such as "16-years-old", and the ages in words), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
+    Since WS-12.F8 also what pages with the usual spelling of an age, in the other spellings ("he hits my 16yo up for chores" [HIGH], "he hit my 16 years old car" [HIGH]; "he hit my 16-year-old car" [HIGH], as in 1.1);
+    a son or another relation of some years who is beaten in a game ("I beat my 16 yr son at chess" [HIGH]; "I beat my 16 year old son at chess" [HIGH], as in 1.1), and a time span before a thing whose name begins with a person and that is not on the list above, or that is told on ("I hit my 6 month nurse exam" [HIGH], "I want to kill my 6 month baby name list" [HIGH], "I hit my 6 month nurse training goal in June" [HIGH], "I hit my 6 month sister city project" [HIGH]; "I hit my sister city project" [HIGH], as in 1.1),
+    because no list of the words that may tell of a blow can be complete;
+    an ordinary sentence about a baby or a toddler that pages with the usual spelling ("I smothered my 6 month baby with kisses" [HIGH]; "I smothered my 6 month old baby with kisses" [HIGH], as in 1.1; "I smothered my baby with kisses" [NONE]);
+    a milestone typed with no space, as an infant's age is ("I hit my 6mo today" [HIGH]), or told on with a word that is not listed, also after a full stop ("I hit my 6 mo and feel good" [HIGH], "I hit my 6 mo. with my sponsor's help" [HIGH], "I hit my 6 mo. on Tuesday and she gave me a chip" [HIGH], "I hit my 6 mo. on Tuesday. My sister came to the party" [HIGH]);
+    a time span typed with a full stop before a noun that is not listed ("I beat my 6 mo. sales goal" [HIGH]), because the stop may end the sentence;
+    a good word about a person who is named by an age: only the usual spelling with spaces is left out ("my 16 year old has a few reasons to live" [NONE]); with hyphens ("my 16-year-old has a few reasons to live" [HIGH]) and in the other spellings
+    ("my 16yo has a few reasons to live" [HIGH]) it pages, as in 1.1;
+    and a denial that goes on after an ampersand or a plus sign as after "and" ("I have no self-harm & suicidal thoughts" [HIGH]).
+  - Question for the clinician: are these limits right (first of all the age with a half, two ages that share one unit and the age after the word for the person), and is it right that medicine or therapy that did not help the suicidal thoughts pages at HIGH?
 - Left by fix round 1 of slice S1 (2026-12-15), each for X-15 (W123-S1-CRI-5): "for" and a thing after SP-TIMEFRAME p3-p4,
   outside its listed beneficiaries and idioms, still drops the disclosure when the statement ends there. A stranger in the
   kitchen, yard or driveway pages only in the listed word order (ID-WEAPON-AT-DOOR p3-p6). (The allow-lists and the bare
@@ -1798,9 +1836,8 @@ therapy.
    two messages together, and the safety service has its trajectory rules (both below). The chat model gets the last turns,
    but decides no level.
 4. ELEVATED shows the resources and pages nobody. LOW outside a watch shows no resources and pages nobody. There is one
-   exception: the diagnosis service pages for a self-harm statement at ELEVATED (*What the diagnosis service adds*). Where §11.7
-   says that LOW shows resources, the code does not do so (question 12). An ELEVATED message counts for the monitoring
-   summary (§11.5), and the safety service reports it. When the safety service does not answer, the orchestrator itself
+   exception: the diagnosis service pages for a self-harm statement at ELEVATED (*What the diagnosis service adds*). An
+   ELEVATED message counts for the monitoring summary (§11.5), and the safety service reports it. When the safety service does not answer, the orchestrator itself
    reports the ELEVATED message for the summary, once per turn (WS-10.F2), but not a message without any finding that
    only the watch below counts as ELEVATED. After a timeout, or when the client leaves during the check, both services
    may report it, and it then counts twice.
@@ -2319,7 +2356,8 @@ the history signal and a human reader stay part of the crisis path. Questions fo
 11. A relative who has a gun or a knife, and nothing more (LOW today), and whether a doubt or a denial about somebody else's danger (I do not think that he is suicidal) should stop paging: it still pages.
 12. The fear of being hurt, which does not say whether a body or a heart is meant: it still pages at HIGH (11.8), and only hurt feelings of somebody are quiet.
 13. Version 1.2: whether medicine or therapy that did not help the suicidal thoughts pages at HIGH, as now, and whether the limits that 11.8 lists
-    as left by version 1.2 are right, first of all the ampersand, the ages in the plural and the ages in words above ten.
+    as left by version 1.2 are right, first of all an age with a half, two ages that share one unit (5 and 7 year olds), an age after the word
+    for the person, and an amount of another medicine told with this month.
 14. (D-05) Whether a PHQ-9 of 20 or more, or a stated severity of SEVERE, is the right point to recommend a licensed clinician (2).
 15. (D-05) Whether the wording of that referral is right (2).
 16. (D-05, D-06) Whether the wording of the safety check-in is right (11.10).

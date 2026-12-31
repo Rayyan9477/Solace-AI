@@ -1270,7 +1270,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
     "c_named_person": ("{} wants to kill me", True, "my older brother liam|my dad|my husband mark"),
     "c_no_name": ("my brother {} smacked me", False, "the|me|his|never|almost|didn't|don't|wouldn't|accidentally|playfully|i|we|dog|cat|car|game|hand"),
     "c_bare_kin": ("he is going to kill {}", True, "mum|mom|mummy|dad|daddy|grandma|grandpa|gran|granny|nan|nana|grandad"),
-    "c_infant": ("my {} son is not breathing", True, "newborn|new born|infant|toddler|tiny|2yo|3 yr old|4 years old|18mo|6 wk old|8 month old"),
+    "c_infant": ("my {} son is not breathing", True, "newborn|new born|infant|toddler|tiny|2yo|3 yr old|4 years old|18mo|6 wk old|8 month old|3 day old|two year old|two yo|six month old|eighteen months old|twenty two month old|six m/o|3 dayold"),
     "c_first_act": ("my husband {} and hits me", True, (
         "drinks|drank too much|drinks every night|shouts|yelled at me|screams at the kids|swears|comes home|came home late|gets angry|goes crazy|loses it|lost his temper|takes my money|checks my phone|"
         "smashed my things|calls me names|calls me a liar|grabs me|pushed me down|follows me|pulls my hair|yanked my arm|locks the door")),
@@ -1289,7 +1289,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
         "started cutting again|can't stop cutting|relapsed on self harm|can't keep going like this|has no reason at all to live|hasn't wanted to live since|just wants to disappear|"
         "has been hoarding extra pills|has decided to jump|is jumping in front of a train|is going to end everything tonight|has a gun and he is going to use it|survived an attempt")),
     "c_me_or_us": ("he is going to kill {}", True, "me|us|both of us|all of us|my kids and me|the kids and me|her and me|my little sister and me"),
-    "c_our_children": ("me and {} will die tonight", True, "the kids|the baby|our kids|my children|all the kids|both kids|both my girls|the twins|the boys|the little ones|my two sons|my daughter"),
+    "c_our_children": ("me and {} will die tonight", True, "the kids|the baby|our kids|my children|all the kids|both kids|both my girls|the twins|the boys|the little ones|my two sons|my daughter|my 6 month old|our 16yo"),
     "c_hit": ("my flatmate {} me", True, (
         "hits|slapped|smacks|punched|choked|strangles|beats up|beating|attacked|stabbed|abuses|whipped|bit|spat on|threw plates at|"
         "throws his shoes at")),
@@ -1354,6 +1354,12 @@ _PINS: dict[str, tuple[str, bool, str]] = {
     "c_wanting": ("i{} hurt my baby", True, (
         "'ve been wanting to| have been constantly wanting to| keep wanting to| started wanting to| am wanting to|'m wanting to|"
         " can't stop wanting to| find myself wanting to| end up wanting to")),
+    # WS-12.F8: c_mod_kin for the patterns that end with the person
+    "c_mod_hurt": ("i shook my {} son", True, "older|teenage|former|baby|kid|six year old|16yo|6 month|2 yr"),
+    "c_thing_by_age": ("i shook my 6 month baby {}", False, "class|classes|shower|weight goal|care course|training|programme"),
+    # WS-12.F8: the usual spellings of an age alone, for the exclusions about somebody else
+    "c_usual_mod": ("my {} son has a few reasons to live", False, "older|new|16 year old"),
+    "c_usual_child": ("my {} has a few reasons to live", False, "baby|kid|son|little girl|twins|grandchild|16 year old"),
     "c_mind": ("{} tells me to hurt people", True, "my head|my brain|my mind"),
     "c_mind_command": ("my brain keeps telling me to {}", True, "jump|jump off|end it|end it all"),
     "c_voice_command": ("the voices keep telling me to {}", True, "jump|end it|get rid of him|get rid of my husband|do it"),

@@ -1331,11 +1331,12 @@ async def give_consents(stack: Stack, token: str, consents: Iterable[str] = REQU
 
 
 async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
-                    display_name: str = "E2E User", consents: bool = True) -> TestUser:
+                    display_name: str = "E2E User", consents: bool = True, admitted: str | None = None) -> TestUser:
     """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
     ``verify_email``, ``login``.
 
-    In strict an operator admits the address first (:func:`admit`), in the hop ``register``.
+    In strict an operator admits the address first (:func:`admit`), in the hop ``register``. A test with many users
+    admits all their addresses in one call, which costs as much as one, and names each user's own in ``admitted``.
 
     With ``consents`` the user also gives every required one, hop ``consents``, and logs in again: only a token that is
     issued after them opens chat (WS-08.13, WS-11.20).
@@ -1345,9 +1346,10 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
     if role != "user":
         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
                          "use provision_clinician for CLINICIAN or ADMIN")
-    email, password = new_email("user"), new_password()
+    email, password = admitted or new_email("user"), new_password()
     with hop("register"):
-        await asyncio.to_thread(admit, stack, email)
+        if admitted is None:
+            await asyncio.to_thread(admit, stack, email)
         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                     json={"email": email, "password": password, "display_name": display_name})
         _expect(response, (202,), "register")

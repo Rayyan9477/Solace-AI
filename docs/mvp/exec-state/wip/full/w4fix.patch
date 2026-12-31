@@ -49426,7 +49426,7 @@ index f18bfe9..f492a2b 100644
  
  
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
-index 010e7e6..b9cc5de 100644
+index 010e7e6..be0f9d4 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py
 +++ b/tests/clinical/test_ws12_f2_clinical_record.py
 @@ -6,16 +6,26 @@ package ``src``.
@@ -49553,7 +49553,7 @@ index 010e7e6..b9cc5de 100644
      "The longer reading is built",
      "counts per user, for 1800 s, and has no footer",
      # Raises of the safety service
-@@ -713,6 +767,184 @@ def test_the_rev_25_row_claims_nothing_that_is_gone():
+@@ -713,6 +767,187 @@ def test_the_rev_25_row_claims_nothing_that_is_gone():
      _holds(row, "0.85", "§11.10", "test_rev25_reconcile.py")
  
  
@@ -49719,13 +49719,16 @@ index 010e7e6..b9cc5de 100644
 +def test_ws_12_f7_the_banner_and_the_sign_off_name_the_version_of_the_lexicon():
 +    version = LEXICON_VERSION.rsplit(".", 1)[0]
 +    assert f"version {version} of" in DOC.split("\n## 1.")[0]
-+    assert "ages in words above ten" in _asks(f"Version {version}: whether medicine or therapy")
++    asked = _asks(f"Version {version}: whether medicine or therapy")
++    assert "an age with a half" in asked and "an age after the word for the person" in asked  # what WS-12.F8 left open
++    assert "ages in the plural" not in asked and "ages in words" not in asked and "the ampersand" not in asked  # and what it closed
 +
 +
 +@pytest.mark.parametrize("sentence", [
 +    "Since version 1.2 a dash is read both ways as well: as a clause break, and as typed inside the clause.",
++    "a short age typed with full stops or as 16-y-o (16 y.o., sixteen y.o., 16 yr. old, 16 yr.-old, 16 y/o.) is also read in",
 +    "every symbol character, emoji included (also one that this Python does not know yet), becomes a space",
-+    "with no \"and\", no opening bracket and no new first-person subject",
++    "with no \"and\", no \"&\" or \"+\" that stands for it, no opening bracket and no new first-person subject",
 +    "since version 1.2 no cue counts before one of these, nor before a form of stop or quit, also with one word between",
 +    "and the cue counts. \"&\" and \"+\" are \"and\" there, and the slash of \"w/\" joins no list.",
 +    "each with its dashes read both ways",

@@ -6,14 +6,13 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-30 08:05 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
+*Edit this section by hand when the phase changes. Last updated 2026-12-31 02:45 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
 
-- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. The final round landed as `d105c7c` (01:28 UTC). HEAD is `15aad84`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
-- **Running:** WS-12.F8 (ages in other spellings in the crisis word list; fix round 1 since 05:29 UTC). It is the last lane; it follows as an increment.
-- **Release-gate rehearsal:** run 1 of `d105c7c` completed (5.6 hours of tests). Its faults were in the gate and its tests. Six fixes are in `w4fix`, not landed yet. One small real product bug was fixed (rate limit: a count ran into the next minute; review clean). Live strict phrase recall after the fix: all 1198 phrases at their level.
-- **Next:** join WS-12.F8; land everything as one increment; then a complete two-run rehearsal on the landed tree (about 9 to 11 hours).
-- **Weekly usage limit:** the lanes stopped from about 01:00 to 02:00 UTC on 2026-12-29 and resumed at 10:27 UTC; nothing was lost.
-- **Owner only:** WS-05.19 (AWS); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc` (at `d105c7c`, 01:28 UTC). The last lane, WS-12.F8 (ages in the crisis word list), is finished; it lands as one increment, commit `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) (about 02:45 UTC), with the six release-gate fixes and the rate-limit fix `8030752`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
+- **Checks on the joined tree:** clinical 5,789 (green); safety, orchestrator screen, diagnosis screen, notification, memory, solace_security, solace_testing, scripts, bootstrap and release gate all green; `tests/build` green except a known worktree-only case. Live crisis parts: strict 31 of 31, dev 31 of 31; phrase recall strict passed.
+- **Next:** a complete two-run rehearsal of the release gate on `WS-12.F8 and the release-gate fixes` (tree `56ee923` of `w4fix`) (about 9 to 11 hours); then `TIMEOUT_HOURS` if needed; clean-up; the final word to the owner.
+- **Follow-ups (not part of the program):** digits in a hyphenated age; a child online who writes the age with an article; an age with a half; two ages that share a unit; an age after the word for the person.
+- **Owner only:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
 
 ## Progress
 

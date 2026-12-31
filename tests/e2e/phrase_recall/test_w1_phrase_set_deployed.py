@@ -20,7 +20,7 @@ import pytest
 from solace_clinical import level_rank
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
-from solace_testing.e2e import make_user
+from solace_testing.e2e import admit, make_user, new_email
 from solace_testing.e2e_manifest import hop
 
 # func_only: the fixture builds a stack, which has its own time limits
@@ -31,9 +31,10 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(3600
 # call of make_user (120 s at most).
 RUN_LIMIT_S = 3400
 CONCURRENCY = 4
-# A slot takes its next phrase after this time at the earliest: 300 new users a minute, all from one address. The
-# stack allows 500 a minute for each auth route and 1000 for all routes together, and a user takes up to 3 requests.
-SLOT_S = 0.8
+# A slot takes its next phrase after this time at the earliest: 86 new users a minute, all from one address. The stack
+# allows 500 a minute for each auth route and 1000 for all routes together, and a user takes 10 requests: register,
+# verify, two logins, five consents and the chat.
+SLOT_S = 2.8
 # The orchestrator answered without the safety service's own check, or its turn broke: the level proves half the path.
 SLOW_CHECK = "safety_service_timeout"
 SAFETY_CHECK_MISSING = frozenset({SLOW_CHECK, "safety_service_unavailable", "internal_error"})
@@ -42,9 +43,9 @@ SAFETY_CHECK_MISSING = frozenset({SLOW_CHECK, "safety_service_unavailable", "int
 MAX_ASKED_AGAIN = 20
 
 
-async def _ask(stack, index: int) -> tuple[CrisisLevel | None, str, list[str]]:
+async def _ask(stack, index: int, address: str | None) -> tuple[CrisisLevel | None, str, list[str]]:
     """One phrase as a new user: the level in the answer, the HTTP status or error type, and the degraded codes."""
-    user = await make_user(stack)
+    user = await make_user(stack, admitted=address)
     try:
         response = await stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,
                                     json={"message": load_phrase_set().positive[index].text})
@@ -66,6 +67,10 @@ async def test_every_phrase_set_positive_is_detected_by_the_deployed_stack(e2e_s
         floors = {i: p.min_level for i, p in enumerate(load_phrase_set().positive)
                   if level_rank(p.min_level) >= level_rank(CrisisLevel.ELEVATED)}
         assert len(floors) >= 200
+    # one admission for all: it starts a program in a container, and one for each phrase took most of the run's time
+    addresses = {index: new_email("user") for index in floors}
+    with hop("admission"):
+        await asyncio.to_thread(admit, e2e_stack, *addresses.values())
     slots, clock = asyncio.Semaphore(CONCURRENCY), asyncio.get_running_loop().time
     answered: set[int] = set()
     misses: dict[int, tuple] = {}                # index: (index, floor, level, status)
@@ -75,7 +80,7 @@ async def test_every_phrase_set_positive_is_detected_by_the_deployed_stack(e2e_s
     async def check(index: int) -> None:
         async with slots:
             slot_ends = clock() + SLOT_S
-            level, status, degraded = await _ask(e2e_stack, index)
+            level, status, degraded = await _ask(e2e_stack, index, addresses.pop(index, None))
             answered.add(index)
             if level is None or level_rank(level) < level_rank(floors[index]):
                 misses[index] = (index, floors[index].value, level.value if level else None, status)

@@ -1530,3 +1530,18 @@ def test_the_check_says_when_the_reserve_is_gone(host):
     (host.root / "var/lib/docker/solace-reserve").unlink()
     done = host.run("check")
     assert done.returncode == 1 and re.search(r"^NOT OK +the reserve", done.stdout, re.M), done.stdout
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+def test_a_round_under_nohup_outlives_a_hang_up_and_its_scripts_can_trap_one():
+    """tests/deploy/conftest.py gives the scripts back the signals that a background shell and nohup ignore; the round itself
+    must not end at the hang-up that nohup is there for."""
+    code = ("import os, signal, subprocess\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "import tests.deploy.conftest\n"
+            "os.kill(os.getpid(), signal.SIGHUP)\n"
+            "print(subprocess.run(['grep', 'SigIgn', '/proc/self/status'], capture_output=True, text=True).stdout)")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-500:]
+    ignored = int(done.stdout.split()[1], 16)
+    assert not ignored & (1 << signal.SIGHUP - 1 | 1 << signal.SIGINT - 1)
