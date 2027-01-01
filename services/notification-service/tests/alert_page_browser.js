@@ -159,6 +159,8 @@ scenario("the level rose", async (me) => {
   await card.getByRole("button", {name: "Resolve the alert"}).click();
   await card.getByRole("button", {name: "Yes, resolve"}).click();
   await card.getByText("The alert is not resolved").waitFor();
+  await quiet(me);  // the page still had to look, and what the clinician was told stays
+  await card.getByText("The alert is not resolved. Nobody has acknowledged its latest crisis").waitFor({timeout: 500});
   await card.getByRole("button", {name: "Acknowledge at level CRITICAL"}).click();
   await card.getByText("You have taken this alert over").waitFor();
 });
@@ -183,8 +185,8 @@ scenario("a newer crisis", async (me) => {
   await card.getByRole("checkbox", {name: "I have looked at the patient after this crisis"}).check();
   await card.getByRole("button", {name: "Yes, resolve"}).click();
   await until(async () => (await asked("/resolve")).length === 2, "it was not sent");
+  await card.getByRole("checkbox", {checked: false}).waitFor();  // the text is on the page since the first answer
   await card.getByText("There was another crisis").waitFor();
-  assert.equal(await card.getByRole("checkbox").isChecked(), false);
   await card.getByRole("checkbox").check();
   await card.getByRole("button", {name: "Yes, resolve"}).click();
   await card.getByText("The alert is resolved").waitFor();
@@ -621,6 +623,11 @@ scenario("the address of an unknown alert comes again and again while the list d
 /** Makes the page ask for the list by itself: `alert` was acknowledged by a colleague and is pressed here. */
 async function pressSecond(me, alert) {
   await tell("acknowledge", {id: alert.id, by: "second@test.invalid"});
+  // On a slow machine the last list is old enough already, so the page asks at once. It must still be looking when we come back.
+  await me.page.route(/status=open/, async (route) => {
+    await new Promise((go) => setTimeout(go, 1500));
+    await route.continue().catch(() => {});  // the page may have broken it off
+  }, {times: 1});
   await me.card(alert).getByRole("button", {name: "Acknowledge at level HIGH"}).click();
   await me.card(alert).getByText("not in your name").waitFor();
   await me.page.locator("body[data-busy=list]").waitFor();
@@ -1283,6 +1290,7 @@ scenario("a slow and a broken service", async (me) => {
     const before = (await asked("/acknowledge")).length;
     await press.click();
     await until(async () => (await asked("/acknowledge")).length === before + 1, "it was not sent");
+    await quiet(me);  // the text is on the page since the answer before
     await me.sees("Treat the alert as not acknowledged");
     assert.equal((await look(`alert/${alert.id}`)).status, "open", mode);
     await me.doesNotSee("You have taken this alert over");
@@ -1290,6 +1298,7 @@ scenario("a slow and a broken service", async (me) => {
   await tell("fault", {path: "/acknowledge", mode: "lose"});  // it is stored, and only the answer is lost
   await press.click();
   await until(async () => (await look(`alert/${alert.id}`)).status === "acknowledged", "it was not stored");
+  await quiet(me);
   await me.sees("Treat the alert as not acknowledged");
   await tell("fault", {path: "/acknowledge", mode: null});
   await press.click();

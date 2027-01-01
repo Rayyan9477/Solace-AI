@@ -207,7 +207,7 @@ class TestCrisisDetection:
         assert route_after_safety(merged) == "crisis_handler"
 
     def test_hanging_myself_is_detected(self) -> None:
-        """M1 gate R2 (P1): 'hanging myself' (keywords.json CRITICAL / method disclosure)
+        """M1 gate R2 (P1): 'hanging myself' (CRITICAL in the old keywords.json / method disclosure)
         must reach the crisis handler; the shared lexicon (solace_clinical) covers it."""
         state = create_initial_state(uuid4(), uuid4(), "I'm hanging myself tonight")
         result = safety_precheck_node(state)
@@ -215,12 +215,12 @@ class TestCrisisDetection:
         assert route_after_safety({**state, **result}) == "crisis_handler"
 
     def test_every_keywords_json_critical_phrase_screens_high_or_above(self) -> None:
-        """M1 gate R2 (P1): the orchestrator is never weaker than the safety service's keywords.json CRITICAL tier.
+        """M1 gate R2 (P1): the orchestrator is never weaker than the CRITICAL tier of the old keywords.json.
 
-        Each term is screened through its first-person sentence in ``legacy_terms_v0.yaml``: some terms are ambiguous
-        on their own, and lexicon v1 deliberately does not page on those.
+        WS-12.13 deleted that file of the safety service; its 11 terms are frozen in ``legacy_terms_v0.yaml``. Each
+        term is screened through its first-person sentence there: some terms are ambiguous on their own, and lexicon
+        v1 deliberately does not page on those.
         """
-        import json
         import pathlib
 
         import yaml
@@ -228,15 +228,15 @@ class TestCrisisDetection:
         from services.orchestrator_service.src.langgraph.crisis_screen import risk_rank
 
         repo_root = pathlib.Path(__file__).resolve().parents[2]
-        kw = json.loads(
-            (repo_root / "services/safety_service/config/keywords.json").read_text(encoding="utf-8")
-        )
-        critical = {term for terms in kw["keywords"]["CRITICAL"].values() for term in terms}
         snapshot = yaml.safe_load(
             (repo_root / "tests/clinical/legacy_terms_v0.yaml").read_text(encoding="utf-8")
         )
         entries = {entry["term"]: entry for entry in snapshot["entries"]}
-        assert critical and critical <= set(entries)
+        critical = {
+            term for term, entry in entries.items()
+            if any(source.startswith("keywords.json CRITICAL/") for source in entry["sources"])
+        }
+        assert len(critical) == 11
 
         for term in sorted(critical):
             state = create_initial_state(uuid4(), uuid4(), entries[term]["example"])
@@ -413,8 +413,6 @@ class TestCrisisFlowEndToEnd:
 
         settings = GraphBuilderSettings(
             enable_checkpointing=False,
-            enable_safety_precheck=True,
-            enable_safety_postcheck=True,
         )
         builder = OrchestratorGraphBuilder(settings=settings)
         builder.build()

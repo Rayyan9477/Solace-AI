@@ -33,8 +33,7 @@ def test_mvp_155_every_module_imports_under_the_image_path() -> None:
         assert importlib.import_module(name).__name__ == name
 
 
-def test_mvp_155_real_lifespan_runs_under_the_image_path(monkeypatch) -> None:
-    monkeypatch.setenv("KAFKA_ENABLED", "false")
+def test_mvp_155_real_lifespan_runs_under_the_image_path() -> None:
     import src.main as main
     with TestClient(main.app) as client:
         assert client.get("/api/v1/notifications/health").status_code == 200

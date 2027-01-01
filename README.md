@@ -68,6 +68,8 @@ Needs Python 3.12 and Docker with Compose v2.
    ```
 
    The `migrate` job applies the database migrations before the services start. Every service must be `healthy`.
+   After a reboot of your machine run `docker compose restart`: in development a service that came up before Postgres goes on
+   without it and answers 503 on `/ready` (staging and production refuse to start, and are started again).
 
 4. Call it through the development edge: chat at `http://api.localhost:8088`, sign-in at `http://auth.localhost:8088`
    (both on 127.0.0.1 only). The edge does not forward `/ready`, `/health`, `/metrics` or the API docs.

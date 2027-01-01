@@ -10,7 +10,6 @@ from ..infrastructure.clients import set_agent_runtime
 from .safety_agent import (
     SafetyAgent,
     SafetyAgentSettings,
-    SafetyServiceClient,
     SafetyCheckRequest,
     SafetyCheckResult,
     SafetyCheckType,
@@ -88,7 +87,6 @@ __all__ = [
     # Safety Agent
     "SafetyAgent",
     "SafetyAgentSettings",
-    "SafetyServiceClient",
     "SafetyCheckRequest",
     "SafetyCheckResult",
     "SafetyCheckType",

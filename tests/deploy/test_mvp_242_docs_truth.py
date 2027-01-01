@@ -1,7 +1,4 @@
 """MVP-242/MVP-308: the README, design summary, bring-up and deploy runbooks and the limitations describe the delivered system.
-
-Legacy settings that nothing uses are marked in the env contract, not removed: by the owner's rule nothing is deleted only
-because it is unused, so their removal is one hand-off to WS-12.13.
 """
 import ast
 import re
@@ -16,16 +13,6 @@ from tests.deploy.conftest import REPO
 DOCS = ["README.md", "docs/SYSTEM-DESIGN-SUMMARY.md", "docs/STAGING-BRINGUP.md", "docs/KNOWN-LIMITATIONS.md",
         "docs/runbooks/deploy.md"]
 OVERVIEW = "docs/PRODUCT-OVERVIEW.md"
-UNUSED = "Unused: "
-# The scan sees each of these names in a settings class, but no value of it changes what a service does: the field reads
-# another name (validation_alias), or nothing acts on the field. The two Fernet keys are in the second half of the check.
-READ_BY_NAME_ONLY = {
-    "THERAPY_CONTEXT_MEMORY_SERVICE_URL", "USER_SERVICE_NOTIFICATION_SERVICE_URL", "ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL",
-    "ORCHESTRATOR_THERAPY_AGENT_SERVICE_URL", "ORCHESTRATOR_DIAGNOSIS_AGENT_SERVICE_URL",
-    "ORCHESTRATOR_PERSONALITY_AGENT_SERVICE_URL", "ORCHESTRATOR_ASSESSMENT_AGENT_SERVICE_URL", "SERVICE_TREATMENT_SERVICE_URL",
-    "CONSUMER_KAFKA_ENABLED", "CONSUMER_KAFKA_BOOTSTRAP_SERVERS", "USER_KAFKA_ENABLE", "USER_KAFKA_BOOTSTRAP_SERVERS",
-    "MEMORY_KAFKA_BOOTSTRAP_SERVERS", "SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS",
-}
 
 
 def _read(p):
@@ -290,16 +277,11 @@ def test_limitations_describe_the_backups_of_the_host_that_the_template_makes(cf
 
 def test_limitations_name_only_the_value_that_stored_data_needs_as_fixed(registry):
     text = _section(_read("docs/KNOWN-LIMITATIONS.md"), "### 3.2")
-    assert {"FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"} <= {v.name for v in registry if v.notes.startswith(UNUSED)}
-    # the only cipher of FERNET_TOKEN_KEY is the token service, and nothing asks that service for a token
-    sources = {p.name: p.read_text(encoding="utf-8") for p in (REPO / "services/user-service/src").rglob("*.py")}
-    makers = re.findall(r"def (generate_\w+)", sources.pop("token_service.py"))
-    assert makers and not [m for m in makers if any(f"token_service.{m}(" in s for s in sources.values())]
-    assert "Four values" not in text and "three user-service keys" not in text
-    fixed, others = text.split("cannot be rotated", 1)[1].split("no stored", 1)
-    assert "`ENCRYPTION_SEARCH_HASH_SALT`" in fixed
-    for name in ("FERNET_TOKEN_KEY", "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"):
-        assert f"`{name}`" in others and name not in fixed.rsplit(". ", 1)[0], name
+    fixed = text.split("**One value cannot be rotated:**", 1)[1]
+    assert "`ENCRYPTION_SEARCH_HASH_SALT`" in fixed.split("- **", 1)[0]
+    gone = {v.name for v in registry if v.retired and v.secret}
+    assert {"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"} <= gone
+    assert [name for name in gone if name in text] == []
 
 
 def test_limitations_say_that_no_trace_arrives():
@@ -540,21 +522,9 @@ def test_the_design_folder_says_that_it_is_design_intent():
     assert "design intent" in head and "MVP-ISSUE-REGISTER.md" in head and "✅ Complete" not in _read("system-design/README.md")
 
 
-def test_every_legacy_setting_that_nothing_uses_is_marked(registry):
+def test_the_contract_holds_no_legacy_setting_that_nothing_reads(registry):
     readers = collect_env_readers([REPO / "src", REPO / "services"])
-    marked = {v.name for v in registry if v.notes.startswith(UNUSED)}
-    unread = {v.name for v in registry if v.group == "legacy" and not v.retired and v.name not in readers}
-    assert unread and unread <= marked, sorted(unread - marked)
-    assert READ_BY_NAME_ONLY <= marked, sorted(READ_BY_NAME_ONLY - marked)
-    # no mark on a name that a service uses: apart from the list above, the scan finds no reader of a marked name
-    assert sorted(marked - READ_BY_NAME_ONLY) == sorted(marked - READ_BY_NAME_ONLY - set(readers))
-    assert {"FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"} <= marked
-
-
-def test_every_mark_names_the_task_that_waits_for_the_owner(registry):
-    marked = [v for v in registry if v.notes.startswith(UNUSED)]
-    assert marked and all("WS-12.13" in v.notes for v in marked)
-    assert not any(v.retired for v in marked)
+    assert sorted({v.name for v in registry if v.group == "legacy" and not v.retired and v.name not in readers}) == []
 
 
 def test_the_contract_notes_say_what_holds_today(registry):
@@ -601,11 +571,18 @@ def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting(
 def test_the_secrets_runbook_says_which_of_the_fixed_keys_protects_stored_data():
     row, = (line for line in _read("docs/runbooks/secrets.md").splitlines()
             if line.startswith("|") and "**Do not change**" in line)
-    why = row.split("**Do not change**", 1)[1]
-    assert "Only `ENCRYPTION_SEARCH_HASH_SALT` protects stored data" in why
-    assert re.search(r"[Nn]othing reads `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`", why)
-    assert re.search(r"nothing is stored under `FERNET_TOKEN_KEY`", why)
-    assert re.search(r"older backup asks for", why) and "stored user data would be lost" not in why
+    assert row.split("|")[1].strip() == "`ENCRYPTION_SEARCH_HASH_SALT`" and "no stored email is found" in row
+    gone = _flat(_read("docs/runbooks/secrets.md").split("**Three keys are gone", 1)[1].split("\n\n", 1)[0])
+    for needle in ("`FERNET_TOKEN_KEY`", "`FERNET_FIELD_KEY`", "`USER_SERVICE_FIELD_ENCRYPTION_KEY`", "Nothing was stored under them",
+                   "is no secret of a strict environment", "sops unset", "deploy/secrets/history/", "deploy.md#rollback"):
+        assert needle in gone, needle
+    assert gone.index("deploy/secrets/history/") < gone.index("sops unset")  # the copy comes first
+    # The older compose file mounts the three files, and the render of today does not write them (closing review of WS-12.13).
+    before = _flat(_section(_read("docs/runbooks/deploy.md"), "\n## Rollback")).split("1. **Did the release change", 1)[0]
+    assert "Never go back to a release from before WS-12.13" in before and "secrets.md#rotate-a-secret" in before
+    way, = re.findall(r"`(grep [^`]*)`", before)
+    assert way == "grep -c FERNET_TOKEN_KEY /opt/solace.old/docker-compose.yml"
+    assert "FERNET_TOKEN_KEY" not in _read("docker-compose.yml")
 
 
 def test_the_host_runbook_runs_the_gate_from_a_commit_and_names_the_checklist():
@@ -633,9 +610,9 @@ SAFETY_README = "services/safety_service/README.md"
 
 
 def _contract(service):
-    """The settings that the env contract gives ``service``, without those that it calls unused."""
+    """The settings that the env contract gives ``service``, without the retired ones."""
     rows = yaml.safe_load(_read("deploy/env/env-contract.yaml"))["variables"]
-    return {row["name"] for row in rows if service in row["services"] and not str(row.get("notes")).startswith(UNUSED)}
+    return {row["name"] for row in rows if service in row["services"] and not row.get("retired")}
 
 
 def _sources(service):
@@ -717,12 +694,9 @@ def test_the_open_item_about_unscreened_messages_names_what_is_left():
         assert needle in row, needle
 
 
-def test_the_list_for_the_owner_names_what_nothing_uses():
-    """AUD-WS-10-6 and AUD-WS-01-2. Nothing is deleted before the owner's word; what is gone leaves the list."""
-    task = _read("docs/superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md").split(
-        "### Task WS-12.13:", 1)[1].split("\n### Task ", 1)[0]
-    listed = task.split("**Also for the owner's word", 1)[1].split("\n\n- [ ] **Step 1", 1)[0]
-    unused = {
+def test_what_the_owner_let_go_is_gone():
+    """AUD-WS-10-6 and AUD-WS-01-2. The owner's word came on 2026-12-31 (WS-12.13)."""
+    gone = {
         "services/orchestrator_service/src/agents/safety_agent.py": (
             "SafetyServiceClient", "trigger_escalation", "enable_escalation", "escalation_threshold",
             "include_resources_threshold", "fallback_on_service_error"),
@@ -731,16 +705,11 @@ def test_the_list_for_the_owner_names_what_nothing_uses():
             "safety_timeout_ms", "agent_timeout_ms"),
         "requirements.in": ("langchain-anthropic", "flashtext"),
         "services/user-service/src/auth.py": ("AuthenticationService",),
-        "services/user-service/src/infrastructure/token_service.py": ("generate_password_reset_token",),
-        "services/user-service/src/infrastructure/encryption_service.py": ("EncryptionService",),
         "services/user-service/src/domain/service.py": ("get_on_call_clinicians",),
     }
-    for path, names in unused.items():
-        assert path in listed, path
-        source = _read(path)
-        for name in names:
-            assert f"`{name}`" in listed and name in source, (path, name)
-    assert "WS-12.13" in next(line for line in _read("docs/mvp/OPEN-ITEMS.md").splitlines() if "Say whether" in line)
+    assert [(path, name) for path, names in gone.items() for name in names if name in _read(path)] == []
+    for name in ("token_service.py", "encryption_service.py"):
+        assert not (REPO / "services/user-service/src/infrastructure" / name).exists(), name
 
 
 def test_the_user_service_readme_lists_only_settings_that_it_reads():
@@ -773,12 +742,12 @@ def test_the_user_service_readme_describes_the_sign_in_of_today():
     raw = _read(USER_README)
     text = _flat(raw)
     for needle in (f"{minutes} minutes", "`password_reset.py`", "`mfa.py`", "(../../docs/api/auth.md)", "sha256", "second factor",
-                   "no route uses its tokens", "erasure"):
+                   "erasure"):
         assert needle in text, needle
     for gone in ("1-hour", "generate_password_reset_token", "refresh_access_token", "soft delete", "Soft delete",
-                 "comprehensive tests", "94.30%"):
+                 "comprehensive tests", "94.30%", "TokenService", "encryption_service", "FERNET"):
         assert gone not in text, gone
-    assert "token_service." not in "".join(s for n, s in _sources("services/user-service").items() if not n.endswith("token_service.py"))
+    assert "token_service." not in "".join(_sources("services/user-service").values())
     for name in re.findall(r"`((?:infrastructure/|domain/)?[a-z_]+\.py)`", raw):
         assert (REPO / "services/user-service/src" / name).is_file(), name
 
@@ -808,10 +777,10 @@ def test_the_safety_service_readme_claims_only_what_runs():
     raw = _read(SAFETY_README)
     text = _flat(raw)
     for gone in ("SMS", "load balancing", "394", "Production-ready", "Transformer", "spaCy", "VADER", "Contraindication check",
-                 "Clinician pool", "<10ms"):
+                 "Clinician pool", "<10ms", "keyword_detector", "pattern_matcher", "sentiment_analyzer", "contraindication"):
         assert gone not in text, gone
     for needle in ("`solace_clinical`", "can only raise", "notification-service", "does not contact anybody", "CLINICAL-VALIDATION.md",
-                   "`service:read:safety`", "`service:escalate`", "No route calls these modules"):
+                   "`service:read:safety`", "`service:escalate`"):
         assert needle in text, needle
     assert not [name for name in _listed_settings(raw, "\n## Settings") if name not in _contract("safety-service")]
     code = "".join(p.read_text(encoding="utf-8") for root in ("src/solace_infrastructure", "src/solace_events", "services/safety_service/src")

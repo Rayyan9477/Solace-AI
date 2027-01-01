@@ -89,12 +89,11 @@ class TestConfigConsistency:
             f"CI workflow not found at {ci_workflow}"
         )
 
-    def test_env_example_has_fernet_keys(self) -> None:
-        """Verify .env.example contains FERNET_TOKEN_KEY and FERNET_FIELD_KEY.
+    def test_env_example_has_encryption_keys(self) -> None:
+        """Verify .env.example contains ENCRYPTION_MASTER_KEY and ENCRYPTION_SEARCH_HASH_SALT.
 
-        These encryption keys are required for PHI field-level encryption
-        and token encryption. Their presence in .env.example ensures
-        developers know to configure them.
+        PHI field-level encryption needs both. Their presence in
+        .env.example ensures developers know to configure them.
         """
         env_example = PROJECT_ROOT / ".env.example"
         assert env_example.exists(), (
@@ -103,9 +102,9 @@ class TestConfigConsistency:
 
         content = env_example.read_text(encoding="utf-8")
 
-        assert "FERNET_TOKEN_KEY" in content, (
-            "FERNET_TOKEN_KEY not found in .env.example"
+        assert "\nENCRYPTION_MASTER_KEY=" in content, (
+            "ENCRYPTION_MASTER_KEY not found in .env.example"
         )
-        assert "FERNET_FIELD_KEY" in content, (
-            "FERNET_FIELD_KEY not found in .env.example"
+        assert "\nENCRYPTION_SEARCH_HASH_SALT=" in content, (
+            "ENCRYPTION_SEARCH_HASH_SALT not found in .env.example"
         )

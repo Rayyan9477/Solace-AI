@@ -40,21 +40,11 @@ class TestGraphBuilderSettings:
         """Test default graph builder settings."""
         settings = GraphBuilderSettings()
         assert settings.enable_checkpointing is True
-        assert settings.enable_safety_precheck is True
-        assert settings.enable_safety_postcheck is True
-        assert settings.enable_parallel_processing is True
-        assert settings.max_iterations == 10
 
     def test_custom_settings(self) -> None:
         """Test custom graph builder settings."""
-        settings = GraphBuilderSettings(
-            enable_checkpointing=False,
-            max_iterations=5,
-            safety_timeout_ms=3000,
-        )
+        settings = GraphBuilderSettings(enable_checkpointing=False)
         assert settings.enable_checkpointing is False
-        assert settings.max_iterations == 5
-        assert settings.safety_timeout_ms == 3000
 
 
 class TestSafetyPrecheckNode:

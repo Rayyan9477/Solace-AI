@@ -56,23 +56,17 @@ def _probe_env() -> dict:
     """Synthetic, per-run values for every variable a service's settings require at import.
 
     The names are the union of what the runtime guards read and what the services'
-    tests/conftest.py files set (user-service sets the USER_SERVICE_*, SECURITY_*, USER_DB_* and
-    FERNET_* ones). No value is a real secret, and none is ever printed.
+    tests/conftest.py files set (user-service sets the USER_SERVICE_* and SECURITY_* ones). No value is
+    a real secret, and none is ever printed.
     """
-    from cryptography.fernet import Fernet
     return {
         "AUTH_SECRET_KEY": secrets.token_urlsafe(48),
         "USER_SERVICE_JWT_SECRET_KEY": secrets.token_urlsafe(48),
         "SECURITY_JWT_SECRET": secrets.token_urlsafe(48),
-        "USER_SERVICE_FIELD_ENCRYPTION_KEY": secrets.token_urlsafe(48),
-        "USER_DB_PASSWORD": "probe_db_credential_only",
         "POSTGRES_PASSWORD": "probe_db_credential_only",
-        "FERNET_TOKEN_KEY": Fernet.generate_key().decode(),
-        "FERNET_FIELD_KEY": Fernet.generate_key().decode(),
         "ENCRYPTION_MASTER_KEY": secrets.token_hex(32),
         "ENCRYPTION_SEARCH_HASH_SALT": secrets.token_urlsafe(32),
         "AUDIT_HMAC_KEY": secrets.token_hex(32),
-        "PERSONALITY_REDIS_PASSWORD": secrets.token_urlsafe(24),
     }
 
 

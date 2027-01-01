@@ -72,9 +72,7 @@ def test_migrate_creates_head_as_solace_migrator(compose_project):
 
 # --- WS-03.2 additions (hand-off from WS-02.1) ------------------------------------------------------
 
-LEGACY_DB_PASSWORDS = {"user-service": "USER_DB_PASSWORD", "diagnosis-service": "DIAGNOSIS_DB_PASSWORD",
-                       "therapy-service": "THERAPY_DB_PASSWORD", "memory-service": "MEMORY_DB_PASSWORD",
-                       "personality-service": "PERSONALITY_DB_PASSWORD"}
+LEGACY_DB_PASSWORDS = {"memory-service": "MEMORY_DB_PASSWORD"}
 
 def _password_mismatches(r):
     """Names (never values) of every role password that differs from the one init-db creates the role with."""

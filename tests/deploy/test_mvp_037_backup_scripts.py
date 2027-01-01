@@ -1559,6 +1559,34 @@ def test_a_new_signing_key_is_only_reported(host):
     assert "AUTH_PRIVATE_KEY_PEM, SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service" in res.stderr and MISMATCH not in res.stderr
 
 
+DELETED_KEYS = ("FERNET_FIELD_KEY", "FERNET_TOKEN_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY")
+
+
+def _name_the_deleted_keys(host, backup_id):
+    """The manifest as a release before WS-12.13 wrote it: that one still had the three keys."""
+    path = host.target / "base" / backup_id / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["key_ids"] = dict.fromkeys(DELETED_KEYS, "0" * 16) | manifest["key_ids"]
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def test_a_key_that_was_deleted_unused_is_only_reported(host):
+    """WS-12.13: no render can bring it back. A refusal would leave --accept-key-mismatch alone, which waives every other key too."""
+    host.add_base("20260101T000000Z", 2)
+    _name_the_deleted_keys(host, "20260101T000000Z")
+    res = host.run("solace-restore")
+    assert res.returncode == 0 and MISMATCH not in res.stderr, res.stderr
+    line, = (line for line in res.stderr.splitlines() if DELETED_KEYS[0] in line)
+    assert ", ".join(DELETED_KEYS) in line and "No stored data needs" in line
+
+
+def test_a_deleted_key_hides_no_key_that_the_data_needs(host):
+    host.add_base("20260101T000000Z", 2)
+    _name_the_deleted_keys(host, "20260101T000000Z")
+    host.material(ENCRYPTION_SEARCH_HASH_SALT=NEW)
+    assert _refused(host) == {"ENCRYPTION_SEARCH_HASH_SALT"}
+
+
 ROTATED = {"ENCRYPTION_MASTER_KEY": NEW, "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k1": MASTER}), "key_id": "k2",
            "AUDIT_HMAC_KEY": NEW, "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps([AUDIT])}
 

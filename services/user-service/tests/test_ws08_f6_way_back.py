@@ -1,7 +1,7 @@
 """WS-08.F6: the way back into an account belongs to its owner.
 
 A stranger who knows an address cannot use up the reset mails of its owner. A second factor of an account whose mailbox nobody had
-proved ends with the reset through that mailbox. And the old sign-in path, which knows no second factor, is out of reach."""
+proved ends with the reset through that mailbox. And the old sign-in path, which knows no second factor, is gone."""
 from __future__ import annotations
 
 import ast
@@ -32,7 +32,7 @@ from runtime_fakes import fake_runtime
 from solace_security.audit import AuditEventType as E
 from solace_security.audit import AuditOutcome as O
 from solace_security.audit_runtime import sanitize_details
-from src import api_auth, auth, main, password_reset
+from src import api_auth, main, password_reset
 from src.domain.service import ServiceIntegrationSettings
 from src.domain.value_objects import UserRole
 from src.infrastructure.mfa_repository import InMemoryMFARepository
@@ -513,38 +513,29 @@ async def test_ws08_f6_main_gives_the_reset_the_factors_of_the_service(monkeypat
 
 # --- AUD-WS-08-2: the old sign-in path ---
 
-OLD_PATH = {"AuthenticationService", "create_authentication_service", "refresh_access_token"}
+OLD_PATH = {"AuthenticationService", "create_authentication_service", "AuthenticationResult", "TokenRefreshResult", "refresh_access_token"}
 
 
 async def test_ws08_f6_no_state_of_the_service_offers_the_old_sign_in(monkeypatch) -> None:
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example")
     state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
-    assert [name for name, value in vars(state).items() if isinstance(value, auth.AuthenticationService)] == []
+    assert [name for name, value in vars(state).items() if type(value).__name__ in OLD_PATH] == []
     assert not hasattr(state, "auth_service")
 
 
-def test_ws08_f6_no_code_of_the_service_reaches_the_old_sign_in() -> None:
-    """Names, attributes and imports; the definitions themselves wait for WS-12.13."""
+def test_ws08_f6_no_code_of_the_service_has_the_old_sign_in() -> None:
+    """Names, attributes, imports and definitions (WS-12.13 deleted them)."""
     users, minting = set(), set()
     for path in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        skipped = {id(inner) for node in tree.body if getattr(node, "name", None) in OLD_PATH for inner in ast.walk(node)}
-        for node in ast.walk(tree):
-            if id(node) in skipped:
-                continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             for field in ("id", "attr", "name"):
                 name = getattr(node, field, None)
-                if name in OLD_PATH and not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                if name in OLD_PATH:
                     users.add((path.name, name))
                 if field == "attr" and name == "generate_token_pair":
                     minting.add(path.name)
     assert users == set()
     assert minting == {"auth.py"}  # issue_token_pair
-
-
-def test_ws08_f6_the_module_says_that_the_old_sign_in_waits_for_the_owner() -> None:
-    for old in (auth.AuthenticationService, auth.create_authentication_service):
-        assert "WS-12.13" in (old.__doc__ or "")
 
 
 # --- What clients and people read ---

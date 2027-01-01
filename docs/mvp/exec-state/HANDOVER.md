@@ -2,18 +2,20 @@
 
 Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-> **Final round LANDED, 22 of 22 lanes; release-gate rehearsal finished, not passed (2026-12-31, 15:50 UTC). This block is newer than everything below.** The branch has all of W0 to W5, with the final increment `a9cbaa4` (about 02:45 UTC). Nothing runs now; worktrees and patches are not needed to go on.
+> **Final round LANDED, and WS-12.13 and WS-13.F13 done (2027-01-01, 06:21 UTC). This block is newer than everything below.** The branch has all of W0 to W5, with the final increment (about 02:45 UTC, 2026-12-31) and, with the commit of 07:21 UTC, WS-12.13 and WS-13.F13. No lane is unfinished. Do not apply any landed patch again.
 >
-> - **Release-gate rehearsal (finished):** two runs on `a9cbaa4` under production settings, 13 hours; 63,882 tests in each run; 63 excused skips; the same one failure in both runs: `test_the_results_in_the_release_folder_are_no_file_of_the_release`. The fault was in that test (its sample file was named `code.py`, so Python wrote a `__pycache__` into the sample folder and the test counted it), not in the gate or the product. Fixed in `fff8a3e`; 220 tests of that file pass in a fresh archive of the newer commit.
-> - **The tool said "REHEARSAL NOT ok" for that reason. No rehearsal has said "ok", and neither the gate nor the rehearsal is recorded as passed.** `TIMEOUT_HOURS` stays 24 (13 hours measured on 4 cores).
-> - **Binding gate on AWS (WS-05.19):** still to come; it waits for the owner (X-01, X-07).
-> - **Cleanup done:** images removed by tag, one test container and anonymous volumes, the release folder. Follow-up (minor, no data): every live stack leaves four empty anonymous volumes behind although it goes down with `-v`.
+> - **WS-12.13 (unused code, settings and packages deleted on the owner's word of 2026-12-31, "Delete them now"), with the removal half of WS-03.15: done.** Tests collected 63,725 before and 63,501 after (276 ids out, 52 in; each one explained in `reports/WS-12.13-report.md`). Unit suites 55,011 passed; coverage 89.4 and every floor (safety-service floor raised from 78 to 80). Every container group passed; the only red in both runs is `test_mvp_008 [.venv/x]`, the link of a worktree. Live strict: crisis 31, journeys 114, phrase recall 1, restart, logs and autoheal 4, all passed. Live dev: crisis 31, journeys 82, phrase recall 1, restart, logs and autoheal 3; the power cut failed there on its first run ever and now runs in strict only (ruling in the ledger). Not run: `tests/clinical/test_screen_text_properties.py` (over an hour); no line in `src/solace_clinical` has changed since its last green run.
+> - **WS-13.F13 (alert page keeps its answer): done** (`reports/WS-13.F13-report.md`). A clinician's "Yes, resolve" answer was wiped at once when the page still had a list to fetch; the answer now stays for one list. RED 1 failed, GREEN 59 passed; notification suite 1890 passed.
+> - **Rulings:** the power cut of `tests/e2e/test_w3_restart.py` runs in strict only (in dev a service that starts before Postgres stays up without it, by design). No rollback to a release from before WS-12.13 (`docs/runbooks/deploy.md`); no such release ever ran on a strict host. The three deleted key names in `solace-restore.sh` and `key_escrow.py` are confirmed by the closing review (20 harness cases).
+> - **Release:** the new user-service image goes together with the new compose files and the secrets file without the three Fernet names.
+> - **Release-gate rehearsal (finished, not passed):** two runs on `a9cbaa4` under production settings, 13 hours; 63,882 tests in each run; 63 excused skips; the same one failure in both runs: `test_the_results_in_the_release_folder_are_no_file_of_the_release`. The fault was in that test (its sample file was named `code.py`, so Python wrote a `__pycache__` into the sample folder and the test counted it), not in the gate or the product. Fixed in `fff8a3e`; 220 tests of that file pass in a fresh archive of the newer commit. The tool said "REHEARSAL NOT ok" for that reason. No rehearsal has said "ok"; neither the gate nor the rehearsal is recorded as passed. `TIMEOUT_HOURS` stays 24 (13 hours measured on 4 cores).
 > - **Live crisis parts (earlier, on the joined tree):** strict 31 of 31, dev 31 of 31; phrase recall strict and dev passed.
-> - **Lessons:** run a new test once with the gate's own environment (no `PYTHONDONTWRITEBYTECODE`). `tests/build` with images needs `tools/cloud/images/activate.sh` in the cloud. A closed list of the crisis screen must hold whole phrases, not single words. A mutation check must clear the cache of the test's own helper.
+> - **Cleanup done:** images removed by tag, one test container and anonymous volumes, the release folder. Follow-up (minor, no data): every live stack leaves four empty anonymous volumes behind although it goes down with `-v`.
+> - **Left for the owner:** pull request ("Not yet", 2026-12-31); WS-05.19 on AWS ("Later"; X-01, X-07); X-05 on-call clinicians ("Still looking"; needed before launch); X-06. After the launch: X-15 and X-04.
 > - **Follow-ups recorded, not part of the program:** digits in a hyphenated age; a child online who writes the age with an article; an age with a half; two ages that share a unit; an age after the word for the person.
 > - **Before staging and launch:** the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md`; seal `skills_practiced` (`ledger/handoffs.md`); release notification-service together with `docker-compose.prod.yml` and the Caddyfile (strict needs `CORS_ALLOWED_ORIGINS`). Release therapy-service before or with the orchestrator, memory-service with the orchestrator, analytics with user-service.
 > - After a restart of the machine: start `dockerd` (after a container restart: `nohup setsid /usr/bin/dockerd -p /var/run/docker.pid`), run one container, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
-> - **Owner only:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch. No pull request, no AWS run, no clinical sign-off for now.
+> - **Owner only:** WS-05.19 (AWS; X-01, X-07); X-05; X-06; X-15 and X-04 after the launch. No pull request, no AWS run, no clinical sign-off for now.
 
 > **(older) Final round RUNNING (2026-12-29, 19:15 UTC). This block is newer than the sections below.** The branch holds the landed W0 to W5 (`05d9c47`). The fixes of the final round are NOT landed; they are saved as patches. Do not apply the patches in `pending/` or `wip/` that have landed.
 >
@@ -30,7 +32,7 @@ Written by the scribe agent, documentation only. State at 19:40 UTC on 2026-12-2
 >   a rehearsal of the release gate (commands in `reports/WS-05.F5-report.md`).
 > - After a restart of the machine: start `dockerd`, run one container, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
 > - 16 cases of `tests/scripts/test_aws_setup.py` are red in `w4fix` on purpose until WS-03.F10.
-> - **Owner only, unchanged:** WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch. No pull request, no AWS run, no clinical sign-off for now.
+> - **Owner only, unchanged:** WS-05.19 (AWS; X-01, X-07); X-05; X-06; X-15 and X-04 after the launch. No pull request, no AWS run, no clinical sign-off for now.
 
 ## 1. Where things stand (12:36 UTC, 2026-12-29)
 
@@ -67,11 +69,10 @@ Running (resume with `resumeFromRunId`; run ids in `exec-state/wip/README.md`): 
 1. Finish the running lanes (WS-12.F6, WS-13.F11, WS-04.F6, WS-15.F7, WS-11.F7, WS-01.F6); then the not-started ones: WS-03.F10, WS-13.F12, WS-03.F11 (after WS-04.F6) and WS-12.F7 (last).
 2. Rerun the `tests/deploy` group in full on `w4fix` (the controller's time limit cut one run).
 3. The join of the remaining lanes; the full test round; a live run; a release-gate rehearsal on local Docker; the landing on the session branch (the controller's). No pull request.
-4. Owner only: WS-05.19 (AWS; X-01, X-07); WS-12.13 and the removal half of WS-03.15; X-05; X-06. After the launch: X-15 and X-04.
+4. Owner only: WS-05.19 (AWS; X-01, X-07); X-05; X-06. After the launch: X-15 and X-04.
 
 ## 6. Waiting for the owner (other work continues)
 
-- **WS-12.13:** deletes about 20 unused files. Needs the owner's yes.
 - **X-05:** at least two named on-call clinicians and a fallback mailbox. Blocks go-live.
 - **AWS details and clinician names:** at the end of W5. [owner, 13:41 UTC on 2026-12-24]
 - **X-06** (legal review) and **X-07** (public age recipients for SOPS; now due).

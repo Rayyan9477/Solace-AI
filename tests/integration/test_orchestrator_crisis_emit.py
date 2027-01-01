@@ -46,11 +46,7 @@ class _FakePlane:
 async def _published(message: str) -> list:
     plane = _FakePlane()
     builder = OrchestratorGraphBuilder(
-        settings=GraphBuilderSettings(
-            enable_checkpointing=False,
-            enable_safety_precheck=True,
-            enable_safety_postcheck=True,
-        ),
+        settings=GraphBuilderSettings(enable_checkpointing=False),
         event_plane=plane,
     )
     builder.build()

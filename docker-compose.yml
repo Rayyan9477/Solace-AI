@@ -108,7 +108,7 @@ x-secrets-group: &secrets-group ["${SOLACE_SECRETS_GID:-1000}"]
 
 # The Redis values every client gets (MVP-118). One REDIS_PASSWORD source reaches the server and
 # every client, so a rotation cannot leave one behind; it must be URL-safe, because REDIS_URL carries
-# it. The legacy *_REDIS_HOST/PORT/PASSWORD_FILE names below are aliases of these anchors.
+# it. The legacy names of memory-service below are aliases of these anchors.
 x-redis-values:
   host: &redis-host redis
   port: &redis-port "6379"
@@ -495,19 +495,8 @@ services:
       USER_SERVICE_ENV: ${ENVIRONMENT:-development}
       USER_SERVICE_PORT: 8001
       USER_SERVICE_JWT_SECRET_KEY_FILE: *auth-key-file
-      USER_SERVICE_FIELD_ENCRYPTION_KEY_FILE: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY
       AUTH_PRIVATE_KEY_PEM_FILE: /run/secrets/AUTH_PRIVATE_KEY_PEM
       AUTH_RETIRED_PUBLIC_KEYS_JSON_FILE: /run/secrets/AUTH_RETIRED_PUBLIC_KEYS_JSON
-      FERNET_TOKEN_KEY_FILE: /run/secrets/FERNET_TOKEN_KEY
-      FERNET_FIELD_KEY_FILE: /run/secrets/FERNET_FIELD_KEY
-      # legacy aliases (IF-02): the data-plane anchors until user-service stops reading them
-      USER_DB_PASSWORD_FILE: *pg-app-password-file
-      USER_REDIS_HOST: *redis-host
-      USER_REDIS_PORT: *redis-port
-      USER_REDIS_PASSWORD_FILE: *redis-password-file
-      USER_KAFKA_ENABLE: "true"
-      USER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
-      USER_SERVICE_NOTIFICATION_SERVICE_URL: *notification-url
       SECURITY_JWT_SECRET_FILE: *auth-key-file
       # base of the verification and set-password links (WS-14.6, WS-14.9)
       USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:-http://localhost:3000}
@@ -531,12 +520,8 @@ services:
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
-              *s-redis,
-              {source: USER_SERVICE_FIELD_ENCRYPTION_KEY, target: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY},
               {source: AUTH_PRIVATE_KEY_PEM, target: /run/secrets/AUTH_PRIVATE_KEY_PEM},
               {source: AUTH_RETIRED_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_RETIRED_PUBLIC_KEYS_JSON},
-              {source: FERNET_TOKEN_KEY, target: /run/secrets/FERNET_TOKEN_KEY},
-              {source: FERNET_FIELD_KEY, target: /run/secrets/FERNET_FIELD_KEY},
               {source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}]
     ports:
       - "127.0.0.1:8001:8001"
@@ -570,11 +555,6 @@ services:
       # legacy aliases (IF-02): the DSN is built from the same POSTGRES_PASSWORD source as solace_app's
       SAFETY_REPO_POSTGRES_DSN_FILE: /run/secrets/SAFETY_REPO_POSTGRES_DSN
       SAFETY_REPO_REDIS_URL_FILE: *redis-url-file
-      SAFETY_KAFKA_ENABLED: "true"
-      SAFETY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
-      SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
-      ESCALATION_NOTIFICATION_SERVICE_URL: *notification-url
-      CLINICIAN_REGISTRY_USER_SERVICE_URL: *user-url
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
@@ -633,7 +613,6 @@ services:
       SMS_FROM_NUMBER: ${SMS_FROM_NUMBER:-}
       PUSH_ENABLED: "false"
       # legacy aliases (IF-02)
-      KAFKA_ENABLED: "true"
       NOTIFICATION_USER_SERVICE_URL: *user-url
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
@@ -673,18 +652,10 @@ services:
       DIAGNOSIS_SESSION_STORE_SESSION_TTL: "86400"
       DIAGNOSIS_SESSION_STORE_MAX_MESSAGES: "50"
       DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS: "8"
-      # legacy aliases (IF-02)
-      DIAGNOSIS_DB_PASSWORD_FILE: *pg-app-password-file
-      DIAGNOSIS_REDIS_HOST: *redis-host
-      DIAGNOSIS_REDIS_PORT: *redis-port
-      DIAGNOSIS_REDIS_PASSWORD_FILE: *redis-password-file
-      DIAGNOSIS_SESSION_REDIS_HOST: *redis-host
-      DIAGNOSIS_SESSION_REDIS_PORT: *redis-port
-      DIAGNOSIS_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
-              *s-redis, *s-portkey, *s-anthropic]
+              *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8004:8004"
     depends_on:
@@ -733,7 +704,6 @@ services:
       WEAVIATE_PORT: 8080
       WEAVIATE_GRPC_PORT: 50051
       WEAVIATE_API_KEY_FILE: /run/secrets/WEAVIATE_API_KEY
-      MEMORY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
@@ -767,20 +737,10 @@ services:
       THERAPY_ORCHESTRATOR_CONTEXT_ASSEMBLY_TIMEOUT_MS: "1500"
       THERAPY_SESSION_STORE_SESSION_TTL: "1209600"
       THERAPY_SESSION_STORE_MAX_MESSAGES: "50"
-      # legacy aliases (IF-02)
-      THERAPY_DB_PASSWORD_FILE: *pg-app-password-file
-      THERAPY_REDIS_HOST: *redis-host
-      THERAPY_REDIS_PORT: *redis-port
-      THERAPY_REDIS_PASSWORD_FILE: *redis-password-file
-      THERAPY_SESSION_REDIS_HOST: *redis-host
-      THERAPY_SESSION_REDIS_PORT: *redis-port
-      THERAPY_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
-      THERAPY_KAFKA_ENABLED: "true"
-      THERAPY_CONTEXT_MEMORY_SERVICE_URL: *memory-url
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
-              *s-redis, *s-portkey, *s-anthropic]
+              *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8006:8006"
     depends_on:
@@ -805,15 +765,10 @@ services:
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:-development}
       PERSONALITY_PORT: 8007
       PERSONALITY_SERVICE_MAX_CACHED_PROFILES: ${PERSONALITY_SERVICE_MAX_CACHED_PROFILES:-300}
-      # legacy aliases (IF-02)
-      PERSONALITY_DB_PASSWORD_FILE: *pg-app-password-file
-      PERSONALITY_REDIS_HOST: *redis-host
-      PERSONALITY_REDIS_PORT: *redis-port
-      PERSONALITY_REDIS_PASSWORD_FILE: *redis-password-file
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
-              *s-redis, *s-portkey, *s-anthropic]
+              *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8007:8007"
     depends_on:
@@ -855,18 +810,10 @@ services:
       ORCHESTRATOR_CHECKPOINT_TTL_DAYS: "30"
       ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS: "3600"
       ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS: "12"
-      # legacy aliases (IF-02): the agents' and the treatment client's peer names
-      ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL: *safety-url
-      ORCHESTRATOR_THERAPY_AGENT_SERVICE_URL: *therapy-url
-      ORCHESTRATOR_DIAGNOSIS_AGENT_SERVICE_URL: *diagnosis-url
-      ORCHESTRATOR_PERSONALITY_AGENT_SERVICE_URL: *personality-url
-      ORCHESTRATOR_ASSESSMENT_AGENT_SERVICE_URL: *diagnosis-url
-      SERVICE_TREATMENT_SERVICE_URL: *therapy-url
-      # Edge (MVP-225): as user-service; the ORCHESTRATOR_* names are legacy aliases of the same values.
+      # Edge (MVP-225): as user-service; ORCHESTRATOR_CORS_ORIGINS is a legacy alias of the same value.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       TRUSTED_PROXY_HOPS: "0"
-      ORCHESTRATOR_TRUSTED_PROXY_HOPS: "0"
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
@@ -914,9 +861,6 @@ services:
       # binding var is ANALYTICS_SERVICE_ENV; MVP-004: derived from ENVIRONMENT.
       ANALYTICS_SERVICE_ENV: ${ENVIRONMENT:-development}
       ANALYTICS_SERVICE_PORT: 8009
-      # legacy aliases (IF-02)
-      CONSUMER_KAFKA_ENABLED: "true"
-      CONSUMER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
     configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
               {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
               *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url]
@@ -1037,12 +981,6 @@ configs:
     content: "${AUDIT_HMAC_KEY:-dev-only-insecure-audit-chain-hmac-key}\n"
   AUDIT_HMAC_RETIRED_KEYS_JSON:
     content: "${AUDIT_HMAC_RETIRED_KEYS_JSON:-}\n"
-  FERNET_TOKEN_KEY:
-    content: "${FERNET_TOKEN_KEY:-8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=}\n"
-  FERNET_FIELD_KEY:
-    content: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}\n"
-  USER_SERVICE_FIELD_ENCRYPTION_KEY:
-    content: "${USER_SERVICE_FIELD_ENCRYPTION_KEY:-dev-encryption-key-32-characters}\n"
   # The RS256 signing keys. Plain dev signs HS256 and has none; docker-compose.secrets.yml brings them. No env file can
   # name the key of one service, so those nine and their keyset stay empty here.
   AUTH_PRIVATE_KEY_PEM:

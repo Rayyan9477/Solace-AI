@@ -114,9 +114,6 @@ EXCUSED_SKIPS: Final = (
            "the CI job does not select this case, because the case starts that job's own step: it shows that the step "
            "passes with cfn-guard, and so does the green job that PRR.md needs",
            "test_the_planted_fault_step_passes_only_when_no_case_skips[True]"),
-    Excuse("services.safety_service.tests.test_mvp_086_ml_extras_parity",
-           "could not import 'vaderSentiment': No module named 'vaderSentiment'",
-           "an optional library that no lock and no image has; the detection runs without it"),
 )
 
 

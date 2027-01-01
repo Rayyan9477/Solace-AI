@@ -17,8 +17,6 @@ from scripts.db.images import POSTGRES_IMAGE
 REPO = Path(__file__).resolve().parents[2]
 PROFILES = {"dev": ["docker-compose.yml"], "strict": ["docker-compose.yml", "docker-compose.prod.yml"]}
 DEV_SECRETS_FILE = "docker-compose.secrets.yml"   # dev on generated files instead of the dev-only defaults
-# interpolation names the pre-change files still use, so the RED run renders today's compose (removed in WS-03.15)
-LEGACY_RENDER_SOURCES = ("JWT_SECRET_KEY", "FIELD_ENCRYPTION_KEY")
 _HERE = Path(__file__).resolve().parent
 _DOCKER_MISSING = pytest.StashKey[str]()
 
@@ -79,7 +77,7 @@ def render(registry, tmp_path_factory):
                tuple(sorted((env_only or {}).items())))
         if key not in cache:
             env = dict(base.setdefault((profile, environment), synthetic_values(
-                registry, profile=profile, environment=environment, extra_sources=LEGACY_RENDER_SOURCES)))
+                registry, profile=profile, environment=environment)))
             env.update(overrides or {})
             for k in drop:
                 env.pop(k, None)
@@ -496,7 +494,7 @@ def strict_env_file(path: Path) -> dict:
     never printed. The files are 0644 inside a private directory, so that every container user can read its own.
     """
     registry = load_registry()
-    settings = synthetic_values(registry, profile="strict", environment="production", extra_sources=LEGACY_RENDER_SOURCES)
+    settings = synthetic_values(registry, profile="strict", environment="production")
     files = secret_values_for_render(registry, "strict", values=settings)
     secrets_dir = Path(path).parent / "secrets"
     secrets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -17,7 +17,6 @@ from structlog.testing import capture_logs
 from services.orchestrator_service.src.agents import assessment_agent, diagnosis_agent, personality_agent, therapy_agent
 from services.orchestrator_service.src.events import session_uuid
 from services.orchestrator_service.src.infrastructure import clients
-from services.orchestrator_service.src.infrastructure.clients import MemoryServiceClient
 from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, memory_node
 from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
 
@@ -251,17 +250,6 @@ async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, re
             assert set(json.loads(request.content)) == {"user_id"}
         else:
             assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
-
-
-@pytest.mark.asyncio
-async def test_mvp_021_assemble_context_sends_the_headers_it_is_given(wire, monkeypatch):
-    seen, _ = wire
-    client = MemoryServiceClient()
-    client._config.max_retries = 0
-    args = {"user_id": session_uuid("u"), "session_id": session_uuid("s"), "current_message": "hello"}
-    await client.assemble_context(**args, headers={"Authorization": "Bearer given"})
-    await client.assemble_context(**args)
-    assert [r.headers.get("Authorization") for r in seen] == ["Bearer given", None]
 
 
 # WS-10.7 hand-off: memory runs before the LLM classifier, so a slow memory service must not use up the turn.

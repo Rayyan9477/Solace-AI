@@ -26,7 +26,6 @@ SERVICE_ROOT = Path(__file__).resolve().parents[3] / "services" / "user-service"
 _TEST_SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"
 _TEST_ENV = {
     "USER_SERVICE_JWT_SECRET_KEY": _TEST_SECRET,
-    "USER_SERVICE_FIELD_ENCRYPTION_KEY": _TEST_SECRET,
     "SECURITY_JWT_SECRET": _TEST_SECRET,
     "ENCRYPTION_MASTER_KEY": "ab" * 32,
     "ENCRYPTION_SEARCH_HASH_SALT": "synthetic-search-salt-for-tests-only",

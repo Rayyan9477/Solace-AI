@@ -317,6 +317,9 @@ python -m deploy.key_escrow verify --bundle "$(ls /keys/staging-*.bundle | tail 
 It must say `holds the present keys`. Otherwise it names each key that is another one; export a new bundle. Write the date and
 the result into the ledger, never a value. Repeat this check once a year, with the offline copies.
 
+With the `manifest.json` of a backup from before WS-12.13 it also says `names keys that this release no longer has`: `FERNET_FIELD_KEY`,
+`FERNET_TOKEN_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`. That is no fault of the bundle. They are not compared; every other key is.
+
 **When the operator's key is lost,** a custodian renders or decrypts with their own age key in `SOPS_AGE_KEY_FILE`; nothing else
 changes. Then the custodian replaces the lost key, in the shell of the tools image on their workstation, with the present
 `deploy/secrets/` of the repository:
@@ -469,7 +472,15 @@ new_signing_key AUTH_PRIVATE_KEY_PEM
 | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
 | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | [Rotate the audit key](#rotate-the-audit-key) | Older audit rows stay verifiable through `AUDIT_HMAC_RETIRED_KEYS_JSON`. **Never change the key without it**, and do not use `new_value` alone. |
 | `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, its age key and the escrow bundles of that time for at least 35 days. A restore with the old key needs a `--target-time` before the rotation, or `--accept-loss` ([backup runbook](backup-restore.md)). |
-| `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | Only `ENCRYPTION_SEARCH_HASH_SALT` protects stored data: with a new one no stored email is found again. Nothing reads `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (their removal waits for WS-12.13), and nothing is stored under `FERNET_TOKEN_KEY` (user-service only needs a valid one to start). These three are left alone all the same: the restore of an older backup asks for the old value ([When the keys do not fit](backup-restore.md#when-the-keys-do-not-fit)). After a compromise the owner decides. |
+| `ENCRYPTION_SEARCH_HASH_SALT` | **Do not change** | With a new one no stored email is found again. After a compromise the owner decides. |
+
+**Three keys are gone since WS-12.13:** `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`. Nothing was
+stored under them. A file that still holds them renders as before, without them, but `--check` names each one (`is no secret of a
+strict environment`) and refuses the file: keep a copy of the file in `deploy/secrets/history/`, then take them out with
+`sops unset "$FILE" '["FERNET_TOKEN_KEY"]'`, and so on. A release from before WS-12.13 does not start without them, so
+[never go back to one](deploy.md#rollback).
+The restore of an older backup needs none of them ([When the keys do not fit](backup-restore.md#when-the-keys-do-not-fit)), and a
+bundle without them passes the check of [Escrow](#escrow), step 4.
 
 The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
 

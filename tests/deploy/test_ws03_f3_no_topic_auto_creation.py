@@ -25,9 +25,8 @@ from tests.deploy.conftest import REPO, _free_port
 SETTING = "KAFKA_AUTO_CREATE_TOPICS_ENABLE"
 COMPOSE_FILES = sorted([*REPO.glob("docker-compose*.yml"), *REPO.glob("infrastructure/**/compose/*.yml")])
 REGISTERED = {config.name for config in TOPIC_CONFIGS.values()}
-# strings that look like a topic and never reach Kafka: the default of a memory-service setting that nothing reads
+# strings that look like a topic and never reach Kafka
 NOT_TOPICS = {
-    ("solace.", "services/memory_service/src/config.py"),
     ("solace.v1", "services/orchestrator_service/src/websocket.py"),  # the WebSocket subprotocol
     ("solace.v1", "src/solace_testing/e2e.py"),  # the same, offered by the client of the end-to-end tests
 }

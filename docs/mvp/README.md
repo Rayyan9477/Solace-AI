@@ -6,19 +6,20 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-31 15:50 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
+*Edit this section by hand when the phase changes. Last updated 2027-01-01 06:21 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md); its first block is the newest state.*
 
-- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`, with the final increment `a9cbaa4`. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
-- **Release-gate rehearsal (finished, not passed):** two runs on `a9cbaa4` under production settings, 13 hours; 63,882 tests in each run; 63 excused skips; the same one failure in both runs, a fault in that test (fixed in `fff8a3e`; 220 tests of that file pass on the newer commit). The tool said "REHEARSAL NOT ok" for that reason. No rehearsal has said "ok"; the gate is not recorded as passed.
-- **Binding gate on AWS (WS-05.19):** still to come; it waits for the owner (X-01, X-07).
-- **Owner only:** WS-05.19 (AWS); WS-12.13 and the removal half of WS-03.15; X-05; X-06; X-15 and X-04 after the launch.
+- **Phase:** W0 to W5 are on the branch `claude/sleepy-bell-1va8qc`. WS-12.13 (unused code, settings and packages deleted on the owner's word of 2026-12-31) and the removal half of WS-03.15 are done, and so is WS-13.F13 (the alert page keeps the clinician's answer); both land with the commit of 07:21 UTC. No lane is unfinished. `main` is `1a720d3` and is untouched. No pull request, no AWS run, no clinical sign-off for now.
+- **Tests:** unit suites 55,011 passed, coverage 89.4 and every floor; every container group passed, with one red in both runs, `test_mvp_008 [.venv/x]` (a worktree's link). Live strict: crisis 31, journeys 114, phrase recall 1, restart, logs and autoheal 4, all passed. Live dev: crisis 31, journeys 82, phrase recall 1, restart, logs and autoheal 3; the power cut failed there on its first run ever and now runs in strict only (ruling in the ledger). `tests/clinical/test_screen_text_properties.py` is not run in this round.
+- **Release-gate rehearsal (finished, not passed):** two runs on `a9cbaa4`, 13 hours; one failure in both runs, a fault in that test (fixed in `fff8a3e`). The tool said "REHEARSAL NOT ok". No rehearsal has said "ok"; the gate is not recorded as passed.
+- **Release:** the new user-service image goes together with the new compose files and the secrets file without the three Fernet names. No rollback to a release from before WS-12.13 (`docs/runbooks/deploy.md`).
+- **Left for the owner:** pull request ("Not yet"); WS-05.19 on AWS ("Later"; X-01, X-07); X-05 on-call clinicians ("Still looking"; needed before launch); X-06. After the launch: X-15 and X-04.
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **334 / 337** (active 2, blocked 0, deferred 0).
-- Register entries fixed: **347 / 351**.
+- Tasks done: **336 / 337** (active 1, blocked 0, deferred 0).
+- Register entries fixed: **350 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
 <!-- mvp:summary:end -->

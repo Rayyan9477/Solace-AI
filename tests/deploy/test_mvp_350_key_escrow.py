@@ -76,8 +76,8 @@ def test_every_secret_is_key_material_or_known_to_protect_no_stored_data(registr
                    "POSTGRES_MIGRATOR_PASSWORD", "REDIS_PASSWORD", "GOOGLE_OAUTH_CLIENT_SECRET", "WEAVIATE_API_KEY", "EMAIL_SMTP_USERNAME",
                    "EMAIL_SMTP_PASSWORD", "SMS_AUTH_TOKEN", "ALERTMANAGER_SMTP_PASSWORD", "BASIC_AUTH_HASH", "GRAFANA_ADMIN_PASSWORD"}
     assert set(KEY_MATERIAL) == set(file_secret_sources(registry, "strict")) - replaceable
-    assert {"ENCRYPTION_MASTER_KEY", "AUDIT_HMAC_RETIRED_KEYS_JSON", "USER_SERVICE_FIELD_ENCRYPTION_KEY",
-            "BACKUP_ENCRYPTION_KEY", "SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service"} <= set(KEY_MATERIAL)
+    assert {"ENCRYPTION_MASTER_KEY", "AUDIT_HMAC_RETIRED_KEYS_JSON", "BACKUP_ENCRYPTION_KEY",
+            "SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service"} <= set(KEY_MATERIAL)
 
 
 def test_a_key_id_depends_on_the_name_and_the_value():
@@ -215,6 +215,33 @@ def test_a_bundle_fits_the_ids_that_the_render_of_the_same_file_wrote(tmp_path):
     assert set(verify_bundle(tmp_path / "b", private_pem, ids)) == set(KEY_MATERIAL)
 
 
+DELETED = ("FERNET_FIELD_KEY", "FERNET_TOKEN_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY")
+
+
+def test_a_bundle_fits_a_backup_from_before_the_three_keys_were_deleted(tmp_path):
+    """WS-12.13: an export cannot hold them any more, so a refusal would ask for a new bundle for ever. Every other key still counts."""
+    private_pem, public_pem = generate_escrow_keypair()
+    material = _material()
+    export_bundle(DictSource(material), "production", public_pem, tmp_path / "b")
+    ids = {n: fingerprint(n, v) for n, v in material.items()}
+    older = dict.fromkeys(DELETED, "0" * 16)
+    assert set(verify_bundle(tmp_path / "b", private_pem, older | ids)) == set(material)       # it claims none of the three
+    for name, wrong in (("ENCRYPTION_SEARCH_HASH_SALT", older | ids | {"ENCRYPTION_SEARCH_HASH_SALT": "0" * 16}),
+                        ("SOME_OTHER_KEY", older | ids | {"SOME_OTHER_KEY": "0" * 16})):
+        with pytest.raises(ValueError, match=f"present key of {name};"):
+            verify_bundle(tmp_path / "b", private_pem, wrong)
+    with pytest.raises(ValueError, match="no key id"):                                         # nothing was compared
+        verify_bundle(tmp_path / "b", private_pem, older)
+
+
+def test_the_restore_and_the_escrow_check_leave_out_the_same_three_keys():
+    from deploy.key_escrow import DELETED_KEYS
+    script = (REPO / "deploy/backup/solace-restore.sh").read_text(encoding="utf-8")
+    lists = re.findall(r"(FERNET_TOKEN_KEY[A-Z_ |]*)\)", script)
+    assert len(lists) == 2 and all(set(names.split(" | ")) == DELETED_KEYS == set(DELETED) for names in lists)
+    assert not DELETED_KEYS & set(KEY_MATERIAL)
+
+
 @pytest.mark.parametrize("fault", ["identity", "environment", "created_at", "ciphertext", "ephemeral_public", "no-json", "no-key"])
 def test_a_bundle_of_another_identity_or_a_changed_one_is_refused(tmp_path, fault):
     private_pem, public_pem = generate_escrow_keypair()
@@ -290,9 +317,14 @@ def test_the_escrow_command_makes_exports_verifies_and_recovers(tmp_path, escrow
         (tmp_path / "ids.json").write_text(json.dumps(doc), encoding="utf-8")
         code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
         assert code == 0 and "ENCRYPTION_MASTER_KEY" in shown
-    (tmp_path / "ids.json").write_text(json.dumps(ids | {"FERNET_FIELD_KEY": "0" * 16}), encoding="utf-8")
+        assert "no longer has" not in shown
+    (tmp_path / "ids.json").write_text(json.dumps({"key_ids": ids | dict.fromkeys(DELETED, "0" * 16)}), encoding="utf-8")
     code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
-    assert code == 1 and "FERNET_FIELD_KEY" in shown and "ENCRYPTION_MASTER_KEY" not in shown
+    fits, _, left_out = shown.partition("no longer has")
+    assert code == 0 and not [n for n in DELETED if n in fits] and ", ".join(DELETED) in left_out       # said, not passed over
+    (tmp_path / "ids.json").write_text(json.dumps(ids | {"ENCRYPTION_SEARCH_HASH_SALT": "0" * 16}), encoding="utf-8")
+    code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
+    assert code == 1 and "ENCRYPTION_SEARCH_HASH_SALT" in shown and "ENCRYPTION_MASTER_KEY" not in shown
     code, _ = escrow_cli("recover", "--bundle", bundle, "--identity", private, "--out", tmp_path / "plain.json")
     assert code == 0 and json.loads((tmp_path / "plain.json").read_text(encoding="utf-8")) == _material()
     if os.name == "posix":
@@ -487,6 +519,9 @@ def test_the_runbook_describes_the_escrow_ceremony():
     leaves = " ".join(re.search(r"\*\*When a custodian leaves.*?(?=\n\*\*When|\Z)", _section(RUNBOOK, "Escrow"), re.S)[0].split())
     for needle in ("every environment", "Rotate every value", "#re-key-after-a-compromise", "offline media", "destroyed"):
         assert needle in leaves, needle
+    check = text.split("**4. Each custodian checks the bundle**", 1)[1].split("**When", 1)[0]
+    for needle in ("from before WS-12.13", "names keys that this release no longer has", *DELETED):     # what verify says about an older backup
+        assert needle in check, needle
     rotate = " ".join(_section(RUNBOOK, "Rotate a secret").split())
     assert "new escrow bundle" in rotate
 

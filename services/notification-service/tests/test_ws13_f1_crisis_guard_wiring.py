@@ -244,7 +244,6 @@ async def test_the_old_mock_switch_never_replaces_the_broker(monkeypatch):
     """KAFKA_USE_MOCK used to put the crisis consumer on an in-process queue; strict refused it. Nothing reads it now."""
     from solace_events.service_plane import ServiceEventPlane
     monkeypatch.setenv("KAFKA_USE_MOCK", "true")
-    monkeypatch.setenv("KAFKA_ENABLED", "false")
     plane = ServiceEventPlane("notification-service-test", pool=None, strict=False)
     runtime = _FakeRuntime(event_plane=plane)
     main._start_crisis_consumer(runtime, pager=object(), digest=object())

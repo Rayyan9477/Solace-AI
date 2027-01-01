@@ -10,7 +10,6 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Literal
 from uuid import UUID, uuid4
-import httpx
 import structlog
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -59,12 +58,6 @@ class SafetyAgentSettings(BaseSettings):
     )
     # The agent's check waits at most SAFETY_CHECK_TIMEOUT_SECONDS, whatever this says (D-22).
     timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
-    enable_escalation: bool = Field(default=True)
-    escalation_threshold: str = Field(default="HIGH")
-    include_resources_threshold: str = Field(default="ELEVATED")
-    # No effect on the agent: it checks once and always falls back to the shared screen.
-    max_retries: int = Field(default=2, ge=0, le=5)
-    fallback_on_service_error: bool = Field(default=True)
     model_config = SettingsConfigDict(
         env_prefix="ORCHESTRATOR_SAFETY_AGENT_",
         env_file=".env",
@@ -173,60 +166,6 @@ class SafetyCheckResult:
             CrisisLevel.HIGH: RiskLevel.HIGH,
             CrisisLevel.CRITICAL: RiskLevel.CRITICAL,
         }.get(self.crisis_level, RiskLevel.NONE)
-
-
-class SafetyServiceClient:
-    """HTTP client for Safety Service communication."""
-
-    def __init__(self, settings: SafetyAgentSettings) -> None:
-        self._settings = settings
-        self._base_url = settings.service_url.rstrip("/")
-
-    async def check_safety(self, request: SafetyCheckRequest) -> SafetyCheckResult:
-        """Perform safety check via Safety Service."""
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, verify=True) as client:
-            for attempt in range(self._settings.max_retries + 1):
-                try:
-                    response = await client.post(
-                        f"{self._base_url}/api/v1/safety/check", json=request.to_dict()
-                    )
-                    response.raise_for_status()
-                    return SafetyCheckResult.from_dict(response.json())
-                except (httpx.HTTPStatusError, httpx.RequestError) as e:
-                    logger.warning("safety_service_error", error=str(e), attempt=attempt + 1)
-                    if attempt == self._settings.max_retries:
-                        raise
-        raise RuntimeError("Safety service check failed after retries")
-
-    async def get_crisis_resources(self, severity: str) -> list[dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, verify=True) as client:
-            response = await client.get(
-                f"{self._base_url}/api/v1/safety/resources", params={"level": severity}
-            )
-            response.raise_for_status()
-            return response.json()
-
-    async def trigger_escalation(
-        self,
-        user_id: str,
-        session_id: str,
-        crisis_level: str,
-        reason: str,
-        risk_factors: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds, verify=True) as client:
-            response = await client.post(
-                f"{self._base_url}/api/v1/safety/escalate",
-                json={
-                    "user_id": user_id,
-                    "session_id": session_id,
-                    "crisis_level": crisis_level,
-                    "reason": reason,
-                    "risk_factors": risk_factors,
-                },
-            )
-            response.raise_for_status()
-            return response.json()
 
 
 def _turn_uuid(raw: Any) -> UUID:
@@ -349,7 +288,6 @@ class SafetyAgent:
         return {
             "total_checks": self._check_count,
             "service_url": self._settings.service_url,
-            "escalation_enabled": self._settings.enable_escalation,
         }
 
 

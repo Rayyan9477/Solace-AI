@@ -85,10 +85,6 @@ GENERATED_FORMATS: frozenset[str] = frozenset({"urlsafe24", "urlsafe48", "hex64"
 # sink offers no login, so a generated value would stop every mail and crisis page.
 DEV_BLANK_SECRETS: frozenset[str] = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})
 
-# Extra sources (names the compose files still interpolate but the registry no longer lists)
-# get this format when synthetic_values is asked for them.
-EXTRA_SOURCE_FORMAT = "urlsafe48"
-
 # The RS256 signing keys (IF-04, D-03): one of user-service for user tokens, one of each service for service tokens.
 USER_KEY = "AUTH_PRIVATE_KEY_PEM"
 RETIRED_USER_KEYS = "AUTH_RETIRED_PUBLIC_KEYS_JSON"   # {key id: public PEM}, optional: user keys that still verify
@@ -476,7 +472,6 @@ def synthetic_values(
     *,
     profile: Literal["dev", "strict"],
     environment: str,
-    extra_sources: Iterable[str] = (),
 ) -> dict[str, str]:
     """Interpolation values for rendering or booting ``profile`` with ``ENVIRONMENT=environment``.
 
@@ -485,7 +480,6 @@ def synthetic_values(
     generated or derived, non-secrets from their ``example``) and every non-secret source with an
     ``example`` (operator-supplied settings). Optional secrets stay unset. A strict container reads the
     secrets from files, so they belong in ``SOLACE_SECRETS_DIR``, not in the env file.
-    ``extra_sources`` get fresh ``urlsafe48`` values in both profiles.
     """
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {PROFILES}")
@@ -506,8 +500,6 @@ def synthetic_values(
             elif required:
                 raise RegistryError(f"{source} is required in strict but has no example")
         values.update(derive_secrets(registry, values, profile))
-    for name in extra_sources:
-        values.setdefault(name, generate_value(EXTRA_SOURCE_FORMAT))
     return values
 
 

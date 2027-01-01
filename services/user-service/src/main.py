@@ -19,7 +19,6 @@ Architecture: Clean Architecture with DDD
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
@@ -48,7 +47,6 @@ from .internal_api import internal_router
 from .identity_wiring import _is_strict, start_identity, stop_identity
 from .infrastructure.jwt_service import JWTService, TokenBlacklist
 from .infrastructure.password_service import PasswordService
-from .infrastructure.token_service import TokenService, create_token_service
 from .password_reset import PasswordResetMailer, PasswordResetService, PasswordResetTokenStore
 from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
 from .infrastructure.repository import (
@@ -104,7 +102,6 @@ class ServiceState:
         self.jwt_service: JWTService | None = None
         self.token_blacklist: TokenBlacklist | None = None
         self.password_service: PasswordService | None = None
-        self.token_service: TokenService | None = None
 
         # Repository Layer
         self.repository_factory: RepositoryFactory | None = None
@@ -208,7 +205,6 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         StartupDependencyError: in a strict environment when ``runtime.redis`` is None or
             ``USER_SERVICE_FRONTEND_URL`` is a local address or not https, and with ``REGISTRATION_ADMISSION=open``.
         ValueError: when ``USER_EMAIL_ALLOW_SPECIAL_USE_TLDS`` names a non-special-use TLD.
-        RuntimeError: when ``FERNET_TOKEN_KEY`` is unset.
     """
     global _state
 
@@ -244,23 +240,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     except ValueError as exc:
         raise StartupDependencyError("verification_links", str(exc)) from None
 
-    # --- 2. Infrastructure Layer ---
-
-    # The token service's Fernet key MUST be set: it is persistent across restarts. User PII does not use it:
-    # the repositories encrypt it with the PHI codec, which the runtime has already loaded (handles_phi, MVP-218).
-    token_encryption_key = os.environ.get("FERNET_TOKEN_KEY")
-    if not token_encryption_key:
-        raise RuntimeError(
-            "FERNET_TOKEN_KEY environment variable must be set. "
-            "Generate with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'"
-        )
-
-    token_service = create_token_service(
-        encryption_key=token_encryption_key.encode(),
-        email_verification_expire_hours=settings.verification_token_expiry_hours,
-    )
-
-    # --- 3. Repository Layer ---
+    # --- 2. Repository Layer ---
     # The repositories share the service's one "default" pool (ConnectionPoolManager, built from
     # POSTGRES_* as solace_app; R-02.8). There is no private per-service database client.
     repository_factory = RepositoryFactory(RepositoryConfig(use_postgres=True))
@@ -277,7 +257,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     def shared_mail_client() -> nullcontext[httpx.AsyncClient]:
         return nullcontext(mail_client)  # a mail must not close it
 
-    # --- 4. Domain Layer ---
+    # --- 3. Domain Layer ---
     user_service = UserService(
         user_repository=user_repository,
         preferences_repository=preferences_repository,
@@ -301,7 +281,6 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     )
 
     # --- Store in App State ---
-    state.token_service = token_service
     state.repository_factory = repository_factory
     state.user_repository = user_repository
     state.preferences_repository = preferences_repository

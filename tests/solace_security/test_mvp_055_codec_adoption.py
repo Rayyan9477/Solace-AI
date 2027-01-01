@@ -55,8 +55,6 @@ CLEAR_STORES = {
     SAFETY_REPOSITORY: "PHI in clear, never built: see test_mvp_055_the_clear_safety_repositories_stay_unwired",
     WEAVIATE_REPOSITORY: "PHI in clear, refused in strict: see test_mvp_055_only_the_guarded_branch_builds_weaviate",
     CLICKHOUSE_REPOSITORY: "PHI in clear, never configured: see test_mvp_055_nothing_configures_clickhouse",
-    "services/safety_service/src/infrastructure/database.py": "the catalogue of contraindication rules, no user data",
-    "services/safety_service/src/db/contraindication_db.py": "the catalogue of contraindication rules, no user data",
     "services/safety_service/src/infrastructure/risk_state_repository.py": "crisis levels, a time and a count; never a text",
     "services/notification-service/src/infrastructure/crisis_alert_repository.py": "ids, codes, hashes and times",
     "services/notification-service/src/infrastructure/delivery_repository.py": "ids, codes and hashes; no caller gives a title",

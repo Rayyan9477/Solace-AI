@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from runtime_fakes import fake_runtime
 
 from src import identity_wiring, main
-from src.auth import AuthenticationService, RedisSessionManager, SessionConfig, SessionManager
+from src.auth import RedisSessionManager, SessionConfig, SessionManager
 from src.config import ServiceConfig, UserServiceSettings
 from src.domain.entities import User
 from src.infrastructure.jwt_service import TokenType
@@ -207,27 +207,11 @@ async def test_the_default_limit_holds_for_the_first_refresh_token_too():
 # --- The other places that mint ---
 
 
-async def test_the_authentication_service_mints_nothing_past_the_limit():
-    app, state = build_identity_app()
-    state.jwt_service.config.refresh_token_expire_days = 365
-    user = await seed_user(state)
-    service = AuthenticationService(state.session_manager, state.jwt_service, state.password_service)
-    signed_in = await service.authenticate(user, "Correct-Horse-9")
-    end = int((signed_in.session.created_at + LIMIT).timestamp())
-    assert claims(signed_in.refresh_token)["exp"] == end
-    refreshed = await service.refresh_tokens(signed_in.refresh_token)
-    assert claims(refreshed.refresh_token)["exp"] == end
-    await _signed_in(state.session_manager, signed_in.session.session_id, LIMIT + MINUTE)
-    late = await service.refresh_tokens(refreshed.refresh_token)
-    assert (late.success, late.error_code) == (False, "SESSION_EXPIRED")
-
-
-async def test_an_access_token_does_not_outlive_the_refresh_token_it_came_from():
+async def test_no_token_of_a_pair_outlives_the_limit():
     app, state = build_identity_app()
     end = datetime.now(UTC) + 5 * MINUTE
     pair = state.jwt_service.generate_token_pair(uuid4(), "a@example.com", "user", session_id=uuid4(), not_after=end)
-    access = await state.jwt_service.refresh_access_token(pair.refresh_token)
-    assert claims(access)["exp"] <= int(end.timestamp())
+    assert [claims(token)["exp"] for token in (pair.access_token, pair.refresh_token)] == [int(end.timestamp())] * 2
 
 
 async def test_a_pair_without_a_limit_keeps_the_configured_lifetimes():

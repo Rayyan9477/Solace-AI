@@ -630,45 +630,6 @@ class JWTService:
             raise TokenRevokedError("Token has been revoked")
         return claim
 
-    async def refresh_access_token(self, refresh_token: str) -> str:
-        """
-        Generate new access token from refresh token.
-
-        Args:
-            refresh_token: Valid refresh token
-
-        Returns:
-            New access token
-
-        Raises:
-            TokenExpiredError: If refresh token has expired
-            TokenInvalidError: If refresh token is invalid
-        """
-        # Verify refresh token
-        payload = await self.verify_token(refresh_token, expected_type=TokenType.REFRESH)
-
-        # Generate new access token
-        access_token = self._generate_token(
-            payload=TokenPayload(
-                user_id=payload.user_id,
-                email=payload.email,
-                role=payload.role,
-                token_type=TokenType.ACCESS,
-                session_id=payload.session_id,
-                amr=payload.amr,
-                mfa=payload.mfa,
-            ),
-            expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
-            not_after=payload.expires_at,
-        )
-
-        self.logger.info(
-            "access_token_refreshed",
-            user_id=str(payload.user_id),
-        )
-
-        return access_token
-
     def decode_token_unsafe(self, token: str) -> dict[str, Any] | None:
         """
         Decode token without verification (for debugging/inspection).

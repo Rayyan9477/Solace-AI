@@ -163,8 +163,6 @@ async def test_mvp_212_refresh_keeps_the_session_and_the_method():
     assert r.status_code == 200, r.text
     minted = [claims(r.json()[name]) for name in ("access_token", "refresh_token")]
     assert [(m["sid"], m["amr"], m["mfa"]) for m in minted] == [(str(session.session_id), ["pwd", "otp"], True)] * 2
-    single = claims(await state.jwt_service.refresh_access_token(r.json()["refresh_token"]))
-    assert (single["sid"], single["amr"], single["mfa"]) == (str(session.session_id), ["pwd", "otp"], True)
 
 
 async def test_mvp_212_a_refresh_token_without_a_session_is_refused():

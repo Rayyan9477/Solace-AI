@@ -27,9 +27,6 @@ setting switches that off.
 - **The history of a user** (levels, a time and a count, never a text) is stored in the database, so the crisis watch goes on after a
   restart.
 
-`src/ml/keyword_detector.py`, `src/ml/pattern_matcher.py`, `src/ml/sentiment_analyzer.py`, `src/ml/contraindication.py` and `src/db/contraindication_db.py`
-are older code. No route calls these modules; their removal waits for the owner (WS-12.13).
-
 ## Routes
 
 Inside the network only: the edge does not publish them, and no user token opens them. Each needs a service token with the permission

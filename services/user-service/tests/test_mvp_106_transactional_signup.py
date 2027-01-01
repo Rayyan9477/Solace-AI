@@ -186,10 +186,8 @@ async def test_mvp_327_other_service_paths_never_echo_exception_text(monkeypatch
     with structlog.testing.capture_logs() as logs:
         assert await svc.resend_verification_email(uuid4()) == (None, "Verification email could not be sent")
         await svc.record_login_attempt(uuid4(), success=False)
-        assert await svc.get_on_call_clinicians() == []
     failures = {entry["event"]: entry["error_type"] for entry in logs if "error_type" in entry}
-    assert failures == dict.fromkeys(("verification_resend_failed", "login_attempt_record_failed",
-                                      "get_on_call_clinicians_failed"), "RuntimeError")
+    assert failures == dict.fromkeys(("verification_resend_failed", "login_attempt_record_failed"), "RuntimeError")
     assert not [entry for entry in logs if "hunter2" in repr(entry) or "db-internal" in repr(entry)]
 
 

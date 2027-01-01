@@ -32,7 +32,7 @@ from src.infrastructure.oauth_google import (
     GOOGLE_AUTH_URL, GoogleOAuthSettings, GoogleIdentity,
 )
 from src.domain.service import UserService
-from src.auth import SessionManager, SessionConfig, AuthenticationService
+from src.auth import SessionManager, SessionConfig
 
 from fixtures import (
     InMemoryUserRepository,
@@ -119,11 +119,6 @@ def _build_oauth_app(
         state.session_manager = SessionManager(SessionConfig(
             secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars",
         ))
-        state.auth_service = AuthenticationService(
-            session_manager=state.session_manager,
-            jwt_service=state.jwt_service,
-            password_service=state.password_service,
-        )
         state.mfa_service = MFAService(InMemoryMFARepository())
         # OAuth wiring (inert unless configured)
         state.oauth_settings = _TEST_SETTINGS if configured else None

@@ -39,7 +39,7 @@ from solace_infrastructure.gdpr.erasure import ErasureIncomplete
 from solace_infrastructure.runtime import is_strict_environment
 from solace_security import audit_runtime
 from solace_security.audit import AuditEventType, AuditOutcome
-from solace_security.phi_codec import PHIConfigError, PHIDecryptError
+from solace_security.phi_codec import PHIDecryptError
 from solace_security.service_auth import service_auth_headers
 
 from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
@@ -1698,39 +1698,6 @@ class UserService:
         return False
 
     # --- On-Call Clinicians ---
-
-    async def get_on_call_clinicians(self) -> list[dict[str, Any]]:
-        """
-        Get list of currently on-call clinicians for crisis notifications.
-
-        Returns:
-            List of clinician contact information dictionaries containing:
-            - user_id: Clinician user ID
-            - display_name: Clinician name
-            - email: Contact email
-            - phone_number: Contact phone (if available)
-
-        Raises:
-            PHIDecryptError: No on-call clinician's row can be read; that must not look like an empty list
-            PHIConfigError: The encryption keys cannot be loaded
-        """
-        try:
-            clinicians = await self._user_repo.find_on_call_clinicians()
-
-            return [
-                {
-                    "user_id": str(clinician.user_id),
-                    "display_name": clinician.display_name,
-                    "email": clinician.email,
-                    "phone_number": clinician.phone_number,
-                }
-                for clinician in clinicians
-            ]
-        except (PHIConfigError, PHIDecryptError):
-            raise
-        except Exception as e:
-            logger.error("get_on_call_clinicians_failed", error_type=type(e).__name__)
-            return []
 
     async def get_on_call_roster(self) -> list[ClinicianContact]:
         """

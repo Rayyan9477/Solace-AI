@@ -131,26 +131,6 @@ class TestJWTService:
         with pytest.raises(TokenInvalidError):
             await jwt_service.verify_token(tampered)
 
-    @pytest.mark.asyncio
-    async def test_refresh_access_token(self, jwt_service):
-        """Test refreshing access token from refresh token."""
-        user_id = uuid4()
-        email = "test@example.com"
-        role = "user"
-
-        token_pair = jwt_service.generate_token_pair(user_id, email, role)
-
-        new_access_token = await jwt_service.refresh_access_token(token_pair.refresh_token)
-
-        assert new_access_token
-        # Note: Tokens may be identical if generated in same second (JWT uses second precision)
-        # What matters is that the refreshed token is valid
-
-        # Verify new token is valid and contains correct payload
-        payload = await jwt_service.verify_token(new_access_token, TokenType.ACCESS)
-        assert payload.user_id == user_id
-        assert payload.email == email
-
     def test_extract_token_from_header_success(self):
         """Test extracting token from authorization header."""
         token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test"

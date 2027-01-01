@@ -23,6 +23,7 @@ from services.orchestrator_service.src.agents.therapy_agent import (
     TherapyAgent,
     TherapyAgentSettings,
 )
+from services.orchestrator_service.src.config import get_config
 from services.orchestrator_service.src.infrastructure import clients as cl
 from services.orchestrator_service.src.langgraph import crisis_screen, memory_node
 from services.orchestrator_service.src.langgraph import graph_builder as gb
@@ -266,7 +267,7 @@ async def test_mvp_293_an_idle_connection_is_given_up_before_the_provider_closes
 
 @pytest.mark.asyncio
 async def test_mvp_020_the_factory_reads_the_peer_urls_when_it_is_made(monkeypatch):
-    cl.get_config().endpoints()  # cached with the defaults
+    get_config().endpoints()  # cached with the defaults
     monkeypatch.setenv("SERVICE_THERAPY_SERVICE_URL", "http://gateway:8080/therapy/")
     seen, _ = _served(monkeypatch, lambda req: httpx.Response(404))
     await cl.ServiceClientFactory().agent_client("therapy-service").post_json("/api/v1/x", {}, user_id=USER)

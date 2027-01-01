@@ -346,11 +346,6 @@ What remains:
   every secret of that environment, and every earlier version of the file.
 - **One value cannot be rotated:** `ENCRYPTION_SEARCH_HASH_SALT`. With a new one no
   stored email would be found again, so nobody could log in.
-- **Three keys of user-service protect no stored data:** nothing reads
-  `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY` (their removal waits for
-  WS-12.13), and `FERNET_TOKEN_KEY` must only be there at the start. A leak of one
-  exposes no record. Do not replace them without need all the same: a restore of an
-  older backup then asks for the old value.
 
 ### 3.3 No mTLS between services
 
@@ -625,7 +620,6 @@ entity, and no US patient data may be processed before the go-live gate
 | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
 | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
 | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
-| Pre-existing `B904` raise-from | `keyword_detector.py`, `pattern_matcher.py` and `sentiment_analyzer.py` in `services/safety_service/src/ml` | minor, one line each |
 
 These are tracked in the backlog but do not block the demo.
 

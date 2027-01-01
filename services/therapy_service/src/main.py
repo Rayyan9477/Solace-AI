@@ -8,7 +8,6 @@ from ``solace_infrastructure.runtime``. This module composes the therapy service
 """
 from __future__ import annotations
 import asyncio
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -42,9 +41,6 @@ from .events import EventBus, finish_crisis_events
 from .infrastructure.redis_session_repository import RedisSessionRepository
 
 logger = structlog.get_logger(__name__)
-
-# The switch of this service before EVENTS_ENABLED. Nothing reads its value (WS-15.F7).
-OLD_EVENTS_FLAG = "THERAPY_KAFKA_ENABLED"
 
 
 class TherapyServiceAppSettings(BaseSettings):
@@ -276,9 +272,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with service_runtime(app, SPEC) as runtime:
         settings = TherapyServiceAppSettings()
         strict = _is_strict(settings)
-        if strict and OLD_EVENTS_FLAG in os.environ:
-            logger.warning("therapy_ignores_setting", variable=OLD_EVENTS_FLAG,
-                           hint="nothing reads it: EVENTS_ENABLED alone switches the events; remove it")
         # WS-15.F1: a mock producer "sends" events to an in-process list, so they never reach the broker.
         if settings.kafka_use_mock and strict:
             raise StartupDependencyError(

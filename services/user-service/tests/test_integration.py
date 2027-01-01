@@ -3,7 +3,7 @@ Integration tests demonstrating how infrastructure services work with domain lay
 
 This module tests the complete integration between:
 - Domain Layer: User, UserPreferences, EmailAddress, ConsentService
-- Infrastructure Layer: JWTService, PasswordService, TokenService, EncryptionService
+- Infrastructure Layer: JWTService, PasswordService
 """
 import pytest
 from uuid import uuid4
@@ -20,8 +20,6 @@ from src.domain import (
 from src.infrastructure import (
     create_jwt_service,
     create_password_service,
-    create_token_service,
-    create_encryption_service,
     TokenType,
     HashAlgorithm,
 )
@@ -38,14 +36,6 @@ class TestUserRegistrationFlow:
     @pytest.fixture
     def jwt_service(self):
         return create_jwt_service(secret_key="test-secret-key-for-integration")
-
-    @pytest.fixture
-    def token_service(self):
-        return create_token_service()
-
-    @pytest.fixture
-    def encryption_service(self):
-        return create_encryption_service()
 
     def test_user_registration_with_password_hashing(self, password_service):
         """Test user creation with proper password hashing."""
@@ -73,20 +63,6 @@ class TestUserRegistrationFlow:
         assert user.email == "newuser@example.com"
         assert user.role == UserRole.USER
         assert user.status == AccountStatus.PENDING_VERIFICATION
-
-    def test_email_verification_flow(self, token_service):
-        """Test email verification token flow."""
-        user_id = uuid4()
-        email = "verify@example.com"
-
-        # Generate verification token
-        token = token_service.generate_email_verification_token(user_id, email)
-        assert token is not None
-
-        # Verify token
-        verified_user_id, verified_email = token_service.verify_email_verification_token(token)
-        assert verified_user_id == user_id
-        assert verified_email == email
 
     @pytest.mark.asyncio
     async def test_login_with_jwt_generation(self, password_service, jwt_service):
@@ -155,47 +131,6 @@ class TestPasswordMigrationFlow:
         assert new_result.algorithm_used == HashAlgorithm.ARGON2
 
 
-class TestSensitiveDataEncryption:
-    """Test encryption of sensitive user data."""
-
-    @pytest.fixture
-    def encryption_service(self):
-        return create_encryption_service()
-
-    def test_encrypt_user_pii(self, encryption_service):
-        """Test encryption of PII fields."""
-        user_data = {
-            "id": str(uuid4()),
-            "email": "sensitive@example.com",
-            "display_name": "John Doe",
-            "ssn": "123-45-6789",
-            "phone": "+1-555-123-4567",
-        }
-
-        # Encrypt sensitive fields
-        encrypted_data = encryption_service.encrypt_dict_fields(
-            user_data,
-            fields_to_encrypt=["ssn", "phone"],
-        )
-
-        # Non-sensitive fields unchanged
-        assert encrypted_data["email"] == user_data["email"]
-        assert encrypted_data["display_name"] == user_data["display_name"]
-
-        # Sensitive fields encrypted
-        assert encrypted_data["ssn"] != user_data["ssn"]
-        assert encrypted_data["phone"] != user_data["phone"]
-        assert encrypted_data["ssn"].startswith("gAAAAA")  # Fernet prefix
-
-        # Decrypt and verify
-        decrypted_data = encryption_service.decrypt_dict_fields(
-            encrypted_data,
-            fields_to_decrypt=["ssn", "phone"],
-        )
-        assert decrypted_data["ssn"] == user_data["ssn"]
-        assert decrypted_data["phone"] == user_data["phone"]
-
-
 class TestTokenRefreshFlow:
     """Test JWT token refresh flow."""
 
@@ -205,7 +140,7 @@ class TestTokenRefreshFlow:
 
     @pytest.mark.asyncio
     async def test_refresh_token_flow(self, jwt_service):
-        """Test refreshing access token from refresh token."""
+        """Test that the refresh token of a login is valid; ``/auth/refresh`` itself is tested in test_mvp_228."""
         user_id = uuid4()
 
         # Initial login - get token pair
@@ -221,14 +156,7 @@ class TestTokenRefreshFlow:
             TokenType.REFRESH,
         )
         assert refresh_payload.user_id == user_id
-
-        # Refresh access token
-        new_access_token = await jwt_service.refresh_access_token(token_pair.refresh_token)
-
-        # Verify new access token
-        new_payload = await jwt_service.verify_token(new_access_token, TokenType.ACCESS)
-        assert new_payload.user_id == user_id
-        assert new_payload.email == "refresh@example.com"
+        assert refresh_payload.email == "refresh@example.com"
 
 
 class TestPasswordResetFlow:
@@ -238,27 +166,10 @@ class TestPasswordResetFlow:
     def password_service(self):
         return create_password_service()
 
-    @pytest.fixture
-    def token_service(self):
-        return create_token_service()
-
-    def test_password_reset_flow(self, password_service, token_service):
-        """Test complete password reset flow."""
-        user_id = uuid4()
-        email = "reset@example.com"
+    def test_password_reset_flow(self, password_service):
+        """Test that the old password ends with the new hash; the reset routes are tested in test_mvp_099."""
         old_password = "OldPassword123!"
         new_password = "NewPassword456!"
-
-        # Create user with old password
-        old_hash = password_service.hash_password(old_password)
-
-        # Generate password reset token
-        reset_token = token_service.generate_password_reset_token(user_id, email)
-
-        # Verify reset token
-        verified_user_id, verified_email = token_service.verify_password_reset_token(reset_token)
-        assert verified_user_id == user_id
-        assert verified_email == email
 
         # Hash new password
         new_hash = password_service.hash_password(new_password)
@@ -308,13 +219,11 @@ class TestFullUserLifecycle:
         return {
             "password": create_password_service(),
             "jwt": create_jwt_service(secret_key="lifecycle-test-key"),
-            "token": create_token_service(),
-            "encryption": create_encryption_service(),
         }
 
     @pytest.mark.asyncio
     async def test_complete_user_lifecycle(self, services):
-        """Test user registration -> verification -> login -> data encryption."""
+        """Test user registration -> verification -> login."""
         # 1. Registration - validate email with value object, create user
         email_vo = EmailAddress(value="Lifecycle@Example.com")
         assert email_vo.value == "lifecycle@example.com"  # Normalized
@@ -329,13 +238,6 @@ class TestFullUserLifecycle:
         assert user.status == AccountStatus.PENDING_VERIFICATION
 
         # 2. Email verification
-        verification_token = services["token"].generate_email_verification_token(
-            user.user_id, user.email
-        )
-        user_id, email = services["token"].verify_email_verification_token(verification_token)
-        assert user_id == user.user_id
-
-        # Mark email verified
         user.email_verified = True
         assert user.email_verified is True
 
@@ -355,15 +257,6 @@ class TestFullUserLifecycle:
         user.record_login_attempt(success=True)
         assert user.login_attempts == 0  # Failed attempts reset on success
 
-        # 5. Encrypt sensitive data
-        user_data = {
-            "id": str(user.user_id),
-            "email": user.email,
-            "ssn": "123-45-6789",
-        }
-        encrypted_data = services["encryption"].encrypt_dict_fields(user_data, ["ssn"])
-        assert encrypted_data["ssn"] != "123-45-6789"
-
-        # 6. Verify JWT
+        # 5. Verify JWT
         payload = await services["jwt"].verify_token(token_pair.access_token, TokenType.ACCESS)
         assert payload.user_id == user.user_id

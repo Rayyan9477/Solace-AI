@@ -7,11 +7,9 @@ from .clients import (
     AgentCallUnavailable,
     AgentHttpClient,
     AgentTransportSettings,
-    BaseServiceClient,
     CircuitBreaker,
     CircuitState,
     ClientConfig,
-    MemoryServiceClient,
     ServiceClientFactory,
     ServiceResponse,
 )
@@ -31,11 +29,9 @@ __all__ = [
     "AgentCallUnavailable",
     "AgentHttpClient",
     "AgentTransportSettings",
-    "BaseServiceClient",
     "CircuitBreaker",
     "CircuitState",
     "ClientConfig",
-    "MemoryServiceClient",
     "ServiceClientFactory",
     "ServiceResponse",
     # Thread ownership

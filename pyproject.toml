@@ -153,9 +153,9 @@ exclude_lines = [
 ]
 
 [tool.solace.coverage_floors]
-# Ruling: 78 and not the 80 of MVP-243. What is missing is code that nothing loads (contraindication_db, repository,
-# database, most of telemetry); it goes with WS-12.13, and then this floor rises. The domain holds what decides.
-"services/safety_service/src" = 78
+# The 80 of MVP-243 since WS-12.13 took out the engines that nothing ran (86.7 measured with the safety suite alone).
+# What is missing is mostly repository.py and telemetry.py. The domain holds what decides.
+"services/safety_service/src" = 80
 "services/safety_service/src/domain" = 93
 "services/orchestrator_service/src" = 95
 "services/notification-service/src" = 92

@@ -95,12 +95,12 @@ def test_p1_8_audit_hmac_key_guarded_in_prod():
 
 
 # ---------------------------------------------------------------------------
-# P2-12 - orchestrator behind Caddy needs ORCHESTRATOR_TRUSTED_PROXY_HOPS=1.
+# P2-12 - orchestrator behind Caddy needs TRUSTED_PROXY_HOPS=1.
 # ---------------------------------------------------------------------------
 
 def test_p2_12_trusted_proxy_hops_set_in_prod():
-    assert "ORCHESTRATOR_TRUSTED_PROXY_HOPS:" in PROD
-    assert '"1"' in PROD or "ORCHESTRATOR_TRUSTED_PROXY_HOPS: 1" in PROD
+    orchestrator = PROD.split("\n  orchestrator-service:\n", 1)[1].split("\n  user-service:\n", 1)[0]
+    assert '      TRUSTED_PROXY_HOPS: "1"\n' in orchestrator
 
 
 # ---------------------------------------------------------------------------

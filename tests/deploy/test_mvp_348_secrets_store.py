@@ -9,7 +9,6 @@ import re
 import stat
 import subprocess
 import sys
-import tarfile
 import textwrap
 from pathlib import Path
 
@@ -112,46 +111,6 @@ def test_tools_are_pinned_by_version_and_checksum():
         assert re.fullmatch(r"\d+\.\d+\.\d+", TOOLS[tool]["version"]), tool
         assert re.fullmatch(r"[0-9a-f]{64}", TOOLS[tool]["linux_amd64_sha256"]), tool
         assert TOOLS[tool]["url"].startswith("https://github.com/") and f"/v{TOOLS[tool]['version']}/" in TOOLS[tool]["url"], tool
-    script = (REPO / "deploy/sops/install_tools.sh").read_text(encoding="utf-8")
-    assert "sha256sum -c" in script and "tools.json" in script
-
-
-def _tool_release(tmp_path):
-    """A synthetic release: the two assets and a tools.json that names them, as ``install_tools.sh`` reads it."""
-    release = tmp_path / "release"
-    (release / "age").mkdir(parents=True)
-    for name in ("sops", "age/age", "age/age-keygen"):
-        (release / name).write_text(f"#!/bin/sh\necho {name}\n", encoding="utf-8")
-    with tarfile.open(release / "age.tar.gz", "w:gz") as tar:
-        tar.add(release / "age", arcname="age")
-    tools = {tool: {"version": "0.0.1", "url": (release / asset).as_uri(),
-                    "linux_amd64_sha256": hashlib.sha256((release / asset).read_bytes()).hexdigest()}
-             for tool, asset in (("sops", "sops"), ("age", "age.tar.gz"))}
-    return tools, tmp_path / "tools.json", tmp_path / "bin"
-
-
-def _install(tools, path, target):
-    path.write_text(json.dumps(tools), encoding="utf-8")
-    target.mkdir(exist_ok=True)
-    return subprocess.run(["sh", str(REPO / "deploy/sops/install_tools.sh"), str(path), str(target)],  # noqa: S603, S607
-                          capture_output=True, text=True, timeout=120, check=False)
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="installs Linux binaries")
-def test_the_installer_puts_three_checked_tools_in_place(tmp_path):
-    tools, path, target = _tool_release(tmp_path)
-    res = _install(tools, path, target)
-    assert res.returncode == 0, res.stderr
-    assert {p.name: stat.S_IMODE(p.stat().st_mode) for p in target.iterdir()} == dict.fromkeys(("sops", "age", "age-keygen"), 0o755)
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="installs Linux binaries")
-@pytest.mark.parametrize("tool", ["sops", "age"])
-def test_the_installer_installs_nothing_when_one_checksum_differs(tmp_path, tool):
-    tools, path, target = _tool_release(tmp_path)
-    tools[tool]["linux_amd64_sha256"] = "0" * 64
-    res = _install(tools, path, target)
-    assert res.returncode == 1 and list(target.iterdir()) == []
 
 
 def _lock_blocks(path):

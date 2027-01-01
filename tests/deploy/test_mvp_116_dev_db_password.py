@@ -11,7 +11,6 @@ def _user_service_unsafe_check():
 
 def test_dev_db_password_passes_user_service_validation(render):
     env = render("dev", environment="development").container_env("user-service")
-    pw = env["USER_DB_PASSWORD"]
-    assert pw == env["POSTGRES_PASSWORD"]
+    pw = env["POSTGRES_PASSWORD"]
     assert "password" not in pw.lower()
     assert _user_service_unsafe_check()(pw) is False

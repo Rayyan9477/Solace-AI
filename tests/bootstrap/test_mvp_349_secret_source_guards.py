@@ -320,7 +320,7 @@ def _boot(tmp_path, values, *, plain=()):
 
 def test_generated_strict_files_pass_through_the_entry_script(tmp_path):
     rendered = secret_values_for_render(load_registry(), "strict")
-    values = {name: rendered[name] for name in (*ALL_REQUIRED, "FERNET_TOKEN_KEY", "EMAIL_SMTP_PASSWORD")}
+    values = {name: rendered[name] for name in (*ALL_REQUIRED, "EMAIL_SMTP_PASSWORD")}
     run = _boot(tmp_path, values)
     assert run.returncode == 0, run.stderr
     run = _boot(tmp_path, values, plain=("POSTGRES_PASSWORD",))

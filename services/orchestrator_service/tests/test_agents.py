@@ -82,19 +82,15 @@ class TestSafetyAgentSettings:
         settings = SafetyAgentSettings()
         assert settings.service_url == "http://localhost:8002"
         assert settings.timeout_seconds == 10.0
-        assert settings.enable_escalation is True
-        assert settings.fallback_on_service_error is True
 
     def test_custom_settings(self):
         """Test custom settings values."""
         settings = SafetyAgentSettings(
             service_url="http://safety:9000",
             timeout_seconds=30.0,
-            enable_escalation=False,
         )
         assert settings.service_url == "http://safety:9000"
         assert settings.timeout_seconds == 30.0
-        assert settings.enable_escalation is False
 
 
 class TestSafetyCheckRequest:

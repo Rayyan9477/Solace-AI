@@ -115,7 +115,6 @@ class TestUserServiceSettings:
         with patch.dict(os.environ, {
             "SECURITY_JWT_SECRET": "b" * 32,
             "USER_SERVICE_JWT_SECRET_KEY": "c" * 32,
-            "USER_SERVICE_FIELD_ENCRYPTION_KEY": "d" * 32,
         }, clear=True):
             settings = UserServiceSettings()
 
@@ -128,7 +127,6 @@ class TestUserServiceSettings:
         with patch.dict(os.environ, {
             "SECURITY_JWT_SECRET": "b" * 32,
             "USER_SERVICE_JWT_SECRET_KEY": "c" * 32,
-            "USER_SERVICE_FIELD_ENCRYPTION_KEY": "d" * 32,
         }, clear=True):
             settings = UserServiceSettings.load()
 

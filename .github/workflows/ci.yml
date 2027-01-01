@@ -30,7 +30,6 @@ env:
   PYTHON_VERSION: "3.12"
   UV_VERSION: "0.8.2"
   ENVIRONMENT: test
-  KAFKA_ENABLED: "false"
   LOG_LEVEL: WARNING
 
 jobs:
@@ -160,7 +159,7 @@ jobs:
 
       - name: Generate throwaway test secrets
         run: |
-          python -c "import base64,os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);fern=lambda:base64.urlsafe_b64encode(secrets.token_bytes(32)).decode();[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD','USER_DB_PASSWORD')];[e(k,secrets.token_urlsafe(24)) for k in ('ENCRYPTION_MASTER_KEY','USER_SERVICE_FIELD_ENCRYPTION_KEY')];[e(k,fern()) for k in ('FERNET_TOKEN_KEY','FERNET_FIELD_KEY')]"
+          python -c "import os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD')];e('ENCRYPTION_MASTER_KEY',secrets.token_urlsafe(24))"
 
       - name: Run suite
         run: python scripts/ci/run_suites.py --tier unit --suite "${{ matrix.suite }}"
@@ -194,7 +193,7 @@ jobs:
 
       - name: Generate throwaway test secrets
         run: |
-          python -c "import base64,os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);fern=lambda:base64.urlsafe_b64encode(secrets.token_bytes(32)).decode();[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD','USER_DB_PASSWORD')];[e(k,secrets.token_urlsafe(24)) for k in ('ENCRYPTION_MASTER_KEY','USER_SERVICE_FIELD_ENCRYPTION_KEY')];[e(k,fern()) for k in ('FERNET_TOKEN_KEY','FERNET_FIELD_KEY')]"
+          python -c "import os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');long=lambda:secrets.token_urlsafe(48);[e(k,long()) for k in ('AUTH_SECRET_KEY','SECURITY_JWT_SECRET','USER_SERVICE_JWT_SECRET_KEY','SERVICE_AUTH_SERVICE_SECRET','POSTGRES_PASSWORD')];e('ENCRYPTION_MASTER_KEY',secrets.token_urlsafe(24))"
 
       - name: Run the unit suites with coverage
         run: python scripts/ci/run_suites.py --tier unit --coverage build/coverage
@@ -239,7 +238,7 @@ jobs:
 
       - name: Generate throwaway test secrets
         run: |
-          python -c "import os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');[e(k,secrets.token_urlsafe(48)) for k in ('POSTGRES_PASSWORD','USER_DB_PASSWORD','SECURITY_JWT_SECRET')]"
+          python -c "import os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');[e(k,secrets.token_urlsafe(48)) for k in ('POSTGRES_PASSWORD','SECURITY_JWT_SECRET')]"
 
       - name: Run real-infrastructure suites
         run: python scripts/ci/run_suites.py --tier realinfra --require-realinfra
@@ -359,7 +358,7 @@ jobs:
 
       - name: Generate throwaway test secrets
         run: |
-          python -c "import os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');[e(k,secrets.token_urlsafe(48)) for k in ('POSTGRES_PASSWORD','USER_DB_PASSWORD','SECURITY_JWT_SECRET','AUTH_SECRET_KEY')]"
+          python -c "import os,secrets;e=lambda k,v:open(os.environ['GITHUB_ENV'],'a').write(k+'='+v+'\n');[e(k,secrets.token_urlsafe(48)) for k in ('POSTGRES_PASSWORD','SECURITY_JWT_SECRET','AUTH_SECRET_KEY')]"
 
       # --require-realinfra: a runner without a reachable Docker daemon fails the job instead of
       # skipping every e2e test and going green with nothing run (WS-05.F1, CR-4).

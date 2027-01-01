@@ -3,10 +3,7 @@
 import pytest
 from deploy.env.registry import APP_SERVICES
 
-LEGACY = {"user-service": {"USER_REDIS_HOST": "redis", "USER_REDIS_PASSWORD": None},
-          "therapy-service": {"THERAPY_SESSION_REDIS_HOST": "redis", "THERAPY_SESSION_REDIS_PASSWORD": None},
-          "diagnosis-service": {"DIAGNOSIS_SESSION_REDIS_HOST": "redis", "DIAGNOSIS_SESSION_REDIS_PASSWORD": None},
-          "memory-service": {"MEMORY_REDIS_HOST": "redis", "MEMORY_REDIS_PASSWORD": None, "REDIS_PASSWORD": None}}
+LEGACY = {"memory-service": {"MEMORY_REDIS_HOST": "redis", "MEMORY_REDIS_PASSWORD": None, "REDIS_PASSWORD": None}}
 
 @pytest.mark.parametrize("profile", ["dev", "strict"])
 def test_redis_requires_a_password(render, profile):
@@ -40,14 +37,8 @@ def test_healthcheck_needs_auth_and_noauth_is_rejected(compose_project):
 
 # --- WS-03.3 additions ------------------------------------------------------------------------------
 
-# Every Redis name a service reads today (the brief's full list), each derived from the one source.
-LEGACY_ALL = {
-    "user-service": ("USER_REDIS",),
-    "diagnosis-service": ("DIAGNOSIS_REDIS", "DIAGNOSIS_SESSION_REDIS"),
-    "therapy-service": ("THERAPY_REDIS", "THERAPY_SESSION_REDIS"),
-    "personality-service": ("PERSONALITY_REDIS",),
-    "memory-service": ("MEMORY_REDIS", "REDIS"),
-}
+# Every Redis name but REDIS_URL that a service reads today, each derived from the one source.
+LEGACY_ALL = {"memory-service": ("MEMORY_REDIS", "REDIS")}
 
 def _redis_mismatches(r):
     """Names (never values) of every Redis client setting that differs from the redis container's."""

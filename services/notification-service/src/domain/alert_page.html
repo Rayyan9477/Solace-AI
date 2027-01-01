@@ -482,7 +482,7 @@ function fromList(id, status, found) {
   const known = alerts.get(id);
   const alert = {id, level: String(found.max_level), status, openedAt: found.opened_at, acknowledgedAt: found.acknowledged_at,
                  categories: found.categories};
-  if (known?.status === "unsure" && known.level === alert.level) {
+  if ((known?.status === "unsure" || (known?.status === "open" && known.unheard)) && known.level === alert.level) {
     if (status === "open") alert.told = known.told;
     else if (known.changed) alert.told = ["bad", known.changed, SOMEBODY];  // what it said to do next was for an open alert
   } else if (known?.status === "acknowledged" && status === "acknowledged"
@@ -721,7 +721,8 @@ async function resolve(alert) {
     const changed = `The alert is not resolved. Its level is ${answer.level} now.`;
     Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), changed, told: ["bad", changed, answer.message || "Check the patient, then look again."]});
   } else if (answer.code === "ALERT_NEWER_CRISIS" && answer.level) {
-    Object.assign(alert, {...AT_ANOTHER_LEVEL, status: "open", level: String(answer.level), told: ["bad",
+    // `unheard`: a list that is still to come leaves it on the page once, as it does for an alert that is unsure.
+    Object.assign(alert, {...AT_ANOTHER_LEVEL, status: "open", unheard: true, changed: null, level: String(answer.level), told: ["bad",
       `The alert is not resolved. Nobody has acknowledged its latest crisis, at level ${answer.level}.`,
       "Check the patient. Then acknowledge the alert at this level. After that you can resolve it."]});
   } else {

@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 1 | 1 | 1 | 0 | 334 | 0 | 0 | 337 |
+| Tasks | 0 | 0 | 1 | 0 | 336 | 0 | 0 | 337 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -22,13 +22,13 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | W2 | 16 / 16 | 61 / 61 | 0 | 0 |
 | W3 | 24 / 24 | 40 / 40 | 0 | 0 |
 | W4 | 19 / 19 | 7 / 7 | 0 | 0 |
-| W5 | 5 / 7 | 24 / 25 | 2 | 0 |
+| W5 | 6 / 7 | 25 / 25 | 1 | 0 |
 
 | Workstream | Done / total |
 |---|---|
 | WS-01 | 18 / 18 |
 | WS-02 | 9 / 9 |
-| WS-03 | 20 / 21 |
+| WS-03 | 21 / 21 |
 | WS-04 | 20 / 20 |
 | WS-05 | 22 / 23 |
 | WS-06 | 14 / 14 |
@@ -37,7 +37,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-09 | 19 / 19 |
 | WS-10 | 16 / 16 |
 | WS-11 | 21 / 21 |
-| WS-12 | 18 / 19 |
+| WS-12 | 19 / 19 |
 | WS-13 | 19 / 19 |
 | WS-14 | 22 / 22 |
 | WS-15 | 23 / 23 |
@@ -45,7 +45,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 | WS-17 | 19 / 19 |
 | WS-18 | 19 / 19 |
 
-**Register entries:** 347 of 351 covered entries fixed (all their tasks done); 1 partly done.
+**Register entries:** 350 of 351 covered entries fixed (all their tasks done); 1 partly done.
 
 <!-- mvp:summary:end -->
 
@@ -458,7 +458,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-03.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0318-strict-brokers-never-auto-create-topics) | Strict brokers never auto-create topics | low | standard | Sonnet | yes | - | MVP-269 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-01.11](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0111-coverage-gate-over-src-and-services-with-a-safety-critical-floor) | Coverage gate over src/ and services/ with a safety-critical floor | low | standard | Sonnet | no | - | MVP-243 | `done` | Floors measured and set; held on the final W5 tree 930b60d (2026-12-27): total 88.6, safety domain 94, orchestrator 95.3 |
 | [WS-01.12](../superpowers/plans/2026-10-18-mvp-remediation/WS-01-build-deps-ci.md#task-ws-0112-closure-check-for-the-kafka-topic-part-of-mvp-269) | Closure check for the Kafka-topic part of MVP-269 | low | standard | Sonnet | no | - | MVP-269 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
-| [WS-03.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0315-docs-that-match-the-system-and-retirement-of-legacy-env-names) | Docs that match the system, and retirement of legacy env names | low | standard | Sonnet | no | WS-03.18 | MVP-242, MVP-308 | `in-progress` | docs half clean and joined; the removal half waits with WS-12.13 for the owner |
+| [WS-03.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-03-deploy-secrets-backups.md#task-ws-0315-docs-that-match-the-system-and-retirement-of-legacy-env-names) | Docs that match the system, and retirement of legacy env names | low | standard | Sonnet | no | WS-03.18 | MVP-242, MVP-308 | `done` | docs half clean before; removal half landed with WS-12.13 on 2027-01-01 |
 | [WS-05.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-05-realinfra-harness-e2e.md#task-ws-0519-release-gate-runner-and-the-production-readiness-checklist) | Release gate runner and the production-readiness checklist | high | safety-critical | Opus | yes | - | MVP-039 | `review` | build half landed 2026-12-27; the gate run on AWS waits for X-01 and X-07 |
 | [WS-06.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-06-event-plane.md#task-ws-0613-bounded-offset-tracker-memory-closure-check-for-jsonb-double-encoding) | Bounded offset-tracker memory; closure check for JSONB double-encoding | low | standard | Sonnet | no | - | MVP-265, MVP-267 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-12.14](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1214-slot-014-amendment-per-user-risk-state-table-under-rls-w5) | Slot 014 amendment: per-user risk state table under RLS (W5) | medium | security-critical | Opus | yes | - | MVP-175 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
@@ -484,7 +484,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-17.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-17-memory-service.md#task-ws-1715-consolidate-the-previous-session-automatically-with-a-crisis-aware-summary) | Consolidate the previous session automatically with a crisis-aware summary | medium | safety-critical | Opus | yes | - | MVP-142, MVP-148 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-18.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1816-the-profile-cache-is-bounded-and-expires-aggregates-keep-per-trait-scores-and-their-real-update-time) | The profile cache is bounded and expires; aggregates keep per-trait scores and their real update time | low | standard | Opus | no | WS-18.15 | MVP-301, MVP-307 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-18.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-18-personality-analytics.md#task-ws-1818-analytics-keeps-a-full-retention-window-says-what-period-it-covers-and-stops-cleanly) | Analytics keeps a full retention window, says what period it covers, and stops cleanly | medium | standard | Sonnet | no | - | MVP-111, MVP-232, MVP-233 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
-| [WS-12.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1213-remove-the-unwired-contraindication-engine-and-legacy-detectors-w5) | Remove the unwired contraindication engine and legacy detectors (W5) | medium | safety-critical | Sonnet | no | - | MVP-174 | `todo` |  |
+| [WS-12.13](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1213-remove-the-unwired-contraindication-engine-and-legacy-detectors-w5) | Remove the unwired contraindication engine and legacy detectors (W5) | medium | safety-critical | Sonnet | no | - | MVP-174 | `done` | owner's word 2026-12-31; deleted 2027-01-01, closing review clean, unit suites, containers and live runs green |
 | [WS-12.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-12-safety-detection-lexicon.md#task-ws-1216-caps-and-ttls-for-the-remaining-in-memory-safety-state-w5) | Caps and TTLs for the remaining in-memory safety state (W5) | medium | standard | Sonnet | no | WS-12.15 | MVP-184 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-13.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1318-residual-channel-defects-webhook-push-and-the-stub-auth-shims) | Residual channel defects: webhook, push and the stub auth shims | low | standard | Sonnet | no | WS-13.17 | MVP-288, MVP-289, MVP-291 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
 | [WS-15.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1521-low-severity-cleanup-request-bounds-homework-de-duplication-and-stale-persistence-todos) | Low-severity cleanup: request bounds, homework de-duplication and stale persistence TODOs | low | standard | Sonnet | no | WS-15.20 | MVP-319, MVP-323, MVP-324 | `done` | landed on the session branch with W4, 2026-12-27 (tree 31b6ab6) |
@@ -557,6 +557,7 @@ Tasks that a review, a bug round or the final round added. They count in no numb
 - [WS-13.F10](exec-state/reports/WS-13.F10-report.md): who is paged, who may close an alert, and what the page says
 - [WS-13.F11](exec-state/reports/WS-13.F11-report.md): the public edge of notification-service
 - [WS-13.F12](exec-state/reports/WS-13.F12-report.md): a page on which a clinician acknowledges an alert by its id
+- [WS-13.F13](exec-state/reports/WS-13.F13-report.md): the alert page keeps its answer
 - [WS-14.F1](exec-state/reports/WS-14.F1-report.md): the first password and its link succeed or fail together
 - [WS-14.F2](exec-state/reports/WS-14.F2-report.md): a user change writes only the columns it means to change
 - [WS-14.F3](exec-state/reports/WS-14.F3-report.md): the erasure of an account is repeated after 1 hour and after 23 hours

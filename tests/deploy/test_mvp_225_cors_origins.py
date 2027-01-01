@@ -34,7 +34,7 @@ def test_orchestrator_legacy_names_follow_the_shared_ones(render, profile, hops)
     r = render(profile, overrides={"CORS_ALLOWED_ORIGINS": "https://app.example.test"})
     env = r.services["orchestrator-service"]["environment"]
     assert env["ORCHESTRATOR_CORS_ORIGINS"] == env["CORS_ALLOWED_ORIGINS"] == "https://app.example.test"
-    assert env["ORCHESTRATOR_TRUSTED_PROXY_HOPS"] == env["TRUSTED_PROXY_HOPS"] == hops
+    assert env["TRUSTED_PROXY_HOPS"] == hops
 
 @pytest.mark.parametrize("service", EDGE)
 @pytest.mark.parametrize("environment", ["staging", "production"])

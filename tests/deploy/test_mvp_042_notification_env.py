@@ -251,9 +251,9 @@ def test_oauth_urls_are_required_in_strict_once_google_sign_in_is_on(render, sou
 
 @pytest.mark.parametrize("profile", ["dev", "strict"])
 def test_names_compose_must_not_set_are_registered_but_never_set(render, registry, profile):
-    # RATE_LIMIT_OVERRIDES_JSON loosens the auth limits (test overlay only); SAFETY_ML_EXTRAS_ENABLED is development
-    # only; diagnosis drops a timed-out turn's safety flags today, so its reasoning budget stays the code default
-    names = {"RATE_LIMIT_OVERRIDES_JSON", "SAFETY_ML_EXTRAS_ENABLED", "DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS"}
+    # RATE_LIMIT_OVERRIDES_JSON loosens the auth limits (test overlay only); diagnosis drops a timed-out turn's safety
+    # flags today, so its reasoning budget stays the code default
+    names = {"RATE_LIMIT_OVERRIDES_JSON", "DIAGNOSIS_SERVICE_MAX_REASONING_TIME_MS"}
     assert {v.name for v in registry if v.name in names and v.profiles == ()} == names
     r = render(profile, overrides={n: "set-by-operator" for n in names})
     assert [(s, n) for s in APP_SERVICES for n in names if n in r.services[s]["environment"]] == []

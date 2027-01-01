@@ -1,6 +1,6 @@
 """
 Solace-AI Safety Service - Infrastructure Layer.
-Repository implementations, database clients, and observability.
+Repository implementations and telemetry.
 """
 from .repository import (
     RepositoryError,
@@ -13,20 +13,6 @@ from .repository import (
     SafetyRepositoryFactory,
     get_repository_factory,
     reset_repositories,
-)
-
-from .database import (
-    DatabaseConfig,
-    ContraindicationRuleRecord,
-    ContraindicationRepository,
-    get_contraindication_repository,
-    close_contraindication_repository,
-    # Backward compatibility aliases
-    ContraindicationDBConfig,
-    ContraindicationRuleDTO,
-    ContraindicationDatabase,
-    get_contraindication_db,
-    close_contraindication_db,
 )
 
 from .risk_state_repository import PostgresRiskStateRepository
@@ -53,17 +39,6 @@ __all__ = [
     "get_repository_factory",
     "reset_repositories",
     "PostgresRiskStateRepository",
-    # Database
-    "DatabaseConfig",
-    "ContraindicationRuleRecord",
-    "ContraindicationRepository",
-    "get_contraindication_repository",
-    "close_contraindication_repository",
-    "ContraindicationDBConfig",
-    "ContraindicationRuleDTO",
-    "ContraindicationDatabase",
-    "get_contraindication_db",
-    "close_contraindication_db",
     # Telemetry
     "TelemetryConfig",
     "Telemetry",

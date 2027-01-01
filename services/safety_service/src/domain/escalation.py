@@ -289,8 +289,8 @@ class PostgresEscalationRepository(EscalationRepository):
     process restarts. Schema is provisioned by the Alembic migrations
     ``003_safety_escalations_table`` and ``014_safety``.
 
-    Expects an ``asyncpg.Pool`` wired up at service startup (the safety
-    service lifespan creates the pool from ``DatabaseConfig``).
+    Expects the ``asyncpg.Pool`` of the shared runtime
+    (``ServiceRuntime.pg_pool``), wired up at service startup.
 
     Schema shape (see migration for full DDL):
         escalations (

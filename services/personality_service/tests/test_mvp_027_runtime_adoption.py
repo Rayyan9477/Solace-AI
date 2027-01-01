@@ -10,8 +10,6 @@ from services.personality_service.src import main as personality_main
 from services.personality_service.src.config import reload_config
 from services.personality_service.src.events import ProfileUpdatedEvent, to_kafka_event
 
-UNUSED = ("PERSONALITY_REDIS_PASSWORD", "PERSONALITY_DB_PASSWORD")
-
 
 def test_if01_personality_spec_declares_every_flag_through_w5() -> None:
     spec = personality_main.SPEC
@@ -27,8 +25,6 @@ def test_if01_personality_main_has_no_local_platform_boilerplate() -> None:
 
 def test_mvp_027_config_needs_no_unused_redis_or_db_password(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)  # no .env file can supply the passwords
-    for name in UNUSED:
-        monkeypatch.delenv(name, raising=False)
     config = reload_config()
     assert not hasattr(config, "redis") and not hasattr(config, "database")
 
@@ -42,8 +38,6 @@ def test_mvp_027_service_environment_follows_the_deployment(monkeypatch, tmp_pat
 
 def test_mvp_027_lifespan_boots_without_personality_secrets(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
-    for name in UNUSED:
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(personality_main, "SETTINGS",
                         personality_main.SETTINGS.model_copy(update={"events_enabled": False}))
     with TestClient(personality_main.app) as client:

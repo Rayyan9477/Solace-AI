@@ -11,7 +11,6 @@ from typing import Any
 import httpx
 import pytest
 import redis.asyncio as redis_asyncio
-from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fixtures import (
@@ -31,7 +30,6 @@ from src.domain.service import UserService
 from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
 from src.infrastructure.mfa_repository import InMemoryMFARepository
 from src.infrastructure.password_service import PasswordConfig, PasswordService
-from src.infrastructure.token_service import create_token_service
 from src.mfa import MFAService
 
 LOGIN = "/api/v1/auth/login"
@@ -123,7 +121,6 @@ def _in_memory_state() -> main.ServiceState:
     state = main.ServiceState()
     state.jwt_service = JWTService(JWTConfig(secret_key=SECRET), blacklist=InMemoryTokenBlacklist())
     state.password_service = PasswordService(PasswordConfig())
-    state.token_service = create_token_service(encryption_key=Fernet.generate_key())
     state.user_repository = InMemoryUserRepository()
     state.preferences_repository = InMemoryUserPreferencesRepository()
     state.consent_repository = InMemoryConsentRepository()

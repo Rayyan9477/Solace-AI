@@ -393,7 +393,7 @@ def wall_clock(monkeypatch):
         def now(cls, tz=None):
             return datetime.now(tz) + cls.ahead
 
-    monkeypatch.setattr(cl, "datetime", Stepped)
+    monkeypatch.setattr(cl, "datetime", Stepped, raising=False)  # the module reads no time of day now
     return Stepped
 
 

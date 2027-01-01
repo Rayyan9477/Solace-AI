@@ -353,8 +353,6 @@ def test_secrets_runbook_documents_rotation_and_rekey():
 def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
     text = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
     row = next(line for line in text.splitlines() if line.startswith("|") and "ENCRYPTION_SEARCH_HASH_SALT" in line)
-    for name in ("FERNET_TOKEN_KEY", "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"):
-        assert name in row
     assert "Do not change" in row
 
 

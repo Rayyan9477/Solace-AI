@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2027-01-01 (06:21 UTC): WS-12.13 and the removal half of WS-03.15 done; WS-13.F13 done; both land with the commit of 07:21 UTC
+- WS-12.13 (unused code, settings and packages deleted on the owner's word of 2026-12-31, "Delete them now"), with the removal half of WS-03.15: done. Tests collected 63,725 before and 63,501 after (276 ids out, 52 in; each explained in `reports/WS-12.13-report.md`). Unit suites 55,011 passed; coverage 89.4 and every floor (safety-service floor 78 to 80). Every container group passed; the only red in both runs is `test_mvp_008 [.venv/x]`, a worktree's link. Live strict: crisis 31, journeys 114, phrase recall 1, restart, logs and autoheal 4, all passed. Live dev: crisis 31, journeys 82, phrase recall 1, restart, logs and autoheal 3; the power cut failed there on its first run ever and now runs in strict only (ruling in the ledger). Not run: `tests/clinical/test_screen_text_properties.py` (over an hour); no line in `src/solace_clinical` changed since its last green run.
+- WS-13.F13 (alert page keeps its answer): done (`reports/WS-13.F13-report.md`). RED 1 failed, GREEN 59 passed; notification suite 1890 passed.
+- Rulings: the power cut of `test_w3_restart.py` runs in strict only; no rollback to a release from before WS-12.13 (`docs/runbooks/deploy.md`); the three deleted key names are confirmed by the closing review (20 harness cases).
+- Release: the new user-service image goes together with the new compose files and the secrets file without the three Fernet names.
+- Left for the owner: pull request ("Not yet", 2026-12-31); WS-05.19 on AWS ("Later"; X-01, X-07); X-05 ("Still looking"; needed before launch); X-06. After the launch: X-15 and X-04. No lane is unfinished.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-31 (15:50 UTC): release-gate rehearsal finished; not passed; the one failure was a test fault, fixed in `fff8a3e`
 - Two runs on `a9cbaa4` under production settings, 13 hours: 63,882 tests in each run; 63 skipped (all excused); the same single failure in both, `test_the_results_in_the_release_folder_are_no_file_of_the_release`. The fault was in the test (its sample file was named `code.py`, so Python wrote a `__pycache__` into the sample folder and the test counted it), not in the gate or the product. Fixed in `fff8a3e`; 220 tests of that file pass in a fresh archive of the newer commit.
 - The tool said "REHEARSAL NOT ok" for that reason. No rehearsal has said "ok"; the gate and the rehearsal are not recorded as passed.

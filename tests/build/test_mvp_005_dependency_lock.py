@@ -27,17 +27,16 @@ IMPORT_TO_DIST = {
     "asyncpg": {"asyncpg"}, "sqlalchemy": {"sqlalchemy"}, "alembic": {"alembic"}, "redis": {"redis"},
     "aiokafka": {"aiokafka"}, "cryptography": {"cryptography"}, "jwt": {"pyjwt"},
     "weaviate": {"weaviate-client"}, "bm25s": {"bm25s"}, "langgraph": {"langgraph"},
-    "langchain_core": {"langchain-core"}, "langchain_anthropic": {"langchain-anthropic"},
+    "langchain_core": {"langchain-core"},
     "portkey_ai": {"portkey-ai"}, "email_validator": {"email-validator"}, "argon2": {"argon2-cffi"},
-    "passlib": {"passlib"}, "jinja2": {"jinja2"}, "aiosmtplib": {"aiosmtplib"}, "flashtext": {"flashtext"},
+    "passlib": {"passlib"}, "jinja2": {"jinja2"}, "aiosmtplib": {"aiosmtplib"},
     "opentelemetry": {"opentelemetry-api"}, "prometheus_fastapi_instrumentator": {"prometheus-fastapi-instrumentator"},
     "prometheus_client": {"prometheus-client"}, "typing_extensions": {"typing-extensions"},
     "psycopg": {"psycopg"}, "psycopg_pool": {"psycopg-pool"}, "pyotp": {"pyotp"}, "yaml": {"pyyaml"},
     "boto3": {"boto3"}, "botocore": {"botocore"},  # D-04 Bedrock Converse provider (WS-09)
 }
 EXCLUDED = {  # imported somewhere, deliberately not in any image
-    "torch": "D-16", "transformers": "D-16", "vaderSentiment": "D-16", "spacy": "D-16",
-    "sentence_transformers": "D-16", "clickhouse_connect": "D-19 ClickHouse out of scope",
+    "clickhouse_connect": "D-19 ClickHouse out of scope",
     "google": "push/FCM out of scope", "jose": "Kong out of scope (D-19); dev lock only",
     "aiohttp": "dead path in solace_infrastructure.kafka.schemas (MVP-269)",
 }
@@ -128,7 +127,7 @@ def test_mvp_005_required_runtime_packages_are_locked() -> None:
     for name in ("email-validator", "aiokafka", "langgraph-checkpoint-postgres", "psycopg", "psycopg-pool",
                  "pyotp", "prometheus-client", "alembic", "sqlalchemy", "aiosmtplib", "jinja2", "argon2-cffi",
                  "passlib", "bcrypt", "bm25s", "weaviate-client", "portkey-ai", "uvicorn", "structlog",
-                 "httpx", "cryptography", "pyyaml", "flashtext", "boto3", "botocore",
+                 "httpx", "cryptography", "pyyaml", "boto3", "botocore",
                  "cffi", "pycparser"):  # cffi/pycparser: hashed for WS-03.8's sops tools image (D-07)
         assert name in pins, name
 
@@ -156,6 +155,18 @@ def test_mvp_005_service_requirements_are_unpinned_lock_members(svc: str) -> Non
     for name in _service_names(svc):
         assert name in pins, f"{svc}: {name}"
         assert not name.startswith("pytest"), f"{svc}: test tool {name}"
+
+
+def test_mvp_174_unused_packages_stay_out() -> None:
+    # WS-12.13: no code imports these two. langchain-core stays locked for LangGraph, but safety does not ask for it.
+    gone = {"langchain-anthropic", "flashtext"}
+    for path in (LOCK, DEV_LOCK):
+        assert gone & set(_pins(path)) == set(), path.name
+    assert (gone | {"langchain-core"}) & set(_service_names("safety_service")) == set()
+    entries = (yaml.safe_load(ACCEPTED.read_text(encoding="utf-8")) or {}).get("accepted") or []
+    assert gone & {canonicalize_name(str(e["target"])) for e in entries} == set()
+    # the engines that loaded these are deleted, so the extras file says nothing about guarded imports
+    assert "VADER" not in (ROOT / "services" / "safety_service" / "requirements.txt").read_text(encoding="utf-8")
 
 
 def test_mvp_012_notification_extras_include_email_validator() -> None:
@@ -201,6 +212,19 @@ def test_mvp_005_runtime_imports_resolve_from_lock() -> None:
                         missing.setdefault(top, rel)
     assert unknown == {}, f"map these imports in IMPORT_TO_DIST or EXCLUDED: {unknown}"
     assert missing == {}, f"imported but not locked: {missing}"
+
+
+def test_mvp_005_every_excluded_import_still_has_an_importer() -> None:
+    seen: set[str] = set()
+    for base in RUNTIME_DIRS:
+        for path in (ROOT / base).rglob("*.py"):
+            if "/tests/" in path.relative_to(ROOT).as_posix():
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else (
+                    [node.module] if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module else [])
+                seen.update(n.split(".")[0] for n in names)
+    assert set(EXCLUDED) - seen == set(), "stale EXCLUDED entries"
 
 
 def test_d16_local_interpreter_matches_dev_lock() -> None:

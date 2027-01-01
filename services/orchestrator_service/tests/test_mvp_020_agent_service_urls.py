@@ -156,9 +156,11 @@ def test_mvp_020_dev_and_test_boot_on_the_defaults(monkeypatch, env):
 
 
 def test_orchestrator_clients_use_versioned_provider_prefixes():
-    # moved here from WS-05.7's tests/alignment check (WS-05 request 15): the client module is WS-11's
-    source = pathlib.Path(__file__).resolve().parents[1] / "src" / "infrastructure" / "clients.py"
-    paths = [n.value for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+    # moved here from WS-05.7's tests/alignment check (WS-05 request 15): the agents and the graph nodes name the paths
+    src = pathlib.Path(__file__).resolve().parents[1] / "src"
+    paths = [n.value for package in ("agents", "langgraph") for source in sorted((src / package).glob("*.py"))
+             for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
              if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("/api/")]
-    assert paths, "no /api/ path constants found"
+    providers = {p.split("/")[3] for p in paths}
+    assert providers == {"safety", "therapy", "diagnosis", "memory", "personality"}, "a provider's paths were not found"
     assert [p for p in paths if not re.match(r"^/api/v1/(safety|therapy|diagnosis|memory|personality)/", p)] == []

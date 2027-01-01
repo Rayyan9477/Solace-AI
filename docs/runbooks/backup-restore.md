@@ -282,7 +282,8 @@ there and restore with the new keys, and the old ones among the retired: the las
 
 `--accept-key-mismatch` restores in spite of it. It is for an examination of what can still be read, on another project name as in
 [the drill](#the-drill-every-month). Never start the services on such a database: they would add rows under other keys, and
-the audit trail would no longer verify. A signing key that differs is only reported; no stored data needs it.
+the audit trail would no longer verify. A signing key that differs is only reported; no stored data needs it. The same holds for
+`FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`, which a backup from before WS-12.13 still names.
 
 ### Restore on a new host
 

@@ -26,8 +26,6 @@ from solace_security.service_auth import (
 )
 
 from services.orchestrator_service.src.infrastructure.clients import (
-    BaseServiceClient,
-    ClientConfig,
     CircuitBreaker,
     CircuitState,
     ServiceClientFactory,
@@ -297,44 +295,6 @@ class TestServiceClientFactory:
         assert "safety-service" in health
         assert "memory-service" in health
         assert health["safety-service"]["circuit_state"] == "closed"
-
-
-# ---------------------------------------------------------------------------
-# Auth Header Injection
-# ---------------------------------------------------------------------------
-
-class TestAuthHeaderInjection:
-    """Tests that service clients properly inject auth headers."""
-
-    def test_auth_headers_with_token_manager(self, token_manager):
-        """Client generates auth headers when token manager configured."""
-        config = ClientConfig(base_url="http://localhost:9999")
-        client = BaseServiceClient(
-            config, token_manager=token_manager, service_name="orchestrator-service"
-        )
-        headers = client._get_auth_headers()
-        assert "Authorization" in headers
-        assert headers["Authorization"].startswith("Bearer ")
-        assert headers["X-Service-Name"] == "orchestrator-service"
-
-    def test_no_auth_headers_without_token_manager(self):
-        """Client returns empty headers when no token manager."""
-        config = ClientConfig(base_url="http://localhost:9999")
-        client = BaseServiceClient(config, token_manager=None)
-        headers = client._get_auth_headers()
-        assert headers == {}
-
-    def test_auth_token_validates_round_trip(self, token_manager):
-        """Token from auth headers validates successfully."""
-        config = ClientConfig(base_url="http://localhost:9999")
-        client = BaseServiceClient(
-            config, token_manager=token_manager, service_name="orchestrator-service"
-        )
-        headers = client._get_auth_headers()
-        token = headers["Authorization"].replace("Bearer ", "")
-        result = token_manager.validate_service_token(token)
-        assert result.authenticated is True
-        assert result.service_name == "orchestrator-service"
 
 
 # ---------------------------------------------------------------------------

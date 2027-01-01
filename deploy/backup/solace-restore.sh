@@ -17,7 +17,8 @@
 #                read. Without it the restore refuses: those rows would come back unreadable
 #
 # Every manifest names the keys of its data by their ids, never the keys (deploy/key_ids.py). This host's ids are in
-# /run/solace/key-ids.json. A key that was replaced since then counts while it is among the retired ones.
+# /run/solace/key-ids.json. A key that was replaced since then counts while it is among the retired ones. A manifest from before
+# WS-12.13 also names three keys that protected nothing and that no render writes any more; they are only reported.
 #
 # The WAL comes from the target, then from /wal-spool (finished, but not shipped yet), then from the data directory that
 # --wipe replaces (after a crash its last changes are nowhere else). It is put together and checked before anything is
@@ -153,6 +154,7 @@ missing_keys() { # <backup id>
     ids_of "$file" | while read -r name id; do
         case $name in
             AUTH_PRIVATE_KEY_PEM | SERVICE_TOKEN_PRIVATE_KEY_PEM.*) ;; # signing keys: no stored data needs them
+            FERNET_TOKEN_KEY | FERNET_FIELD_KEY | USER_SERVICE_FIELD_ENCRYPTION_KEY) ;; # deleted unused: nothing was stored under them
             *_RETIRED_KEYS_JSON) ;;                                    # its keys are compared one by one below
             # the data key is made of the master key and its id
             ENCRYPTION_MASTER_KEY) held "$name/$(manifest "$1" encryption_key_id)/$id" || { held "$name/[^/]*/$id" && echo ENCRYPTION_KEY_ID; } || echo "$name" ;;
@@ -719,6 +721,10 @@ signing=$(ids_of "$TARGET/base/$backup_id/manifest.json" | while read -r name id
     case $name in AUTH_PRIVATE_KEY_PEM | SERVICE_TOKEN_PRIVATE_KEY_PEM.*) held "$name $id" || echo "$name" ;; esac
 done | one_line)
 [ -z "$signing" ] || [ -z "$HELD" ] || log "other signing keys than at the time of the backup: $signing. No stored data needs the old ones"
+deleted=$(ids_of "$TARGET/base/$backup_id/manifest.json" | while read -r name id; do
+    case $name in FERNET_TOKEN_KEY | FERNET_FIELD_KEY | USER_SERVICE_FIELD_ENCRYPTION_KEY) echo "$name" ;; esac
+done | one_line)
+[ -z "$deleted" ] || log "the backup names keys that this release no longer has: $deleted. No stored data needs them"
 if [ -n "$wipe" ] && [ -n "$(ls -A "$PGDATA")" ]; then
     keep_local || die "cannot copy the last WAL of the present database to the volume pg_wal_restore (is its disk full?); nothing was changed"
 fi

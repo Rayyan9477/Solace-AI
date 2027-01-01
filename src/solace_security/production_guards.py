@@ -62,7 +62,7 @@ DEFAULT_REQUIRED_IN_STRICT: tuple[str, ...] = (
 #   on 2026-12-24 of the tree and the commits of a shallow clone. Nothing enforces this part: an older or later
 #   literal is not here until someone adds it, and one that fails the floors is refused for the required names only.
 KNOWN_DEV_VALUE_SHA256: frozenset[str] = frozenset({
-    # docker-compose.yml: AUTH_SECRET_KEY, USER_SERVICE_FIELD_ENCRYPTION_KEY, FERNET_TOKEN_KEY, FERNET_FIELD_KEY
+    # docker-compose.yml: AUTH_SECRET_KEY; until WS-12.13 USER_SERVICE_FIELD_ENCRYPTION_KEY, FERNET_TOKEN_KEY, FERNET_FIELD_KEY
     "22c13f659f510f44cc0a2aef9c8f1228a0ec7893e95776658ad91b1cdaeec270",
     "96ee16d96756090c9648d5560c6dc5032fb43ad9d099c4ccffeba53ccdfc0254",
     "f087cee5e6ec2948f57f6da28e56266ae930378f8cb821d3d127030dd3b2c0e0",

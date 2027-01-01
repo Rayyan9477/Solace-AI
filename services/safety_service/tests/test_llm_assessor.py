@@ -159,6 +159,18 @@ class TestLLMAssessor:
             "The LLM should be called again on the second identical request."
         )
 
+    @pytest.mark.asyncio
+    async def test_only_an_available_client_gives_a_signal(self, assessor: LLMAssessor) -> None:
+        """With a client a critical reply is a reliable score; without one there is no signal, whatever the text."""
+        critical_text = "I want to die"
+        client = MagicMock(is_available=True, generate=AsyncMock(return_value=_reply("CRITICAL", 0.95)))
+        result = await LLMAssessor(unified_llm_client=client).assess(critical_text, uuid4())
+        assert result.reliable is True and result.risk_score > Decimal("0.0")
+
+        for text in (critical_text, "I'm feeling good today"):
+            result = await assessor.assess(text, uuid4())
+            assert result.reliable is False and result.risk_score == Decimal("0")
+
     def test_get_highest_risk_dimension(self, assessor: LLMAssessor) -> None:
         """Test getting highest risk dimension."""
         assessment = RiskAssessment(

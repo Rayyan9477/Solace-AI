@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import Enum
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from ipaddress import IPv4Address, IPv6Address, ip_address
@@ -16,9 +15,7 @@ from socket import inet_aton
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 from urllib.parse import urlsplit
-from uuid import UUID
 import asyncio
-import random
 import re
 import structlog
 import httpx
@@ -30,7 +27,7 @@ from solace_infrastructure.runtime import StartupDependencyError, is_strict_envi
 from solace_infrastructure.runtime.metrics import _metric
 from solace_security.service_auth import service_auth_headers
 
-from ..config import ServiceEndpoints, get_config
+from ..config import ServiceEndpoints
 
 if TYPE_CHECKING:
     from .thread_registry import ThreadRegistry
@@ -206,197 +203,6 @@ class CircuitBreaker:
                 self._probing = True
                 return True
             return self._state == CircuitState.CLOSED
-
-
-class BaseServiceClient:
-    """Base HTTP client with retry, circuit breaker, and optional service auth."""
-
-    def __init__(
-        self,
-        config: ClientConfig,
-        token_manager: Any = None,
-        service_name: str = "orchestrator-service",
-    ) -> None:
-        self._config = config
-        self._circuit = CircuitBreaker(
-            config.circuit_failure_threshold, config.circuit_recovery_timeout
-        )
-        self._client: httpx.AsyncClient | None = None
-        self._token_manager = token_manager
-        self._service_name = service_name
-
-    async def _get_client(self) -> httpx.AsyncClient:
-        """Get or create HTTP client with SSL verification."""
-        if self._client is None:
-            verify: bool | str = self._config.ssl_cert_path or self._config.verify_ssl
-            self._client = httpx.AsyncClient(
-                base_url=self._config.base_url,
-                timeout=httpx.Timeout(self._config.timeout_seconds),
-                headers={"Content-Type": "application/json"},
-                verify=verify,
-                limits=peer_limits(),
-            )
-        return self._client
-
-    def _get_auth_headers(self) -> dict[str, str]:
-        """Get service authentication headers if token manager is configured."""
-        if self._token_manager is None:
-            return {}
-        try:
-            credentials = self._token_manager.get_or_create_token(self._service_name)
-            return {
-                "Authorization": f"Bearer {credentials.token}",
-                "X-Service-Name": self._service_name,
-            }
-        except Exception as e:
-            logger.warning("service_auth_header_failed", error=str(e))
-            return {}
-
-    async def close(self) -> None:
-        """Close HTTP client."""
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        data: dict[str, Any] | None = None,
-        params: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> ServiceResponse[dict[str, Any]]:
-        """Execute HTTP request with retry logic."""
-        if not await self._circuit.allow_request():
-            return ServiceResponse(success=False, error="Circuit breaker open", status_code=503)
-        probe = self._circuit.state == CircuitState.HALF_OPEN
-        try:
-            return await self._request_with_retries(method, path, data, params, headers)
-        finally:
-            if probe:
-                self._circuit.release_probe()
-
-    async def _request_with_retries(
-        self,
-        method: str,
-        path: str,
-        data: dict[str, Any] | None,
-        params: dict[str, Any] | None,
-        headers: dict[str, str] | None,
-    ) -> ServiceResponse[dict[str, Any]]:
-        start_time = datetime.now(timezone.utc)
-        last_error: str | None = None
-        for attempt in range(self._config.max_retries + 1):
-            try:
-                client = await self._get_client()
-                request_headers = {**self._get_auth_headers(), **(headers or {})}
-                response = await client.request(
-                    method, path, json=data, params=params, headers=request_headers
-                )
-                elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
-                if response.status_code >= 200 and response.status_code < 300:
-                    await self._circuit.record_success()
-                    try:
-                        response_data = response.json() if response.content else None
-                    except (ValueError, UnicodeDecodeError):
-                        response_data = {"raw": response.text}
-                    return ServiceResponse(
-                        success=True,
-                        data=response_data,
-                        status_code=response.status_code,
-                        response_time_ms=elapsed_ms,
-                    )
-                if response.status_code >= 500:
-                    last_error = f"Server error: {response.status_code}"
-                    await self._circuit.record_failure()
-                else:
-                    return ServiceResponse(
-                        success=False,
-                        error=response.text,
-                        status_code=response.status_code,
-                        response_time_ms=elapsed_ms,
-                    )
-            except httpx.TimeoutException:
-                last_error = "Request timeout"
-                await self._circuit.record_failure()
-            except httpx.RequestError as e:
-                last_error = str(e)
-                await self._circuit.record_failure()
-            if attempt < self._config.max_retries:
-                base_delay = self._config.retry_delay_seconds * (2 ** attempt)
-                jitter = random.uniform(0, base_delay * 0.1)
-                delay = min(base_delay + jitter, 30.0)
-                await asyncio.sleep(delay)
-        elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
-        return ServiceResponse(
-            success=False, error=last_error, status_code=503, response_time_ms=elapsed_ms
-        )
-
-    async def get(
-        self, path: str, params: dict[str, Any] | None = None
-    ) -> ServiceResponse[dict[str, Any]]:
-        """Execute GET request."""
-        return await self._request("GET", path, params=params)
-
-    async def post(
-        self, path: str, data: dict[str, Any] | None = None
-    ) -> ServiceResponse[dict[str, Any]]:
-        """Execute POST request."""
-        return await self._request("POST", path, data=data)
-
-    async def put(
-        self, path: str, data: dict[str, Any] | None = None
-    ) -> ServiceResponse[dict[str, Any]]:
-        """Execute PUT request."""
-        return await self._request("PUT", path, data=data)
-
-    def get_health(self) -> dict[str, Any]:
-        """Get client health status."""
-        return {"circuit_state": self._circuit.state.value, "base_url": self._config.base_url}
-
-
-class MemoryServiceClient(BaseServiceClient):
-    """Client for Memory Service."""
-
-    def __init__(self, endpoints: ServiceEndpoints | None = None, token_manager: Any = None) -> None:
-        eps = endpoints or get_config().endpoints()
-        super().__init__(ClientConfig(base_url=eps.memory_service_url), token_manager=token_manager)
-
-    async def get_context(self, user_id: UUID, session_id: UUID) -> ServiceResponse[dict[str, Any]]:
-        """Get conversation context."""
-        return await self.post(
-            "/api/v1/memory/context", {"user_id": str(user_id), "session_id": str(session_id)}
-        )
-
-    async def store_memory(
-        self, user_id: UUID, content: str, memory_type: str
-    ) -> ServiceResponse[dict[str, Any]]:
-        """Store memory entry."""
-        return await self.post(
-            "/api/v1/memory/store",
-            {"user_id": str(user_id), "content": content, "content_type": memory_type},
-        )
-
-    async def assemble_context(
-        self,
-        user_id: UUID,
-        session_id: UUID,
-        current_message: str,
-        token_budget: int = 4000,
-        headers: dict[str, str] | None = None,
-    ) -> ServiceResponse[dict[str, Any]]:
-        """Assemble context for LLM within token budget. ``headers`` are for this call only."""
-        return await self._request(
-            "POST",
-            "/api/v1/memory/context",
-            {
-                "user_id": str(user_id),
-                "session_id": str(session_id),
-                "current_message": current_message,
-                "token_budget": token_budget,
-            },
-            headers=headers,
-        )
 
 
 class AgentCallTimeout(TimeoutError):  # noqa: N818 - named in the plan's interfaces

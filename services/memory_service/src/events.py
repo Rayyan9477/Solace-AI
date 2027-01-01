@@ -19,7 +19,6 @@ from solace_events.consumer import EventConsumer
 logger = structlog.get_logger(__name__)
 
 MEMORY_TOPIC = "solace.memory"
-MEMORY_DLQ_TOPIC = "solace.memory.dlq"
 
 
 class MemoryStoredEvent(BaseEvent):

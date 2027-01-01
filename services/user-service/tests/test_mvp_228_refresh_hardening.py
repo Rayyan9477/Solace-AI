@@ -19,7 +19,7 @@ from identity_testkit import (
 )
 
 from solace_security.auth import InMemoryTokenBlacklist
-from src.auth import AuthenticationService, RedisSessionManager, SessionConfig, SessionManager
+from src.auth import RedisSessionManager, SessionConfig, SessionManager
 from src.domain.entities import User
 from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure import jwt_service as local_jwt
@@ -379,26 +379,6 @@ async def test_mvp_214_a_failed_extension_is_503_and_the_token_stays_good(monkey
             outage.setattr(state.session_manager, "update_activity", _down)
             assert _error(await _refresh(c, tokens)) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
         assert (await _refresh(c, tokens)).status_code == 200
-
-
-@pytest.mark.parametrize("operation", ["refresh_tokens", "validate_token"])
-async def test_mvp_214_the_authentication_service_heeds_a_session_that_ended_meanwhile(operation, monkeypatch):
-    app, state = build_identity_app()
-    user = await seed_user(state)
-    session = await state.session_manager.create_session(user)
-    pair = state.jwt_service.generate_token_pair(user.user_id, user.email, "user", session_id=session.session_id)
-    service = AuthenticationService(state.session_manager, state.jwt_service)
-    check = state.session_manager.validate_session
-
-    async def logout_after_the_check(session_id):
-        live = await check(session_id)
-        await state.session_manager.revoke_session(session_id)
-        return live
-
-    monkeypatch.setattr(state.session_manager, "validate_session", logout_after_the_check)
-    token = pair.refresh_token if operation == "refresh_tokens" else pair.access_token
-    result = await getattr(service, operation)(token)
-    assert result.error_code == "SESSION_EXPIRED"
 
 
 # --- Hand-off of WS-08.2: a migration that cannot be stored ---

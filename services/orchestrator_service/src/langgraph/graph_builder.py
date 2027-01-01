@@ -129,12 +129,6 @@ def _import_agent_nodes() -> dict[str, Any]:
 class GraphBuilderSettings(BaseSettings):
     """Configuration for the graph builder."""
     enable_checkpointing: bool = Field(default=True)
-    enable_safety_precheck: bool = Field(default=True)
-    enable_safety_postcheck: bool = Field(default=True)
-    enable_parallel_processing: bool = Field(default=True)
-    max_iterations: int = Field(default=10, ge=1, le=50)
-    safety_timeout_ms: int = Field(default=5000)
-    agent_timeout_ms: int = Field(default=30000)
     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_GRAPH_", env_file=".env", extra="ignore")
 
 

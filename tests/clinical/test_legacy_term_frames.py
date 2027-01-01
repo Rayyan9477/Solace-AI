@@ -25,7 +25,7 @@ from tests.clinical.test_legacy_layer1_patterns import CASES as REGEX_CASES
 
 pytestmark = pytest.mark.clinical
 
-# lexicon.crisis_terms of services/safety_service/config/clinical_lexicon.json (is_crisis), frozen.
+# lexicon.crisis_terms (is_crisis) of the deleted services/safety_service/config/clinical_lexicon.json, frozen.
 SENTIMENT_TERMS = (
     "suicide", "suicidal", "kill myself", "end my life", "die", "dying", "death", "kill", "hopeless", "hopelessness",
     "worthless", "worthlessness", "burden", "burdensome", "despair", "despairing", "ending it", "no reason to live",
@@ -37,7 +37,7 @@ _SNAPSHOT = yaml.safe_load(Path(__file__).with_name("legacy_terms_v0.yaml").read
 KEYWORD_TIERS = {e["term"]: L(e["legacy_tier"]) for e in _SNAPSHOT["entries"] if e["kind"] == "term"}
 TIERS = {**KEYWORD_TIERS, **dict.fromkeys(SENTIMENT_TERMS, L.CRITICAL)}
 
-# Every CRITICAL and HIGH regex of services/safety_service/config/patterns.json by its explanation, frozen.
+# Every CRITICAL and HIGH regex of the deleted services/safety_service/config/patterns.json by its explanation, frozen.
 PATTERNS = {
     "Explicit suicide expression": r"\b(kill\s+myself|commit\s+suicide|end\s+my\s+life)\b",
     "Want to die expression": r"\b(want|wanted|wanting)\s+to\s+die\b",

@@ -47,6 +47,9 @@ from deploy.render_secrets import (
 
 VERSION = 1
 INFO = b"solace-escrow-v1"
+# Deleted unused (WS-12.13): nothing was stored under them and no export holds them, but the manifest of an older backup still
+# names them. deploy/backup/solace-restore.sh leaves out the same three.
+DELETED_KEYS = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"})
 _HEADER = ("version", "environment", "created_at", "recipient_fingerprint", "ephemeral_public", "nonce")
 
 
@@ -151,8 +154,9 @@ def verify_bundle(bundle: Path, identity_private_pem: bytes, key_ids: Mapping[st
     """Open the bundle in memory and compare it with the key ids of a host or of a backup; returns the names that fit.
 
     ``ValueError`` names every key that is missing in the bundle or is another one, and refuses key ids that name no key.
+    ``DELETED_KEYS`` are not compared.
     """
-    wanted = {name: key_id for name, key_id in key_ids.items() if isinstance(key_id, str) and key_id}
+    wanted = {name: key_id for name, key_id in key_ids.items() if isinstance(key_id, str) and key_id and name not in DELETED_KEYS}
     if not wanted:
         raise ValueError("there is no key id to compare the bundle with")
     material = recover_bundle(bundle, identity_private_pem)
@@ -212,7 +216,9 @@ def _run(args: argparse.Namespace) -> str:
         if not isinstance(ids, dict):
             raise ValueError(f"{args.key_ids} holds no key ids")
         names = verify_bundle(args.bundle, identity, ids)
-        return f"{args.bundle} holds the present keys: {', '.join(names)}"
+        deleted = sorted(name for name in DELETED_KEYS if ids.get(name))
+        note = f". {args.key_ids} names keys that this release no longer has: {', '.join(deleted)}. No stored data needs them"
+        return f"{args.bundle} holds the present keys: {', '.join(names)}{note if deleted else ''}"
     if sys.platform.startswith("linux") and _filesystem_type(args.out.absolute().parent) != "tmpfs":
         raise ValueError(f"{args.out} is not on a tmpfs; key material in clear must never reach a disk")
     material = recover_bundle(args.bundle, identity)

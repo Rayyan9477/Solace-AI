@@ -3,7 +3,6 @@ import ast
 from pathlib import Path
 
 import pytest
-import services.safety_service.src.infrastructure.database as db
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -56,17 +55,3 @@ def test_mvp_271_safety_never_calls_create_pool():
     offenders = [f"{py.relative_to(SRC)}:{n}" for py in SRC.rglob("*.py")
                  for n in _offenders(py.read_text(encoding="utf-8"))]
     assert offenders == []
-
-class _Pool:
-    closed = False
-    async def close(self): self.closed = True
-
-async def test_mvp_271_repository_adopts_the_injected_pool(monkeypatch):
-    async def _forbidden(*args, **kwargs): raise AssertionError("private pool opened")
-    monkeypatch.setattr(db.asyncpg, "create_pool", _forbidden, raising=False)
-    pool = _Pool()
-    repo = db.ContraindicationRepository(pool=pool)
-    assert await repo.connect() is True and repo.is_connected
-    await repo.disconnect()
-    assert pool.closed is False and repo.is_connected is False
-    assert await db.ContraindicationRepository().connect() is False

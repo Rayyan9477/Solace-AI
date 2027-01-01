@@ -25,14 +25,11 @@ from src.infrastructure.jwt_service import (
 from src.infrastructure.mfa_repository import InMemoryMFARepository
 from src.infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository
 from src.infrastructure.password_service import PasswordService, PasswordConfig
-from src.infrastructure.token_service import create_token_service
-from src.infrastructure.encryption_service import create_encryption_service
 from src.domain.service import UserService
 from src.mfa import MFAService
 from src.password_reset import InMemoryPasswordResetTokenStore
 from src.auth import (
-    AuthenticationService, InMemoryFailureCounter, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
-    StepUpGuard,
+    InMemoryFailureCounter, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker, StepUpGuard,
 )
 
 from fixtures import (
@@ -56,11 +53,6 @@ def _build_test_app() -> FastAPI:
         blacklist = InMemoryTokenBlacklist()
         state.jwt_service = JWTService(jwt_config, blacklist=blacklist)
         state.password_service = PasswordService(PasswordConfig())
-
-        from cryptography.fernet import Fernet
-        _key = Fernet.generate_key()
-        state.token_service = create_token_service(encryption_key=_key)
-        state.encryption_service = create_encryption_service(encryption_key=_key)
 
         # Repositories (in-memory)
         state.user_repository = InMemoryUserRepository()
@@ -86,11 +78,6 @@ def _build_test_app() -> FastAPI:
         state.password_reset_store = InMemoryPasswordResetTokenStore()
         state.oauth_account_repository = InMemoryOAuthAccountRepository()
         state.mfa_service = MFAService(InMemoryMFARepository())
-        state.auth_service = AuthenticationService(
-            session_manager=state.session_manager,
-            jwt_service=state.jwt_service,
-            password_service=state.password_service,
-        )
 
         state.initialized = True
         app.state.service = state

@@ -1,4 +1,4 @@
-"""WS-15.F7: what a strict start of the therapy service refuses, and what it says of a setting that nobody reads.
+"""WS-15.F7: what a strict start of the therapy service refuses, and that only EVENTS_ENABLED switches its events.
 
 Strict is a service whose own environment or whose bare ``ENVIRONMENT`` is staging or production.
 """
@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import fakeredis.aioredis
 import pytest
 from fastapi import FastAPI
-from structlog.testing import capture_logs
 
 from services.shared.infrastructure import UnifiedLLMClient
 from services.therapy_service.src import main
@@ -90,8 +89,8 @@ def test_the_old_flag_switches_no_events_off(monkeypatch, value) -> None:
     assert main.TherapyServiceAppSettings().events_enabled is False
 
 
-async def _start(monkeypatch) -> list[dict]:
-    """Run the lifespan without its parts; returns what it logs."""
+async def _start(monkeypatch) -> None:
+    """Run the lifespan without its parts."""
     @asynccontextmanager
     async def _bracket(app, spec):
         yield fake_runtime()
@@ -105,29 +104,8 @@ async def _start(monkeypatch) -> list[dict]:
     monkeypatch.setattr(main, "service_runtime", _bracket)
     monkeypatch.setattr(main, "build_therapy_components", _components)
     monkeypatch.setattr(event_bridge, "initialize_event_bridge", _bridge)
-    with capture_logs() as logs:
-        async with main.lifespan(FastAPI()):
-            pass
-    return logs
-
-
-@each_strict
-@pytest.mark.parametrize("value", ["true", "false", ""])
-async def test_a_strict_start_says_that_the_old_flag_is_still_set(monkeypatch, environment, own, bare, value) -> None:
-    """It is no reason to refuse the start: the compose file still sets it (WS-12.13)."""
-    environment(own, bare)
-    monkeypatch.setenv(FLAG, value)
-    [entry] = [e for e in await _start(monkeypatch) if e["event"] == "therapy_ignores_setting"]
-    assert (entry["log_level"], entry["variable"]) == ("warning", FLAG) and "EVENTS_ENABLED" in entry["hint"]
-
-
-@pytest.mark.parametrize(("own", "bare", "is_set"), [("production", "production", False), ("development", "test", True)])
-async def test_nothing_is_said_without_the_flag_or_outside_strict(monkeypatch, environment, own, bare, is_set) -> None:
-    environment(own, bare)
-    monkeypatch.delenv(FLAG, raising=False)
-    if is_set:
-        monkeypatch.setenv(FLAG, "true")
-    assert "therapy_ignores_setting" not in {e["event"] for e in await _start(monkeypatch)}
+    async with main.lifespan(FastAPI()):
+        pass
 
 
 async def test_events_cannot_be_disabled_under_a_strict_bare_environment(monkeypatch, environment) -> None:

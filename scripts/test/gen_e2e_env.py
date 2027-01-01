@@ -38,9 +38,7 @@ Format rules (a registry secret without one stops the run with ``no format rule 
 
     hex32      ENCRYPTION_MASTER_KEY, ENCRYPTION_SEARCH_HASH_SALT, AUDIT_HMAC_KEY        secrets.token_hex(32)
     urlsafe32  AUTH_SECRET_KEY, USER_SERVICE_JWT_SECRET_KEY, every *_PASSWORD, WEAVIATE_API_KEY,
-               GOOGLE_OAUTH_CLIENT_SECRET, BACKUP_ENCRYPTION_KEY,
-               USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
-    fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
+               GOOGLE_OAUTH_CLIENT_SECRET, BACKUP_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME    secrets.token_urlsafe(32)
     bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
     pem        AUTH_PRIVATE_KEY_PEM and every SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>    an RSA key, with real line breaks
     derived    every source whose registry row has a ``derive``                          deploy.env.registry.derive_value
@@ -81,7 +79,6 @@ the code.
 from __future__ import annotations
 
 import argparse
-import base64
 import csv
 import io
 import os
@@ -130,10 +127,8 @@ SECRET_MODE: Final = 0o644
 HEX32: Final = frozenset({"ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY"})
 URLSAFE32: Final = frozenset({
     "AUTH_SECRET_KEY", "USER_SERVICE_JWT_SECRET_KEY", "WEAVIATE_API_KEY",
-    "GOOGLE_OAUTH_CLIENT_SECRET", "BACKUP_ENCRYPTION_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY",
-    "EMAIL_SMTP_USERNAME",
+    "GOOGLE_OAUTH_CLIENT_SECRET", "BACKUP_ENCRYPTION_KEY", "EMAIL_SMTP_USERNAME",
 })
-FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
 BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
 LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
 UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "SMS_AUTH_TOKEN",
@@ -167,8 +162,6 @@ def rule_for(name: str) -> str | None:
     """The format rule for a secret source name, or None when there is none."""
     if name in HEX32:
         return "hex32"
-    if name in FERNET:
-        return "fernet"
     if name in BCRYPT:
         return "bcrypt"
     if name in LITERALS:
@@ -187,8 +180,6 @@ def _generate(rule: str, name: str, values: dict[str, str]) -> str | None:
         return secrets.token_hex(32)
     if rule == "urlsafe32":
         return secrets.token_urlsafe(32)
-    if rule == "fernet":
-        return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
     if rule == "bcrypt":
         import bcrypt
 

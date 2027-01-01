@@ -1,27 +1,11 @@
 """
 Solace-AI Safety Service - ML Components.
-Machine learning components for crisis detection, sentiment analysis, pattern matching, and contraindication checking.
+The LLM signal of the crisis detector. The word list is the shared package ``solace_clinical``.
 """
-from .keyword_detector import KeywordDetector, KeywordMatch, KeywordDetectorConfig
-from .sentiment_analyzer import SentimentAnalyzer, SentimentResult, SentimentAnalyzerConfig
-from .pattern_matcher import PatternMatcher, PatternMatch, PatternMatcherConfig
 from .llm_assessor import LLMAssessor, RiskAssessment, LLMAssessorConfig
-from .contraindication import ContraindicationChecker, ContraindicationResult, ContraindicationConfig
 
 __all__ = [
-    "KeywordDetector",
-    "KeywordMatch",
-    "KeywordDetectorConfig",
-    "SentimentAnalyzer",
-    "SentimentResult",
-    "SentimentAnalyzerConfig",
-    "PatternMatcher",
-    "PatternMatch",
-    "PatternMatcherConfig",
     "LLMAssessor",
     "RiskAssessment",
     "LLMAssessorConfig",
-    "ContraindicationChecker",
-    "ContraindicationResult",
-    "ContraindicationConfig",
 ]

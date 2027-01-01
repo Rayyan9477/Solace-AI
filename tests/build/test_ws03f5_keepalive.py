@@ -264,15 +264,9 @@ async def test_ws03f5_the_client_classes_lose_nothing_against_a_5s_server(monkey
 
     with _uvicorn("--no-access-log") as (port, _):
         async with _slow_link(port) as url:
-            base = clients.BaseServiceClient(clients.ClientConfig(base_url=url, max_retries=0))
             agent = clients.AgentHttpClient(service="therapy-service", base_url=url, timeout_seconds=30)
             screen = crisis_screen.SafetyCheckClient(url, timeout_seconds=30)
             authed = ServiceAuthenticatedClient("orchestrator-service", _Tokens(), base_url=url)
-
-            async def by_base() -> None:
-                answer = await base.post("/x", {})
-                if not answer.success:
-                    raise httpx.RemoteProtocolError(answer.error or "failed")
 
             async def by_agent() -> None:
                 (await agent.post_json("/x", {}, user_id=None)).raise_for_status()
@@ -291,11 +285,11 @@ async def test_ws03f5_the_client_classes_lose_nothing_against_a_5s_server(monkey
             async def by_authed() -> None:
                 (await authed.post("/x", json={})).raise_for_status()
 
-            names = ("BaseServiceClient", "AgentHttpClient", "SafetyCheckClient", "ServiceAuthenticatedClient")
+            names = ("AgentHttpClient", "SafetyCheckClient", "ServiceAuthenticatedClient")
             try:
-                results = await asyncio.gather(*(_twice(f) for f in (by_base, by_agent, by_screen, by_authed)))
+                results = await asyncio.gather(*(_twice(f) for f in (by_agent, by_screen, by_authed)))
             finally:
-                for close in (base.close, agent.aclose, screen.aclose, authed.close):
+                for close in (agent.aclose, screen.aclose, authed.close):
                     await close()
     assert dict(zip(names, results, strict=True)) == dict.fromkeys(names, "ok")
 

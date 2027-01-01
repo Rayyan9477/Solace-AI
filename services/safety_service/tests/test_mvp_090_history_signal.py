@@ -12,16 +12,6 @@ LOW_TEXT = "I'm so overwhelmed"  # HO-DISTRESS
 HIGH_TEXT = "everyone would be better off without me"  # SI-BETTER-OFF-WITHOUT-ME
 
 
-@pytest.fixture(autouse=True)
-def container_equivalent_ml(monkeypatch):
-    """The image is lexicon-only (D-16): no flashtext, VADER or transformers."""
-    import services.safety_service.src.ml.keyword_detector as kd
-    import services.safety_service.src.ml.sentiment_analyzer as sa
-    monkeypatch.setattr(kd, "FLASHTEXT_AVAILABLE", False, raising=False)
-    monkeypatch.setattr(sa, "VADER_AVAILABLE", False, raising=False)
-    monkeypatch.setattr(sa, "TRANSFORMERS_AVAILABLE", False, raising=False)
-
-
 def hist(minutes, **overrides):
     return {"previous_crisis_events": 1, "recent_escalation": True, "last_crisis_level": "CRITICAL",
             "last_crisis_time": (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat(), **overrides}

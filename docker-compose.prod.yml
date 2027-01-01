@@ -142,7 +142,6 @@ x-secret-mounts:
   - &s-audit-retired {source: AUDIT_HMAC_RETIRED_KEYS_JSON, target: /run/secrets/AUDIT_HMAC_RETIRED_KEYS_JSON}
   - &s-pg-app {source: POSTGRES_PASSWORD, target: /run/secrets/POSTGRES_PASSWORD}
   - &s-redis-url {source: REDIS_URL, target: /run/secrets/REDIS_URL}
-  - &s-redis {source: REDIS_PASSWORD, target: /run/secrets/REDIS_PASSWORD}
   - &strict-environment-mount
     source: strict-environment-${ENVIRONMENT:?ENVIRONMENT must be set}
     target: /run/solace/strict-environment
@@ -194,7 +193,6 @@ services:
       # P2-12: Caddy appends exactly one X-Forwarded-For hop. With hops=0 the orchestrator
       # keys every anonymous request on Caddy's internal IP (one shared rate-limit bucket).
       TRUSTED_PROXY_HOPS: "1"
-      ORCHESTRATOR_TRUSTED_PROXY_HOPS: "1"
       # MVP-225: an edge service refuses to start in strict without explicit origins (no dev default).
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
@@ -275,7 +273,7 @@ services:
       DIAGNOSIS_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
     configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
                         {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
-                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
@@ -297,7 +295,7 @@ services:
       THERAPY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
     configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
                         {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
-                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
@@ -335,7 +333,7 @@ services:
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
     configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
                         {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
-                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
                         *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
     <<: [*default-restart, *strict-db-client]
@@ -599,12 +597,6 @@ configs:
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUDIT_HMAC_KEY
   AUDIT_HMAC_RETIRED_KEYS_JSON: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUDIT_HMAC_RETIRED_KEYS_JSON
-  FERNET_TOKEN_KEY: !override
-    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/FERNET_TOKEN_KEY
-  FERNET_FIELD_KEY: !override
-    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/FERNET_FIELD_KEY
-  USER_SERVICE_FIELD_ENCRYPTION_KEY: !override
-    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/USER_SERVICE_FIELD_ENCRYPTION_KEY
   POSTGRES_PASSWORD: !override
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_PASSWORD
   POSTGRES_SUPERUSER_PASSWORD: !override

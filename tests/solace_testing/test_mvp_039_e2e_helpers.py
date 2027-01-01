@@ -343,9 +343,9 @@ def test_mvp_039_secret_value_reads_the_run_whatever_form_it_has(tmp_path):
         for name, value in _SECRET_VALUES.items():
             assert e2e.Stack.secret_exists(stack(run_dir), name)
             assert e2e.Stack.secret_value(stack(run_dir), name) == value
-        assert not e2e.Stack.secret_exists(stack(run_dir), "FERNET_TOKEN_KEY")
-        with pytest.raises(KeyError, match="FERNET_TOKEN_KEY"):
-            e2e.Stack.secret_value(stack(run_dir), "FERNET_TOKEN_KEY")
+        assert not e2e.Stack.secret_exists(stack(run_dir), "BACKUP_ENCRYPTION_KEY")
+        with pytest.raises(KeyError, match="BACKUP_ENCRYPTION_KEY"):
+            e2e.Stack.secret_value(stack(run_dir), "BACKUP_ENCRYPTION_KEY")
     for name in ("../e2e.env", "e2e-ca.crt", "/etc/hostname"):   # a secret name, never a path
         assert not e2e.Stack.secret_exists(stack(strict), name)
 

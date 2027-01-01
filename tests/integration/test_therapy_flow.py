@@ -156,11 +156,7 @@ class TestTherapyFlowEndToEnd:
             GraphBuilderSettings,
         )
 
-        settings = GraphBuilderSettings(
-            enable_checkpointing=False,
-            enable_safety_precheck=True,
-            enable_safety_postcheck=True,
-        )
+        settings = GraphBuilderSettings(enable_checkpointing=False)
         builder = OrchestratorGraphBuilder(settings=settings)
         builder.build()
         builder.compile()

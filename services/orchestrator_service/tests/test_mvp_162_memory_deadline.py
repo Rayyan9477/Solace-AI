@@ -150,12 +150,12 @@ async def test_mvp_162_a_probe_without_a_result_lets_the_next_one_in():
 
 
 @pytest.mark.asyncio
-async def test_mvp_162_the_old_client_gives_its_probe_back_after_a_4xx(monkeypatch):
+async def test_mvp_162_a_probe_that_gets_a_4xx_lets_the_next_call_in(monkeypatch):
     status = [503, 404, 200]
 
     async def answer(req):
         return httpx.Response(status.pop(0), json={})
     _served(monkeypatch, answer)
-    client = cl.BaseServiceClient(cl.ClientConfig(base_url="http://memory-service:8005", max_retries=0,
-                                                  circuit_failure_threshold=1, circuit_recovery_timeout=0))
-    assert [(await client.post("/x")).status_code for _ in range(3)] == [503, 404, 200]
+    client = cl.AgentHttpClient(service="memory-service", base_url="http://memory-service:8005", timeout_seconds=1.0)
+    client._breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0)
+    assert [(await client.post_json("/x", {}, user_id=USER)).status_code for _ in range(3)] == [503, 404, 200]

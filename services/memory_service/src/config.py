@@ -74,7 +74,6 @@ class WeaviateConfig(BaseSettings):
 class KafkaConfig(BaseSettings):
     """Kafka event bus configuration."""
     bootstrap_servers: str = Field(default="localhost:9092")
-    topic_prefix: str = Field(default="solace.")
     group_id: str = Field(default="memory-service")
     auto_offset_reset: str = Field(default="earliest")
     enable_auto_commit: bool = Field(default=True)

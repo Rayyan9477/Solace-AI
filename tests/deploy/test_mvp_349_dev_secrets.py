@@ -393,12 +393,10 @@ def test_generator_writes_every_secret_and_two_runs_differ(tmp_path, registry):
 
 def test_generated_values_are_usable(tmp_path):
     import bcrypt
-    from cryptography.fernet import Fernet
     _generate(tmp_path)
     v = _read(tmp_path)
     assert bcrypt.checkpw(v["BASIC_AUTH_PASSWORD"].encode(), v["BASIC_AUTH_HASH"].encode())
     assert re.fullmatch(r"[0-9a-f]{64}", v["ENCRYPTION_MASTER_KEY"])
-    Fernet(v["FERNET_TOKEN_KEY"].encode()), Fernet(v["FERNET_FIELD_KEY"].encode())
     assert re.fullmatch(r"[A-Za-z0-9_-]{24,}", v["REDIS_PASSWORD"])
     assert v["REDIS_URL"] == f"redis://:{v['REDIS_PASSWORD']}@redis:6379/0"
     assert f":{v['POSTGRES_MIGRATOR_PASSWORD']}@" in v["DATABASE_URL"]

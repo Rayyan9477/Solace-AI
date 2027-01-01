@@ -16,13 +16,11 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 import structlog
-from fastapi import FastAPI
 from fixtures import (
     InMemoryConsentRepository,
     InMemoryUserPreferencesRepository,
     InMemoryUserRepository,
 )
-from runtime_fakes import fake_runtime
 
 from scripts import provision_clinician as cli
 from solace_infrastructure.database import ConnectionPoolManager
@@ -130,25 +128,11 @@ def test_mvp_218_no_fernet_field_exemption_remains() -> None:
     import src.main as main
 
     text = pathlib.Path(main.__file__).read_text(encoding="utf-8")
-    assert "FERNET_FIELD_KEY" not in text and "REV-12" not in text and "create_encryption_service" not in text
+    assert "FERNET" not in text and "REV-12" not in text and "create_encryption_service" not in text
     assert "field_encryption_key" not in config.UserServiceSettings.model_fields
 
 
 # --- Beyond the brief's block ---
-
-
-@pytest.mark.asyncio
-async def test_mvp_218_the_service_starts_without_the_two_fernet_field_names(monkeypatch) -> None:
-    import src.main as main
-
-    monkeypatch.delenv("FERNET_FIELD_KEY", raising=False)
-    monkeypatch.delenv("USER_SERVICE_FIELD_ENCRYPTION_KEY", raising=False)
-    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
-    assert state.initialized and state.token_service is not None
-
-    monkeypatch.delenv("FERNET_TOKEN_KEY")
-    with pytest.raises(RuntimeError, match="FERNET_TOKEN_KEY"):
-        await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
 
 
 @pytest.mark.asyncio
@@ -304,11 +288,11 @@ async def test_mvp_218_unreadable_clinicians_and_a_missing_patient_are_not_an_em
 @pytest.mark.parametrize("error", [PHIDecryptError("unreadable"), PHIConfigError("no key")], ids=["row", "codec"])
 async def test_mvp_218_the_admin_roster_does_not_show_an_unreadable_one_as_empty(error) -> None:
     class _Unreadable(InMemoryUserRepository):
-        async def find_on_call_clinicians(self):
+        async def list_on_call_roster(self):
             raise error
 
     with pytest.raises(type(error)):
-        await _service(_Unreadable()).get_on_call_clinicians()
+        await _service(_Unreadable()).get_on_call_roster()
 
 
 # --- The provisioning CLI has no runtime, so it checks the codec itself ---

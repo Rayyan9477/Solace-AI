@@ -5,7 +5,7 @@ Production-ready user management microservice following Clean Architecture princ
 
 Architecture:
     - Domain Layer: Core business logic (entities, value objects, domain services)
-    - Infrastructure Layer: External dependencies (JWT, password, tokens, encryption)
+    - Infrastructure Layer: External dependencies (JWT, password)
 
 Usage:
     # Domain layer
@@ -14,7 +14,6 @@ Usage:
 
     # Infrastructure layer
     from src.infrastructure import create_jwt_service, create_password_service
-    from src.infrastructure import create_token_service, create_encryption_service
 
     # Configuration
     from src.config import UserServiceSettings

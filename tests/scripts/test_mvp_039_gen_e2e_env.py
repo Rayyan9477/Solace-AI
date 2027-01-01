@@ -1,7 +1,6 @@
 """python -m scripts.test.gen_e2e_env: per-run E2E secrets (MVP-039, WS-05.4; extended by WS-05.13)."""
 from __future__ import annotations
 
-import base64
 import json
 import re
 import subprocess
@@ -15,7 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 REGISTRY = """
 - {name: AUTH_SECRET_KEY, services: [user-service], secret: true, required_in_strict: true, dev_default: null, notes: "", retired: false}
 - {name: ENCRYPTION_MASTER_KEY, services: [user-service], secret: true, required_in_strict: true, dev_default: null, notes: "", retired: false}
-- {name: FERNET_FIELD_KEY, services: [user-service], secret: true, required_in_strict: true, dev_default: null, notes: "", retired: false}
+- {name: BACKUP_ENCRYPTION_KEY, services: [user-service], secret: true, required_in_strict: true, dev_default: null, notes: "", retired: false}
 - {name: BASIC_AUTH_HASH, services: [caddy], secret: true, required_in_strict: true, dev_default: null, notes: "", retired: false}
 - {name: ORCHESTRATOR_TURN_TIMEOUT_SECONDS, services: [orchestrator-service], secret: false, required_in_strict: false, dev_default: "20", notes: "", retired: false}
 """
@@ -43,9 +42,9 @@ def _env(tmp_path): return dict(l.split("=", 1) for l in (tmp_path / "run" / "e2
 
 def test_mvp_039_generates_every_registry_secret_without_printing_values(tmp_path):
     r = _gen(tmp_path); env = _env(tmp_path)
-    assert r.returncode == 0 and {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY", "BASIC_AUTH_HASH"} <= env.keys()
+    assert r.returncode == 0 and {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "BACKUP_ENCRYPTION_KEY", "BASIC_AUTH_HASH"} <= env.keys()
     assert re.fullmatch(r"[0-9a-f]{64}", env["ENCRYPTION_MASTER_KEY"].strip('"'))
-    assert len(base64.urlsafe_b64decode(env["FERNET_FIELD_KEY"].strip('"'))) == 32
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", env["BACKUP_ENCRYPTION_KEY"].strip('"'))
     assert "$$2" in env["BASIC_AUTH_HASH"]                                            # bcrypt '$' escaped for compose
     assert all(v.strip('"') not in r.stdout for k, v in env.items() if k != "ORCHESTRATOR_TURN_TIMEOUT_SECONDS")
     # ...nor in their real form: the file escapes '$' as '$$', so also look for the value compose reads
@@ -109,7 +108,7 @@ def test_mvp_039_profiles_set_the_smtp_tls_mode(tmp_path):
     secrets_dir = strict / "run" / "secrets"
     assert Path(env["SOLACE_SECRETS_DIR"].strip('"')) == secrets_dir
     # the Postgres TLS files (IF-22 names, SAN postgres) and the mailpit CA, certificate and key (SAN mailpit)
-    assert {p.name for p in secrets_dir.iterdir()} - {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY",
+    assert {p.name for p in secrets_dir.iterdir()} - {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "BACKUP_ENCRYPTION_KEY",
                                                       "BASIC_AUTH_HASH", "key-ids.json"} == {
         "postgres-ca.crt", "server.crt", "server.key", "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
     assert "for postgres" in (secrets_dir / "server.crt").read_text() and "for mailpit" in (secrets_dir / "mailpit.crt").read_text()
@@ -242,7 +241,7 @@ SECRET_REGISTRY = REGISTRY + (
     "- {name: ENCRYPTION_RETIRED_KEYS_JSON, source: ENCRYPTION_RETIRED_KEYS_JSON, services: [x], secret: true}\n"
     "- {name: SMS_AUTH_TOKEN, source: SMS_AUTH_TOKEN, services: [x], secret: true}\n"
     "- {name: LLM_PORTKEY_API_KEY, source: LLM_PORTKEY_API_KEY, services: [x], profiles: [dev], secret: true}\n")
-STRICT_FILES = {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY", "BASIC_AUTH_HASH", "REDIS_PASSWORD", "REDIS_URL",
+STRICT_FILES = {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "BACKUP_ENCRYPTION_KEY", "BASIC_AUTH_HASH", "REDIS_PASSWORD", "REDIS_URL",
                 "EMAIL_SMTP_USERNAME", "ENCRYPTION_RETIRED_KEYS_JSON", "SMS_AUTH_TOKEN"}
 CERT_FILES = {"postgres-ca.crt", "server.crt", "server.key", "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
 
@@ -255,7 +254,7 @@ def test_mvp_039_strict_writes_secret_files_and_name_file_vars(tmp_path):
     files = {p.name: p.read_text(encoding="utf-8") for p in secrets_dir.iterdir() if p.name not in CERT_FILES}
     ids = json.loads(files.pop("key-ids.json"))        # for the backup containers (WS-03.10)
     assert ids["ENCRYPTION_MASTER_KEY"] == fingerprint("ENCRYPTION_MASTER_KEY", files["ENCRYPTION_MASTER_KEY"])
-    assert set(ids) == {"ENCRYPTION_MASTER_KEY", "ENCRYPTION_RETIRED_KEYS_JSON", "FERNET_FIELD_KEY", "retired"}
+    assert set(ids) == {"ENCRYPTION_MASTER_KEY", "ENCRYPTION_RETIRED_KEYS_JSON", "BACKUP_ENCRYPTION_KEY", "retired"}
     assert set(files) == STRICT_FILES                                        # none for a dev-only secret
     assert not STRICT_FILES & env.keys()
     assert {n: env.get(f"{n}_FILE") for n in STRICT_FILES} == {n: f"/run/secrets/{n}" for n in STRICT_FILES}

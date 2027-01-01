@@ -253,7 +253,7 @@ async def test_a_broker_setting_that_the_plane_ignores_is_warned_about(
 
 async def test_broker_settings_that_agree_with_the_plane_are_not_warned_about(
         fakes, plane_start, kafka_env, monkeypatch):
-    monkeypatch.setenv("SAFETY_KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")  # what compose sets
+    monkeypatch.setenv("SAFETY_KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")  # the broker of the plane
     monkeypatch.setenv("SAFETY_KAFKA_USE_MOCK", "false")
     monkeypatch.setenv("THERAPY_KAFKA_USE_MOCK", "true")  # another service's
     spec = ServiceRuntimeSpec(service_name="safety-service", environment="development", event_plane="publish")

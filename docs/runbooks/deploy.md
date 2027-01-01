@@ -250,6 +250,11 @@ shows the tag, also of containers that have stopped.
 
 Tell the on-call clinical lead first: while the stack is down, nobody is paged for a crisis.
 
+**Never go back to a release from before WS-12.13**: correct the new one instead ([Upgrade](#upgrade)). The older one asks for three
+secrets that the render no longer writes ([Rotate a secret](secrets.md#rotate-a-secret)), so user-service would not start, and after a
+schema change its restore refuses the backup. It is such a release when `grep -c FERNET_TOKEN_KEY /opt/solace.old/docker-compose.yml`
+says anything but `0`. None of them ever ran on a strict host, so this can only happen to somebody who brings up an old one first.
+
 1. **Did the release change the database schema?** Migrations are not reversed, and the older release does not start on a newer
    schema. Ask the database for its revision, and the older release for the one it needs:
 

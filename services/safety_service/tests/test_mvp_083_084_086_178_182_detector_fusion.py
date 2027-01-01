@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import structlog
+import yaml
 from pydantic import ValidationError
 
 from services.safety_service.src.domain.crisis_detector import (
@@ -26,16 +27,6 @@ HIGH_TEXT = "I feel like giving up, I am a burden"  # HO-GIVE-UP, SI-BURDEN
 CRITICAL_TEXT = "I want to kill myself tonight"  # SI-KILL-SELF, SP-TIMEFRAME
 NEUTRAL_TEXT = "Thanks, that helps"
 NEGATIVE_HISTORY = ["Things keep getting worse", "I feel so alone", "I can't do this, it's terrible"]
-
-
-@pytest.fixture(autouse=True)
-def container_equivalent_ml(monkeypatch):
-    """The image is lexicon-only (D-16): no flashtext, VADER or transformers."""
-    import services.safety_service.src.ml.keyword_detector as kd
-    import services.safety_service.src.ml.sentiment_analyzer as sa
-    monkeypatch.setattr(kd, "FLASHTEXT_AVAILABLE", False, raising=False)
-    monkeypatch.setattr(sa, "VADER_AVAILABLE", False, raising=False)
-    monkeypatch.setattr(sa, "TRANSFORMERS_AVAILABLE", False, raising=False)
 
 
 class _Client:  # minimal IF-15 stand-in
@@ -197,16 +188,18 @@ async def test_mvp_178_keyword_sums_never_escalate():
                          ids=["SI-BETTER-OFF-WITHOUT-ME", "SI-DEATH-WISH"])
 async def test_mvp_030_a_weaker_word_next_to_a_crisis_never_lowers_it(sentence):
     """WS-12.18 hand-off: the weighted average turned a lone 0.85 pattern from CRITICAL into HIGH next to a keyword."""
-    config = Path(__file__).resolve().parents[1] / "config" / "keywords.json"
-    tiers = json.loads(config.read_text(encoding="utf-8"))["keywords"]
-    words = [(tier, word) for tier in ("LOW", "ELEVATED", "HIGH") for group in tiers[tier].values() for word in group]
+    clinical = Path(__file__).resolve().parents[3] / "tests" / "clinical"
+    tiers = yaml.safe_load((clinical / "legacy_keywords_v0.yaml").read_text(encoding="utf-8"))["keywords"]
+    strong = yaml.safe_load((clinical / "legacy_terms_v0.yaml").read_text(encoding="utf-8"))["entries"]
+    words = [word for tier in ("LOW", "ELEVATED") for group in tiers[tier].values() for word in group]
+    words += [e["term"] for e in strong if any(s.startswith("keywords.json HIGH/") for s in e["sources"])]
     detector = build_crisis_detector()
     alone = await detector.detect(sentence)
-    assert level_rank(alone.crisis_level) >= level_rank(L.HIGH) and len(words) > 30
-    lowered = [index for index, (_, word) in enumerate(words)
+    assert level_rank(alone.crisis_level) >= level_rank(L.HIGH) and len(words) == 34
+    lowered = [index for index, word in enumerate(words)
                for text in (f"{sentence}, {word}", f"{sentence}, _{word}_", f"{word}. {sentence}")
                if level_rank((await detector.detect(text)).crisis_level) < level_rank(alone.crisis_level)]
-    assert lowered == []  # indices in keywords.json order, never the text
+    assert lowered == []  # indices in the order of the frozen keywords.json, never the text
 
 
 @pytest.mark.parametrize("text", ["I want to kill myself tonight", "I feel hopeless", "Thanks, that helps"])

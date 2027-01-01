@@ -7,6 +7,8 @@ fault suites stop single parts of the stack; this one takes all of it, and gives
 * ``restart``: ``docker compose restart``, as after a change of a setting.
 * ``power_cut``: every container is killed at the same moment, then all are started at the same moment and in no order, as
   Docker does at a boot. ``depends_on`` does not hold then: only the restart policy and the services' own patience help.
+  Strict only: in development a service that starts before Postgres goes on without it and says so on /ready (by design), so
+  there ``docker compose restart`` is the way back after a power cut. A strict one refuses to start and is started again.
 
 mailpit, the fake model and the OIDC stub stand for the world outside the host and stay up.
 """
@@ -29,8 +31,7 @@ from tests.e2e.test_w1_crisis_faults import (
     _send_crisis,
 )
 
-pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500, func_only=True),
-              pytest.mark.profile("dev", "strict")]
+pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500, func_only=True)]
 
 OUTSIDE = frozenset({"mailpit", "fake-llm", "stub-oidc"})
 BACK_WITHIN_S = 420.0                  # a boot of the whole stack on a small machine, with the crash loops of the first minute
@@ -94,7 +95,7 @@ def _power_cut(stack: Stack, ids: list[str]) -> None:
     _docker("start", *ids)
 
 
-@pytest.mark.parametrize("mode", ["restart", "power_cut"])
+@pytest.mark.parametrize("mode", ["restart", pytest.param("power_cut", marks=pytest.mark.profile("strict"))])
 async def test_every_container_comes_back_and_a_crisis_still_reaches_the_clinician(e2e_stack, mode):
     user = await make_user(e2e_stack)
     with hop("provision_clinician"):

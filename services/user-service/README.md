@@ -124,9 +124,6 @@ A reset proves the mailbox: it verifies the address, lifts a lockout, ends every
 accounts. It starts no session. When it keeps or removes a second factor is in
 [docs/api/auth.md](../../docs/api/auth.md).
 
-`TokenService` (`infrastructure/token_service.py`) is older code: `main.py` still builds it, which is why `FERNET_TOKEN_KEY` has to
-be there, but no route uses its tokens. Its removal waits for WS-12.13.
-
 #### User PII at Rest (`solace_security.phi_codec`)
 - **Encrypted columns**: `users.email`, `display_name`, `phone_number` and `bio` are AES-256-GCM ciphertext. Each value
   is bound to its column and to the row's `id`, so it cannot be copied to another column or user.
@@ -137,9 +134,6 @@ be there, but no route uses its tokens. Its removal waits for WS-12.13.
 - **Crisis roster**: one unreadable clinician is left out of the roster and the care team, with that ERROR log. If none
   can be read, the call fails; an empty list always means that nobody is on call.
 - **Not encrypted**: `password_hash` (a one-way hash), `avatar_url`, `timezone`, `locale`, the role and the flags.
-
-`infrastructure/encryption_service.py` (Fernet) is **not** used to store anything. The service reads neither
-`FERNET_FIELD_KEY` nor `USER_SERVICE_FIELD_ENCRYPTION_KEY`.
 
 **Key rotation:** set a new `ENCRYPTION_MASTER_KEY` with a new `ENCRYPTION_KEY_ID` and move the old pair into
 `ENCRYPTION_RETIRED_KEYS_JSON`. A row of `users` moves to the new key with its next profile change or its erasure, and
@@ -216,7 +210,6 @@ Off unless the client id and the client secret are both set.
   them; staging and production sign nothing with it
 - `USER_SERVICE_ACCESS_TOKEN_EXPIRE_MINUTES`: Access token expiry in minutes (default: 15)
 - `USER_SERVICE_REFRESH_TOKEN_EXPIRE_DAYS`: Refresh token expiry in days (default: 30)
-- `FERNET_TOKEN_KEY`: Fernet key of the unused token service (still required, 32-byte base64)
 - `ENCRYPTION_MASTER_KEY`: AES-256 master key for user PII (required: 64 hex characters or `base64:` and 32 bytes)
 - `ENCRYPTION_KEY_ID`: Id of that key, stored with every value (default: k1)
 - `ENCRYPTION_SEARCH_HASH_SALT`: Salt of the email blind index (required in staging and production, at least 16 bytes;
@@ -227,14 +220,10 @@ Off unless the client id and the client secret are both set.
 
 **Generating Encryption Keys:**
 ```python
-from cryptography.fernet import Fernet
+import secrets
 
 # Generate the HS256 key of development (save to USER_SERVICE_JWT_SECRET_KEY and SECURITY_JWT_SECRET)
-import secrets
 jwt_secret = secrets.token_urlsafe(32)
-
-# Generate the token service's key (save to FERNET_TOKEN_KEY)
-token_key = Fernet.generate_key()
 
 # Generate the PII master key and the blind index salt (save to ENCRYPTION_MASTER_KEY and ENCRYPTION_SEARCH_HASH_SALT)
 master_key = secrets.token_hex(32)

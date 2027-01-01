@@ -53,7 +53,7 @@ async def test_mvp_033_legacy_pool_names_share_the_default_pool(monkeypatch, cre
     assert len(create_pool_calls) == 1
     from solace_infrastructure.database.connection_manager import canonical_pool_name
 
-    assert canonical_pool_name("user_db") == "default" and canonical_pool_name("contraindication_db") == "contraindication_db"
+    assert canonical_pool_name("user_db") == "default" and canonical_pool_name("another_db") == "another_db"
 
 
 @pytest.mark.parametrize("env", ["production", "staging"])
