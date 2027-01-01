@@ -276,6 +276,42 @@ index 78f15ae..08c730b 100644
      return values
  
  
+diff --git a/deploy/key_escrow.py b/deploy/key_escrow.py
+index d0f6d36..e235dc8 100644
+--- a/deploy/key_escrow.py
++++ b/deploy/key_escrow.py
+@@ -47,6 +47,9 @@ from deploy.render_secrets import (
+ 
+ VERSION = 1
+ INFO = b"solace-escrow-v1"
++# Deleted unused (WS-12.13): nothing was stored under them and no export holds them, but the manifest of an older backup still
++# names them. deploy/backup/solace-restore.sh leaves out the same three.
++DELETED_KEYS = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY"})
+ _HEADER = ("version", "environment", "created_at", "recipient_fingerprint", "ephemeral_public", "nonce")
+ 
+ 
+@@ -151,8 +154,9 @@ def verify_bundle(bundle: Path, identity_private_pem: bytes, key_ids: Mapping[st
+     """Open the bundle in memory and compare it with the key ids of a host or of a backup; returns the names that fit.
+ 
+     ``ValueError`` names every key that is missing in the bundle or is another one, and refuses key ids that name no key.
++    ``DELETED_KEYS`` are not compared.
+     """
+-    wanted = {name: key_id for name, key_id in key_ids.items() if isinstance(key_id, str) and key_id}
++    wanted = {name: key_id for name, key_id in key_ids.items() if isinstance(key_id, str) and key_id and name not in DELETED_KEYS}
+     if not wanted:
+         raise ValueError("there is no key id to compare the bundle with")
+     material = recover_bundle(bundle, identity_private_pem)
+@@ -212,7 +216,9 @@ def _run(args: argparse.Namespace) -> str:
+         if not isinstance(ids, dict):
+             raise ValueError(f"{args.key_ids} holds no key ids")
+         names = verify_bundle(args.bundle, identity, ids)
+-        return f"{args.bundle} holds the present keys: {', '.join(names)}"
++        deleted = sorted(name for name in DELETED_KEYS if ids.get(name))
++        note = f". {args.key_ids} names keys that this release no longer has: {', '.join(deleted)}. No stored data needs them"
++        return f"{args.bundle} holds the present keys: {', '.join(names)}{note if deleted else ''}"
+     if sys.platform.startswith("linux") and _filesystem_type(args.out.absolute().parent) != "tmpfs":
+         raise ValueError(f"{args.out} is not on a tmpfs; key material in clear must never reach a disk")
+     material = recover_bundle(args.bundle, identity)
 diff --git a/deploy/key_ids.py b/deploy/key_ids.py
 index b1d30c3..1e622d5 100644
 --- a/deploy/key_ids.py
@@ -599,7 +635,7 @@ index 926d340..14036ac 100644
    # name the key of one service, so those nine and their keyset stay empty here.
    AUTH_PRIVATE_KEY_PEM:
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 7278fc2..917d627 100644
+index 7278fc2..e049ba5 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
 @@ -346,11 +346,6 @@ What remains:
@@ -613,6 +649,14 @@ index 7278fc2..917d627 100644
 -  older backup then asks for the old value.
  
  ### 3.3 No mTLS between services
+ 
+@@ -625,7 +620,6 @@ entity, and no US patient data may be processed before the go-live gate
+ | Hyphenated project dir name `Solace-AI/` breaks `mypy --explicit-package-bases` | repo root | rename is a multi-tooling change, scoped post-MVP |
+ | Pre-existing `E701` ruff violations in `severity.py` | `services/diagnosis_service/src/domain/severity.py` | one-line `if x: return y` patterns, cosmetic only |
+ | Pre-existing `B017 pytest.raises(Exception)` | `services/safety_service/tests/test_value_objects.py` | replace with specific exception in polish sprint |
+-| Pre-existing `B904` raise-from | `keyword_detector.py`, `pattern_matcher.py` and `sentiment_analyzer.py` in `services/safety_service/src/ml` | minor, one line each |
+ 
+ These are tracked in the backlog but do not block the demo.
  
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 index 3e5dc1a..dd0a4c3 100644
@@ -628,11 +672,37 @@ index 3e5dc1a..dd0a4c3 100644
  
  ### Restore on a new host
  
+diff --git a/docs/runbooks/deploy.md b/docs/runbooks/deploy.md
+index 70912e4..e6139dd 100644
+--- a/docs/runbooks/deploy.md
++++ b/docs/runbooks/deploy.md
+@@ -250,6 +250,11 @@ shows the tag, also of containers that have stopped.
+ 
+ Tell the on-call clinical lead first: while the stack is down, nobody is paged for a crisis.
+ 
++**Never go back to a release from before WS-12.13**: correct the new one instead ([Upgrade](#upgrade)). The older one asks for three
++secrets that the render no longer writes ([Rotate a secret](secrets.md#rotate-a-secret)), so user-service would not start, and after a
++schema change its restore refuses the backup. It is such a release when `grep -c FERNET_TOKEN_KEY /opt/solace.old/docker-compose.yml`
++says anything but `0`. None of them ever ran on a strict host, so this can only happen to somebody who brings up an old one first.
++
+ 1. **Did the release change the database schema?** Migrations are not reversed, and the older release does not start on a newer
+    schema. Ask the database for its revision, and the older release for the one it needs:
+ 
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index ab0e8d1..9b03c79 100644
+index ab0e8d1..b946dd0 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
-@@ -469,7 +469,13 @@ new_signing_key AUTH_PRIVATE_KEY_PEM
+@@ -317,6 +317,9 @@ python -m deploy.key_escrow verify --bundle "$(ls /keys/staging-*.bundle | tail
+ It must say `holds the present keys`. Otherwise it names each key that is another one; export a new bundle. Write the date and
+ the result into the ledger, never a value. Repeat this check once a year, with the offline copies.
+ 
++With the `manifest.json` of a backup from before WS-12.13 it also says `names keys that this release no longer has`: `FERNET_FIELD_KEY`,
++`FERNET_TOKEN_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`. That is no fault of the bundle. They are not compared; every other key is.
++
+ **When the operator's key is lost,** a custodian renders or decrypts with their own age key in `SOPS_AGE_KEY_FILE`; nothing else
+ changes. Then the custodian replaces the lost key, in the shell of the tools image on their workstation, with the present
+ `deploy/secrets/` of the repository:
+@@ -469,7 +472,15 @@ new_signing_key AUTH_PRIVATE_KEY_PEM
  | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
  | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | [Rotate the audit key](#rotate-the-audit-key) | Older audit rows stay verifiable through `AUDIT_HMAC_RETIRED_KEYS_JSON`. **Never change the key without it**, and do not use `new_value` alone. |
  | `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, its age key and the escrow bundles of that time for at least 35 days. A restore with the old key needs a `--target-time` before the rotation, or `--accept-loss` ([backup runbook](backup-restore.md)). |
@@ -641,9 +711,11 @@ index ab0e8d1..9b03c79 100644
 +
 +**Three keys are gone since WS-12.13:** `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY` and `USER_SERVICE_FIELD_ENCRYPTION_KEY`. Nothing was
 +stored under them. A file that still holds them renders as before, without them, but `--check` names each one (`is no secret of a
-+strict environment`) and refuses the file: take them out with `sops unset "$FILE" '["FERNET_TOKEN_KEY"]'`, and so on. A rollback to a
-+release before that needs them again, and its render stops and names them: put them back from the copy in `deploy/secrets/history/`.
-+The restore of an older backup needs none of them ([When the keys do not fit](backup-restore.md#when-the-keys-do-not-fit)).
++strict environment`) and refuses the file: keep a copy of the file in `deploy/secrets/history/`, then take them out with
++`sops unset "$FILE" '["FERNET_TOKEN_KEY"]'`, and so on. A release from before WS-12.13 does not start without them, so
++[never go back to one](deploy.md#rollback).
++The restore of an older backup needs none of them ([When the keys do not fit](backup-restore.md#when-the-keys-do-not-fit)), and a
++bundle without them passes the check of [Escrow](#escrow), step 4.
  
  The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
  
@@ -855,6 +927,20 @@ index c74c29b..42547a3 100644
      if rule == "bcrypt":
          import bcrypt
  
+diff --git a/scripts/test/release_gate.py b/scripts/test/release_gate.py
+index 1f1840d..d72f952 100644
+--- a/scripts/test/release_gate.py
++++ b/scripts/test/release_gate.py
+@@ -114,9 +114,6 @@ EXCUSED_SKIPS: Final = (
+            "the CI job does not select this case, because the case starts that job's own step: it shows that the step "
+            "passes with cfn-guard, and so does the green job that PRR.md needs",
+            "test_the_planted_fault_step_passes_only_when_no_case_skips[True]"),
+-    Excuse("services.safety_service.tests.test_mvp_086_ml_extras_parity",
+-           "could not import 'vaderSentiment': No module named 'vaderSentiment'",
+-           "an optional library that no lock and no image has; the detection runs without it"),
+ )
+ 
+ 
 diff --git a/services/memory_service/src/config.py b/services/memory_service/src/config.py
 index f46dac3..5b0d9c6 100644
 --- a/services/memory_service/src/config.py
@@ -879,6 +965,80 @@ index 9c2d89e..60a709b 100644
  
  
  class MemoryStoredEvent(BaseEvent):
+diff --git a/services/notification-service/src/domain/alert_page.html b/services/notification-service/src/domain/alert_page.html
+index 143a709..e25ea27 100644
+--- a/services/notification-service/src/domain/alert_page.html
++++ b/services/notification-service/src/domain/alert_page.html
+@@ -482,7 +482,7 @@ function fromList(id, status, found) {
+   const known = alerts.get(id);
+   const alert = {id, level: String(found.max_level), status, openedAt: found.opened_at, acknowledgedAt: found.acknowledged_at,
+                  categories: found.categories};
+-  if (known?.status === "unsure" && known.level === alert.level) {
++  if ((known?.status === "unsure" || (known?.status === "open" && known.unheard)) && known.level === alert.level) {
+     if (status === "open") alert.told = known.told;
+     else if (known.changed) alert.told = ["bad", known.changed, SOMEBODY];  // what it said to do next was for an open alert
+   } else if (known?.status === "acknowledged" && status === "acknowledged"
+@@ -721,7 +721,8 @@ async function resolve(alert) {
+     const changed = `The alert is not resolved. Its level is ${answer.level} now.`;
+     Object.assign(alert, {...AT_ANOTHER_LEVEL, level: String(answer.level), changed, told: ["bad", changed, answer.message || "Check the patient, then look again."]});
+   } else if (answer.code === "ALERT_NEWER_CRISIS" && answer.level) {
+-    Object.assign(alert, {...AT_ANOTHER_LEVEL, status: "open", level: String(answer.level), told: ["bad",
++    // `unheard`: a list that is still to come leaves it on the page once, as it does for an alert that is unsure.
++    Object.assign(alert, {...AT_ANOTHER_LEVEL, status: "open", unheard: true, changed: null, level: String(answer.level), told: ["bad",
+       `The alert is not resolved. Nobody has acknowledged its latest crisis, at level ${answer.level}.`,
+       "Check the patient. Then acknowledge the alert at this level. After that you can resolve it."]});
+   } else {
+diff --git a/services/notification-service/tests/alert_page_browser.js b/services/notification-service/tests/alert_page_browser.js
+index f55e999..c1cb8c5 100644
+--- a/services/notification-service/tests/alert_page_browser.js
++++ b/services/notification-service/tests/alert_page_browser.js
+@@ -159,6 +159,8 @@ scenario("the level rose", async (me) => {
+   await card.getByRole("button", {name: "Resolve the alert"}).click();
+   await card.getByRole("button", {name: "Yes, resolve"}).click();
+   await card.getByText("The alert is not resolved").waitFor();
++  await quiet(me);  // the page still had to look, and what the clinician was told stays
++  await card.getByText("The alert is not resolved. Nobody has acknowledged its latest crisis").waitFor({timeout: 500});
+   await card.getByRole("button", {name: "Acknowledge at level CRITICAL"}).click();
+   await card.getByText("You have taken this alert over").waitFor();
+ });
+@@ -183,8 +185,8 @@ scenario("a newer crisis", async (me) => {
+   await card.getByRole("checkbox", {name: "I have looked at the patient after this crisis"}).check();
+   await card.getByRole("button", {name: "Yes, resolve"}).click();
+   await until(async () => (await asked("/resolve")).length === 2, "it was not sent");
++  await card.getByRole("checkbox", {checked: false}).waitFor();  // the text is on the page since the first answer
+   await card.getByText("There was another crisis").waitFor();
+-  assert.equal(await card.getByRole("checkbox").isChecked(), false);
+   await card.getByRole("checkbox").check();
+   await card.getByRole("button", {name: "Yes, resolve"}).click();
+   await card.getByText("The alert is resolved").waitFor();
+@@ -621,6 +623,11 @@ scenario("the address of an unknown alert comes again and again while the list d
+ /** Makes the page ask for the list by itself: `alert` was acknowledged by a colleague and is pressed here. */
+ async function pressSecond(me, alert) {
+   await tell("acknowledge", {id: alert.id, by: "second@test.invalid"});
++  // On a slow machine the last list is old enough already, so the page asks at once. It must still be looking when we come back.
++  await me.page.route(/status=open/, async (route) => {
++    await new Promise((go) => setTimeout(go, 1500));
++    await route.continue().catch(() => {});  // the page may have broken it off
++  }, {times: 1});
+   await me.card(alert).getByRole("button", {name: "Acknowledge at level HIGH"}).click();
+   await me.card(alert).getByText("not in your name").waitFor();
+   await me.page.locator("body[data-busy=list]").waitFor();
+@@ -1283,6 +1290,7 @@ scenario("a slow and a broken service", async (me) => {
+     const before = (await asked("/acknowledge")).length;
+     await press.click();
+     await until(async () => (await asked("/acknowledge")).length === before + 1, "it was not sent");
++    await quiet(me);  // the text is on the page since the answer before
+     await me.sees("Treat the alert as not acknowledged");
+     assert.equal((await look(`alert/${alert.id}`)).status, "open", mode);
+     await me.doesNotSee("You have taken this alert over");
+@@ -1290,6 +1298,7 @@ scenario("a slow and a broken service", async (me) => {
+   await tell("fault", {path: "/acknowledge", mode: "lose"});  // it is stored, and only the answer is lost
+   await press.click();
+   await until(async () => (await look(`alert/${alert.id}`)).status === "acknowledged", "it was not stored");
++  await quiet(me);
+   await me.sees("Treat the alert as not acknowledged");
+   await tell("fault", {path: "/acknowledge", mode: null});
+   await press.click();
 diff --git a/services/notification-service/tests/test_mvp_155_single_module_path.py b/services/notification-service/tests/test_mvp_155_single_module_path.py
 index 14f3164..52d7a64 100644
 --- a/services/notification-service/tests/test_mvp_155_single_module_path.py
@@ -1499,6 +1659,16 @@ index 0000000..1d2c302
 +    assert {"safety_precheck", "safety_agent", "crisis_handler", "safety_postcheck"} <= set(graph.nodes)
 +    flags = safety_agent.SafetyAgent()._build_fallback_response("", {"risk_level": "HIGH"})["safety_flags"]
 +    assert flags["crisis_detected"] is flags["requires_escalation"] is True
+diff --git a/services/personality_service/requirements.txt b/services/personality_service/requirements.txt
+index 478c315..91d5fb3 100644
+--- a/services/personality_service/requirements.txt
++++ b/services/personality_service/requirements.txt
+@@ -1,4 +1,3 @@
+ # Personality Service: service extras, bare names only (WS-01.2, D-16).
+ # Personality needs nothing beyond the shared runtime set in ../../requirements.lock.
+-# The RoBERTa head (transformers, torch) is kept out of every image (D-16); its import is guarded,
+-# so the service starts without it.
++# transformers and torch are kept out of every image (D-16).
 diff --git a/services/personality_service/tests/test_mvp_027_runtime_adoption.py b/services/personality_service/tests/test_mvp_027_runtime_adoption.py
 index c15ec8e..5b7169e 100644
 --- a/services/personality_service/tests/test_mvp_027_runtime_adoption.py
@@ -11050,6 +11220,20 @@ index b71cca9..62e6c88 100644
  def test_d16_local_interpreter_matches_dev_lock() -> None:
      from scripts.ci.lock_delta import compute_delta, exclusive_closure, parse_lock
  
+diff --git a/tests/build/test_mvp_243_coverage_gate.py b/tests/build/test_mvp_243_coverage_gate.py
+index 568d8fd..2bacb6d 100644
+--- a/tests/build/test_mvp_243_coverage_gate.py
++++ b/tests/build/test_mvp_243_coverage_gate.py
+@@ -52,8 +52,7 @@ def test_mvp_243_thresholds_configured() -> None:
+     # five services have no __init__.py: without this their never-imported files are not listed, so not counted
+     assert tool["coverage"]["report"]["include_namespace_packages"] is True
+     floors = tool["solace"]["coverage_floors"]
+-    # Measured 78.7: the rest of the 80 is code that nothing loads, which goes with WS-12.13 (Ruling of 2026-12-27).
+-    assert floors["services/safety_service/src"] >= 78
++    assert floors["services/safety_service/src"] >= 80
+     for directory in ("services/safety_service/src/domain", "src/solace_clinical", "src/solace_events",
+                       "src/solace_security", "services/orchestrator_service/src", "services/notification-service/src"):
+         assert floors[directory] >= 90, directory
 diff --git a/tests/build/test_ws03f5_keepalive.py b/tests/build/test_ws03f5_keepalive.py
 index de71d36..386d31d 100644
 --- a/tests/build/test_ws03f5_keepalive.py
@@ -11387,7 +11571,7 @@ index e03814a..204aca7 100644
  @pytest.mark.parametrize("service", EDGE)
  @pytest.mark.parametrize("environment", ["staging", "production"])
 diff --git a/tests/deploy/test_mvp_242_docs_truth.py b/tests/deploy/test_mvp_242_docs_truth.py
-index 85876c0..c2e37ef 100644
+index 85876c0..f6ada9d 100644
 --- a/tests/deploy/test_mvp_242_docs_truth.py
 +++ b/tests/deploy/test_mvp_242_docs_truth.py
 @@ -1,7 +1,4 @@
@@ -11461,7 +11645,7 @@ index 85876c0..c2e37ef 100644
  
  
  def test_the_contract_notes_say_what_holds_today(registry):
-@@ -601,11 +571,11 @@ def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting(
+@@ -601,11 +571,18 @@ def test_the_rollback_goes_on_when_the_new_release_keeps_postgres_from_starting(
  def test_the_secrets_runbook_says_which_of_the_fixed_keys_protects_stored_data():
      row, = (line for line in _read("docs/runbooks/secrets.md").splitlines()
              if line.startswith("|") and "**Do not change**" in line)
@@ -11473,12 +11657,19 @@ index 85876c0..c2e37ef 100644
 +    assert row.split("|")[1].strip() == "`ENCRYPTION_SEARCH_HASH_SALT`" and "no stored email is found" in row
 +    gone = _flat(_read("docs/runbooks/secrets.md").split("**Three keys are gone", 1)[1].split("\n\n", 1)[0])
 +    for needle in ("`FERNET_TOKEN_KEY`", "`FERNET_FIELD_KEY`", "`USER_SERVICE_FIELD_ENCRYPTION_KEY`", "Nothing was stored under them",
-+                   "is no secret of a strict environment", "sops unset", "rollback", "deploy/secrets/history/"):
++                   "is no secret of a strict environment", "sops unset", "deploy/secrets/history/", "deploy.md#rollback"):
 +        assert needle in gone, needle
++    assert gone.index("deploy/secrets/history/") < gone.index("sops unset")  # the copy comes first
++    # The older compose file mounts the three files, and the render of today does not write them (closing review of WS-12.13).
++    before = _flat(_section(_read("docs/runbooks/deploy.md"), "\n## Rollback")).split("1. **Did the release change", 1)[0]
++    assert "Never go back to a release from before WS-12.13" in before and "secrets.md#rotate-a-secret" in before
++    way, = re.findall(r"`(grep [^`]*)`", before)
++    assert way == "grep -c FERNET_TOKEN_KEY /opt/solace.old/docker-compose.yml"
++    assert "FERNET_TOKEN_KEY" not in _read("docker-compose.yml")
  
  
  def test_the_host_runbook_runs_the_gate_from_a_commit_and_names_the_checklist():
-@@ -633,9 +603,9 @@ SAFETY_README = "services/safety_service/README.md"
+@@ -633,9 +610,9 @@ SAFETY_README = "services/safety_service/README.md"
  
  
  def _contract(service):
@@ -11490,7 +11681,7 @@ index 85876c0..c2e37ef 100644
  
  
  def _sources(service):
-@@ -717,12 +687,9 @@ def test_the_open_item_about_unscreened_messages_names_what_is_left():
+@@ -717,12 +694,9 @@ def test_the_open_item_about_unscreened_messages_names_what_is_left():
          assert needle in row, needle
  
  
@@ -11506,7 +11697,7 @@ index 85876c0..c2e37ef 100644
          "services/orchestrator_service/src/agents/safety_agent.py": (
              "SafetyServiceClient", "trigger_escalation", "enable_escalation", "escalation_threshold",
              "include_resources_threshold", "fallback_on_service_error"),
-@@ -731,16 +698,11 @@ def test_the_list_for_the_owner_names_what_nothing_uses():
+@@ -731,16 +705,11 @@ def test_the_list_for_the_owner_names_what_nothing_uses():
              "safety_timeout_ms", "agent_timeout_ms"),
          "requirements.in": ("langchain-anthropic", "flashtext"),
          "services/user-service/src/auth.py": ("AuthenticationService",),
@@ -11526,7 +11717,7 @@ index 85876c0..c2e37ef 100644
  
  
  def test_the_user_service_readme_lists_only_settings_that_it_reads():
-@@ -773,12 +735,12 @@ def test_the_user_service_readme_describes_the_sign_in_of_today():
+@@ -773,12 +742,12 @@ def test_the_user_service_readme_describes_the_sign_in_of_today():
      raw = _read(USER_README)
      text = _flat(raw)
      for needle in (f"{minutes} minutes", "`password_reset.py`", "`mfa.py`", "(../../docs/api/auth.md)", "sha256", "second factor",
@@ -11542,7 +11733,7 @@ index 85876c0..c2e37ef 100644
      for name in re.findall(r"`((?:infrastructure/|domain/)?[a-z_]+\.py)`", raw):
          assert (REPO / "services/user-service/src" / name).is_file(), name
  
-@@ -808,10 +770,10 @@ def test_the_safety_service_readme_claims_only_what_runs():
+@@ -808,10 +777,10 @@ def test_the_safety_service_readme_claims_only_what_runs():
      raw = _read(SAFETY_README)
      text = _flat(raw)
      for gone in ("SMS", "load balancing", "394", "Production-ready", "Transformer", "spaCy", "VADER", "Contraindication check",
@@ -11632,7 +11823,7 @@ index 8eb2169..5108b78 100644
      assert v["REDIS_URL"] == f"redis://:{v['REDIS_PASSWORD']}@redis:6379/0"
      assert f":{v['POSTGRES_MIGRATOR_PASSWORD']}@" in v["DATABASE_URL"]
 diff --git a/tests/deploy/test_mvp_350_key_escrow.py b/tests/deploy/test_mvp_350_key_escrow.py
-index f6acf7a..8192add 100644
+index f6acf7a..ae4db50 100644
 --- a/tests/deploy/test_mvp_350_key_escrow.py
 +++ b/tests/deploy/test_mvp_350_key_escrow.py
 @@ -76,8 +76,8 @@ def test_every_secret_is_key_material_or_known_to_protect_no_stored_data(registr
@@ -11646,6 +11837,67 @@ index f6acf7a..8192add 100644
  
  
  def test_a_key_id_depends_on_the_name_and_the_value():
+@@ -215,6 +215,33 @@ def test_a_bundle_fits_the_ids_that_the_render_of_the_same_file_wrote(tmp_path):
+     assert set(verify_bundle(tmp_path / "b", private_pem, ids)) == set(KEY_MATERIAL)
+ 
+ 
++DELETED = ("FERNET_FIELD_KEY", "FERNET_TOKEN_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY")
++
++
++def test_a_bundle_fits_a_backup_from_before_the_three_keys_were_deleted(tmp_path):
++    """WS-12.13: an export cannot hold them any more, so a refusal would ask for a new bundle for ever. Every other key still counts."""
++    private_pem, public_pem = generate_escrow_keypair()
++    material = _material()
++    export_bundle(DictSource(material), "production", public_pem, tmp_path / "b")
++    ids = {n: fingerprint(n, v) for n, v in material.items()}
++    older = dict.fromkeys(DELETED, "0" * 16)
++    assert set(verify_bundle(tmp_path / "b", private_pem, older | ids)) == set(material)       # it claims none of the three
++    for name, wrong in (("ENCRYPTION_SEARCH_HASH_SALT", older | ids | {"ENCRYPTION_SEARCH_HASH_SALT": "0" * 16}),
++                        ("SOME_OTHER_KEY", older | ids | {"SOME_OTHER_KEY": "0" * 16})):
++        with pytest.raises(ValueError, match=f"present key of {name};"):
++            verify_bundle(tmp_path / "b", private_pem, wrong)
++    with pytest.raises(ValueError, match="no key id"):                                         # nothing was compared
++        verify_bundle(tmp_path / "b", private_pem, older)
++
++
++def test_the_restore_and_the_escrow_check_leave_out_the_same_three_keys():
++    from deploy.key_escrow import DELETED_KEYS
++    script = (REPO / "deploy/backup/solace-restore.sh").read_text(encoding="utf-8")
++    lists = re.findall(r"(FERNET_TOKEN_KEY[A-Z_ |]*)\)", script)
++    assert len(lists) == 2 and all(set(names.split(" | ")) == DELETED_KEYS == set(DELETED) for names in lists)
++    assert not DELETED_KEYS & set(KEY_MATERIAL)
++
++
+ @pytest.mark.parametrize("fault", ["identity", "environment", "created_at", "ciphertext", "ephemeral_public", "no-json", "no-key"])
+ def test_a_bundle_of_another_identity_or_a_changed_one_is_refused(tmp_path, fault):
+     private_pem, public_pem = generate_escrow_keypair()
+@@ -290,9 +317,14 @@ def test_the_escrow_command_makes_exports_verifies_and_recovers(tmp_path, escrow
+         (tmp_path / "ids.json").write_text(json.dumps(doc), encoding="utf-8")
+         code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
+         assert code == 0 and "ENCRYPTION_MASTER_KEY" in shown
+-    (tmp_path / "ids.json").write_text(json.dumps(ids | {"FERNET_FIELD_KEY": "0" * 16}), encoding="utf-8")
++        assert "no longer has" not in shown
++    (tmp_path / "ids.json").write_text(json.dumps({"key_ids": ids | dict.fromkeys(DELETED, "0" * 16)}), encoding="utf-8")
++    code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
++    fits, _, left_out = shown.partition("no longer has")
++    assert code == 0 and not [n for n in DELETED if n in fits] and ", ".join(DELETED) in left_out       # said, not passed over
++    (tmp_path / "ids.json").write_text(json.dumps(ids | {"ENCRYPTION_SEARCH_HASH_SALT": "0" * 16}), encoding="utf-8")
+     code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
+-    assert code == 1 and "FERNET_FIELD_KEY" in shown and "ENCRYPTION_MASTER_KEY" not in shown
++    assert code == 1 and "ENCRYPTION_SEARCH_HASH_SALT" in shown and "ENCRYPTION_MASTER_KEY" not in shown
+     code, _ = escrow_cli("recover", "--bundle", bundle, "--identity", private, "--out", tmp_path / "plain.json")
+     assert code == 0 and json.loads((tmp_path / "plain.json").read_text(encoding="utf-8")) == _material()
+     if os.name == "posix":
+@@ -487,6 +519,9 @@ def test_the_runbook_describes_the_escrow_ceremony():
+     leaves = " ".join(re.search(r"\*\*When a custodian leaves.*?(?=\n\*\*When|\Z)", _section(RUNBOOK, "Escrow"), re.S)[0].split())
+     for needle in ("every environment", "Rotate every value", "#re-key-after-a-compromise", "offline media", "destroyed"):
+         assert needle in leaves, needle
++    check = text.split("**4. Each custodian checks the bundle**", 1)[1].split("**When", 1)[0]
++    for needle in ("from before WS-12.13", "names keys that this release no longer has", *DELETED):     # what verify says about an older backup
++        assert needle in check, needle
+     rotate = " ".join(_section(RUNBOOK, "Rotate a secret").split())
+     assert "new escrow bundle" in rotate
+ 
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 index 2d646f9..06dff3b 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
@@ -11765,8 +12017,25 @@ index 0000000..061b64d
 +    path.write_text("".join(f"{name}=left-over-synthetic-value\n" for name in names), encoding="utf-8")
 +    assert secret_names_in_env_file(path) == names == blank_secrets(path)
 +    assert path.read_text(encoding="utf-8") == "".join(f"{name}=\n" for name in names)
+diff --git a/tests/e2e/test_release_gate.py b/tests/e2e/test_release_gate.py
+index ddbb9ca..4e03cfc 100644
+--- a/tests/e2e/test_release_gate.py
++++ b/tests/e2e/test_release_gate.py
+@@ -1005,11 +1005,8 @@ def test_every_excuse_is_reviewed_and_still_needed():
+     assert 0 < len(release_gate.EXCUSED_SKIPS) <= 6
+     for excuse in release_gate.EXCUSED_SKIPS:
+         source = (REPO / f"{excuse.module.replace('.', '/')}.py").read_text(encoding="utf-8")
+-        library = re.fullmatch(r"could not import '(\w+)': No module named '\1'", excuse.reason)
+-        assert (f'importorskip("{library[1]}")' if library else excuse.reason) in source, excuse.module
++        assert excuse.reason in source, excuse.module
+         assert len(excuse.why) > 20
+-        if library:   # an excuse for a library that a lock installs would hide a broken install
+-            assert library[1].lower() not in (REPO / "requirements-dev.lock").read_text(encoding="utf-8").lower()
+ 
+ 
+ def test_a_skip_for_lack_of_cfn_guard_is_excused_only_where_the_ci_job_runs_the_case():
 diff --git a/tests/integration/test_crisis_flow.py b/tests/integration/test_crisis_flow.py
-index 06510d2..d2d2afb 100644
+index 06510d2..5592b3b 100644
 --- a/tests/integration/test_crisis_flow.py
 +++ b/tests/integration/test_crisis_flow.py
 @@ -207,7 +207,7 @@ class TestCrisisDetection:
@@ -11816,6 +12085,15 @@ index 06510d2..d2d2afb 100644
  
          for term in sorted(critical):
              state = create_initial_state(uuid4(), uuid4(), entries[term]["example"])
+@@ -413,8 +413,6 @@ class TestCrisisFlowEndToEnd:
+ 
+         settings = GraphBuilderSettings(
+             enable_checkpointing=False,
+-            enable_safety_precheck=True,
+-            enable_safety_postcheck=True,
+         )
+         builder = OrchestratorGraphBuilder(settings=settings)
+         builder.build()
 diff --git a/tests/integration/test_orchestrator_crisis_emit.py b/tests/integration/test_orchestrator_crisis_emit.py
 index 65f22e8..d3957ea 100644
 --- a/tests/integration/test_orchestrator_crisis_emit.py
